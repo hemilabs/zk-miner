@@ -17,6 +17,7 @@ pub mod pq_session;
 pub mod programs;
 pub mod revert;
 pub mod rpc_meter;
+pub mod rpc_path;
 pub mod send_guard;
 pub mod sleep_clock;
 pub mod stake_logs;

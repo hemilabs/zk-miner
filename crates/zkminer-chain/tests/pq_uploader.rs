@@ -355,6 +355,8 @@ fn policy(keys: u32, backlog: Backlog) -> UploadPolicy {
         tip_cap_wei: 50_000_000_000,
         floor_wei: 0,
         top_up_wei: 1_000_000_000_000_000_000,
+        top_up_max_wei: 4_000_000_000_000_000_000,
+        top_up_daily_wei: 24_000_000_000_000_000_000,
         final_chunk_margin_secs: 0,
         release_margin_secs: 0,
         fulfil_floor_secs: 30,

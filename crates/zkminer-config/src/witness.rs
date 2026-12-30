@@ -111,7 +111,8 @@ pub struct WitnessConfig {
     pub da_backlog_hold_bytes: u64,
     /// HEMI per ETH, operator-set; never read from an on-chain pool (§17.2).
     pub hemi_per_eth: Option<f64>,
-    /// RFC 3339 expiry of `hemi_per_eth`, at most 31 days ahead.
+    /// RFC 3339 expiry of `hemi_per_eth`, at most 31 days ahead. Both are read when the miner
+    /// starts: a renewal takes a restart (no witness job is admitted once it has passed).
     pub hemi_per_eth_expires: Option<String>,
     pub k: f64,
     pub unit_prices: Option<UnitPrices>,
@@ -179,6 +180,10 @@ pub struct RetentionConfig {
     pub quota_bytes: u64,
     #[serde(default = "default_quota_inodes")]
     pub quota_inodes: u64,
+    /// The most bytes one caller's cached bundles may hold in the store (§15.2), once the runtime
+    /// passes it to the store. At least `witness.max_witness_bytes` + 1 MiB: a share smaller than
+    /// one bundle (its `W` and the record's allowance) would refuse every bundle at publication,
+    /// after its whole simulation.
     #[serde(default = "default_per_caller")]
     pub per_caller_bytes: u64,
     /// Free space kept on the store's filesystem, in percent of its size.
@@ -233,6 +238,28 @@ impl std::fmt::Display for WitnessConfigErrors {
 }
 
 impl std::error::Error for WitnessConfigErrors {}
+
+/// Whether one of the directories `a` and `b` is, or is inside, the other: as named (on Windows
+/// ignoring case, as its file systems do) and, where both exist, with links resolved. `validate`
+/// runs as serving starts, so that is checked on the directories then.
+fn dirs_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let fold = |p: &std::path::Path| {
+        if cfg!(windows) {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let nested = |a: &std::path::Path, b: &std::path::Path| {
+        let (a, b) = (fold(a), fold(b));
+        a.starts_with(&b) || b.starts_with(&a)
+    };
+    nested(a, b)
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if nested(&a, &b)
+        )
+}
 
 /// Checks the witness sections. Always checks ranges; when `enabled`, also requires everything
 /// witness serving needs (§10.3: a retention store, a broker, an unexpired rate, unit prices).
@@ -292,7 +319,16 @@ pub fn validate(
         if r.per_caller_bytes > r.quota_bytes {
             e.push("retention.per_caller_bytes above retention.quota_bytes".into());
         }
-        if r.segment_dir.starts_with(&r.dir) || r.dir.starts_with(&r.segment_dir) {
+        // One bundle: its `W` and the room its record is given (the store's
+        // `BUNDLE_JSON_ALLOWANCE`, 1 MiB).
+        let one_bundle = w.max_witness_bytes.saturating_add(1 << 20);
+        if r.per_caller_bytes < one_bundle {
+            e.push(format!(
+                "retention.per_caller_bytes must be at least witness.max_witness_bytes + 1 MiB \
+                 ({one_bundle}): a smaller share refuses every bundle"
+            ));
+        }
+        if dirs_overlap(&r.segment_dir, &r.dir) {
             e.push("retention.segment_dir must be distinct from retention.dir".into());
         }
     }
@@ -324,8 +360,8 @@ pub fn validate(
         }
         match (w.hemi_per_eth, w.hemi_per_eth_expires.as_deref()) {
             (Some(r), Some(exp)) => {
-                if !(r.is_finite() && r > 0.0) {
-                    e.push("witness.hemi_per_eth must be positive".into());
+                if let Err(m) = rate_plausible(r) {
+                    e.push(m);
                 }
                 match rate_expiry(exp) {
                     Ok(t) if t <= now_unix => {
@@ -351,11 +387,71 @@ pub fn validate(
     }
 }
 
+/// The plausible range of `hemi_per_eth` (HEMI one ETH buys): a rate outside it is refused, as a
+/// scale typed wrong. The likely mistake is a thousands separator: TOML reads `30.000` (thirty
+/// thousand as many locales write it) as 30.0, and every ETH cost would be valued 1,000x too low.
+pub const HEMI_PER_ETH_MIN: f64 = 100.0;
+pub const HEMI_PER_ETH_MAX: f64 = 100_000_000.0;
+
+/// Whether `rate` is a plausible `hemi_per_eth` (see [`HEMI_PER_ETH_MIN`]); the error names the
+/// key, the range and the likely mistake.
+pub fn rate_plausible(rate: f64) -> Result<(), String> {
+    if !(rate.is_finite() && rate > 0.0) {
+        return Err(format!(
+            "witness.hemi_per_eth must be a positive number of HEMI per ETH (got {rate})"
+        ));
+    }
+    if !(HEMI_PER_ETH_MIN..=HEMI_PER_ETH_MAX).contains(&rate) {
+        return Err(format!(
+            "witness.hemi_per_eth = {rate} HEMI per ETH is outside the plausible 100 to \
+             100,000,000 (how many HEMI one ETH buys). A thousands separator is read as a decimal \
+             point (30.000 is thirty): write the number without one, e.g. 30000 or 30_000"
+        ));
+    }
+    Ok(())
+}
+
 /// Parses `hemi_per_eth_expires` (RFC 3339) to unix seconds.
 pub fn rate_expiry(s: &str) -> Result<i64, String> {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|t| t.timestamp())
         .map_err(|_| "witness.hemi_per_eth_expires is not an RFC 3339 timestamp".to_string())
+}
+
+/// The HEMI/ETH rate pair as the Keccak STARK ids price with it, whether witness serving is on or
+/// not, checked when the miner starts (`now_unix`): `(rate, expiry)`, `None` when neither key is
+/// set, and an error naming the key when only one is set, the rate is not plausible
+/// ([`rate_plausible`]), the expiry is not an RFC 3339 timestamp, or it is more than
+/// [`MAX_RATE_VALIDITY_SECS`] ahead. An expiry already passed is returned as it is: the claim gate
+/// holds hash claims on it.
+pub fn rate_pair(w: &WitnessConfig, now_unix: i64) -> Result<Option<(f64, i64)>, String> {
+    match (w.hemi_per_eth, w.hemi_per_eth_expires.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "witness.hemi_per_eth is set without witness.hemi_per_eth_expires: set both (the \
+             expiry an RFC 3339 timestamp at most 31 days ahead)"
+                .into(),
+        ),
+        (None, Some(_)) => {
+            Err("witness.hemi_per_eth_expires is set without witness.hemi_per_eth: set both".into())
+        }
+        (Some(rate), Some(exp)) => {
+            rate_plausible(rate)?;
+            let t = rate_expiry(exp).map_err(|_| {
+                format!(
+                    "witness.hemi_per_eth_expires = {exp:?} is not an RFC 3339 timestamp (a date \
+                     and a time with its offset, e.g. \"2027-01-31T00:00:00Z\")"
+                )
+            })?;
+            if t.saturating_sub(now_unix) > MAX_RATE_VALIDITY_SECS {
+                return Err(format!(
+                    "witness.hemi_per_eth_expires = {exp:?} is more than 31 days ahead: set the \
+                     rate's expiry at most 31 days from now, and renew both before it passes"
+                ));
+            }
+            Ok(Some((rate, t)))
+        }
+    }
 }
 
 /// One line per effective setting, for the startup log (§19). No secrets live in these sections.
@@ -525,6 +621,87 @@ mod tests {
             .contains("RFC 3339"));
     }
 
+    /// Thirty thousand written with a thousands separator, `30.000`, is the float 30.0 to TOML: a
+    /// rate 1,000x too low, which made every ETH cost of a hash or witness job look 1,000x
+    /// cheaper. A rate outside the plausible 100 to 100,000,000 is refused, saying why, for hash
+    /// jobs and for witness serving.
+    #[test]
+    fn a_rate_written_with_a_thousands_separator_is_refused() {
+        #[derive(serde::Deserialize)]
+        struct Rate {
+            hemi_per_eth: f64,
+        }
+        let typed: Rate = toml::from_str("hemi_per_eth = 30.000").unwrap();
+        assert_eq!(typed.hemi_per_eth, 30.0);
+        let exp = chrono::DateTime::from_timestamp(NOW + 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let at = |rate: f64| WitnessConfig {
+            hemi_per_eth: Some(rate),
+            hemi_per_eth_expires: Some(exp.clone()),
+            ..WitnessConfig::default()
+        };
+        let e = rate_pair(&at(typed.hemi_per_eth), NOW).unwrap_err();
+        assert!(
+            e.contains("outside the plausible 100 to 100,000,000") && e.contains("30000"),
+            "{e}"
+        );
+        assert!(rate_pair(&at(30_000.0), NOW).is_ok());
+        assert!(rate_pair(&at(HEMI_PER_ETH_MIN), NOW).is_ok());
+        assert!(rate_pair(&at(HEMI_PER_ETH_MAX), NOW).is_ok());
+        assert!(rate_pair(&at(HEMI_PER_ETH_MAX * 10.0), NOW).is_err());
+        // Witness serving refuses it too.
+        let (mut w, r, b) = enabled();
+        w.hemi_per_eth = Some(30.0);
+        let errs = validate(&w, Some(&r), Some(&b), NOW).unwrap_err();
+        assert!(errs.to_string().contains("outside the plausible"), "{errs}");
+    }
+
+    /// The pair the Keccak STARK ids price with is checked whether witness serving is on or not:
+    /// at most 31 days ahead, an expiry that does not parse named as such (not as "unset"), a rate
+    /// without its expiry refused; a passed expiry is the gate's to hold on.
+    #[test]
+    fn the_rate_pair_is_checked_with_witness_serving_off() {
+        let at = |secs: i64| {
+            Some(
+                chrono::DateTime::from_timestamp(NOW + secs, 0)
+                    .unwrap()
+                    .to_rfc3339(),
+            )
+        };
+        let w = |rate: Option<f64>, exp: Option<String>| WitnessConfig {
+            enabled: false,
+            hemi_per_eth: rate,
+            hemi_per_eth_expires: exp,
+            ..WitnessConfig::default()
+        };
+        assert_eq!(rate_pair(&w(None, None), NOW), Ok(None));
+        assert_eq!(
+            rate_pair(&w(Some(30_000.0), at(86_400)), NOW),
+            Ok(Some((30_000.0, NOW + 86_400)))
+        );
+        assert_eq!(
+            rate_pair(&w(Some(30_000.0), at(-1)), NOW),
+            Ok(Some((30_000.0, NOW - 1)))
+        );
+        let refused = |c: WitnessConfig, needle: &str| {
+            let e = rate_pair(&c, NOW).unwrap_err();
+            assert!(e.contains(needle), "{needle}: {e}");
+        };
+        refused(w(Some(30_000.0), at(60 * 86_400)), "more than 31 days");
+        refused(
+            w(Some(30_000.0), Some("2027-01-31".into())),
+            "\"2027-01-31\" is not an RFC 3339 timestamp",
+        );
+        refused(
+            w(Some(30_000.0), None),
+            "without witness.hemi_per_eth_expires",
+        );
+        refused(w(None, at(86_400)), "without witness.hemi_per_eth");
+        refused(w(Some(0.0), at(86_400)), "positive");
+        refused(w(Some(f64::NAN), at(86_400)), "positive");
+    }
+
     #[test]
     fn ranges_and_phase_2_options_are_refused() {
         let (mut w, mut r, b) = enabled();
@@ -536,6 +713,50 @@ mod tests {
         r.segment_dir = "/srv/retention/segments".into();
         let errs = validate(&w, Some(&r), Some(&b), NOW).unwrap_err();
         assert_eq!(errs.0.len(), 6, "{errs}");
+    }
+
+    /// A caller's share must hold one whole bundle: `W` at `max_witness_bytes` and 1 MiB for its
+    /// record.
+    #[test]
+    fn a_per_caller_share_below_one_bundle_is_refused() {
+        let (w, mut r, b) = enabled();
+        r.per_caller_bytes = w.max_witness_bytes + (1 << 20);
+        validate(&w, Some(&r), Some(&b), NOW).unwrap();
+        r.per_caller_bytes -= 1;
+        let errs = validate(&w, Some(&r), Some(&b), NOW).unwrap_err();
+        assert_eq!(errs.0.len(), 1, "{errs}");
+        assert!(
+            errs.to_string()
+                .contains("per_caller_bytes must be at least"),
+            "{errs}"
+        );
+    }
+
+    /// `segment_dir` and `dir` overlap when one is or is inside the other: as named, ignoring case
+    /// on Windows, and through a link where both exist.
+    #[test]
+    fn overlapping_store_and_segment_dirs_are_found() {
+        use std::path::Path;
+        assert!(dirs_overlap(Path::new("/srv/a"), Path::new("/srv/a/seg")));
+        assert!(dirs_overlap(Path::new("/srv/a/seg"), Path::new("/srv/a")));
+        assert!(!dirs_overlap(Path::new("/srv/a"), Path::new("/srv/ab")));
+        assert_eq!(
+            dirs_overlap(Path::new(r"C:\Store"), Path::new(r"c:\store\seg")),
+            cfg!(windows)
+        );
+        let tmp = std::env::temp_dir().join(format!("zkminer-dirs-overlap-{}", std::process::id()));
+        let store = tmp.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        // Another name of the store's directory: `..` through a sibling.
+        std::fs::create_dir_all(tmp.join("other")).unwrap();
+        let other = tmp.join("other").join("..").join("store");
+        assert!(!store.starts_with(&other) && !other.starts_with(&store));
+        let found = (
+            dirs_overlap(&store, &other),
+            dirs_overlap(&store, &tmp.join("other")),
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(found, (true, false));
     }
 
     #[test]

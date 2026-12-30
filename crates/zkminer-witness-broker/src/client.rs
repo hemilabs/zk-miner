@@ -10,6 +10,8 @@
 //! ```
 //!
 //! Requests may be issued concurrently from many tasks; each gets its own id and its own answer.
+//! The first thing asked is the broker's control version ([`BrokerClient::check_version`]): every
+//! request waits for it, and a broker of another version is sent nothing else.
 //!
 //! # A broker that breaks the protocol (review r3 W1)
 //!
@@ -22,6 +24,24 @@
 //! protocol: the client stops reading, every waiter gets [`ClientError::Violation`], and
 //! [`BrokerClient::violated`] resolves. The broker process cuts the broker off on it, as it does
 //! when the connector cuts it off.
+//!
+//! Descriptors are no way around that (Linux, where one is in this process as soon as the byte
+//! it rode on is read): a frame carries at most one, with its header, and the read that brings
+//! another, or one with payload bytes, ends the frame and the channel with everything it brought
+//! closed; a frame begun must be whole within `fdpass::FRAME_TIMEOUT`, or it is given up the same
+//! way. An unfinished frame so leaves one descriptor here at most, for that long, where it could
+//! leave a thousand for good (`crate::frame_fds`). Each is a violation.
+//!
+//! # What the client never sends
+//!
+//! The broker reads control frames of at most [`MAX_CONTROL_BYTES`] and ends its channel (and so
+//! itself) on a longer one, whose payload it never reads; a frame longer than the socket's buffer
+//! would also sit half written while the broker finishes what it was doing, which looks like a
+//! broker that takes no request. So a request whose frame would be over the limit is never
+//! written: it fails here with [`ClientError::TooLarge`] and a page, and the channel and the broker
+//! stay as they were. No request the miner makes is that long by design (a job's sources are
+//! bounded by its envelope); the one list without a bound of its own, the host's refused prefixes,
+//! is sent in as many frames as it needs ([`BrokerClient::refresh_prefixes`]).
 //!
 //! # Windows
 //!
@@ -49,6 +69,8 @@
 //! while the broker sends nothing at all, for [`UNANSWERED_SILENCE`] from the first one's send, is
 //! a violation, as a send that times out is on Linux. One stall, however many calls it catches at
 //! once, is a timeout and no more; any frame, or a quiet spell with no call waiting, starts over.
+//! A frame the broker begins must be whole within `fdpass::FRAME_TIMEOUT` here too, whether or not
+//! a call waits: one left unfinished is a violation then, as on Linux.
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -99,6 +121,43 @@ pub enum ClientError {
     Timeout,
     #[error("the broker broke the control protocol")]
     Violation,
+    /// The request was not sent: its frame would be over the control channel's limit, or it holds
+    /// more than the broker takes. Nothing was written and the channel is as it was.
+    #[error("the request was not sent: {0}")]
+    TooLarge(String),
+    /// The broker answered its self-test as another build's: it speaks another version of the
+    /// control channel than this miner (`zkminer_witness::ipc::CONTROL_VERSION`), 0 when it is
+    /// from before it reported one.
+    #[error(
+        "the witness broker is not from this miner's build (its control channel is version \
+         {broker}, the miner's {}): it would not take every request as the miner means it. \
+         Install the zkminer-witness-broker that came with this zkminer (beside it, or where \
+         [broker] binary points) and restart the miner",
+        zkminer_witness::ipc::CONTROL_VERSION
+    )]
+    Version { broker: u32 },
+}
+
+/// What the broker's answer to `SelfTest` is to the miner: its checks, if the broker is of this
+/// build's control version; an error otherwise, on which no witness job is served (the miner
+/// and the broker ship together, and a mismatched pair fails here, at the start, with what to
+/// do, rather than later and silently).
+fn self_test_answer(response: ControlResponse) -> Result<SelfTestResult, ClientError> {
+    match response {
+        ControlResponse::SelfTest {
+            ok,
+            checks,
+            control_version,
+        } if control_version == zkminer_witness::ipc::CONTROL_VERSION => {
+            Ok(SelfTestResult { ok, checks })
+        }
+        ControlResponse::SelfTest {
+            control_version, ..
+        } => Err(ClientError::Version {
+            broker: control_version,
+        }),
+        _ => Err(ClientError::Protocol),
+    }
 }
 
 #[cfg(unix)]
@@ -187,6 +246,8 @@ pub const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub const FETCH_SLACK: Duration = Duration::from_secs(30);
 /// The longest a fetch may take, whatever the broker's `artifact_fetch_secs`.
 pub const FETCH_MAX: Duration = Duration::from_secs(15 * 60);
+/// How often a request too long to send is paged at most (each one fails with its own error).
+const TOO_LARGE_PAGE_EVERY: Duration = Duration::from_secs(600);
 
 fn fetch_limit(broker: Duration) -> Duration {
     broker.saturating_add(FETCH_SLACK).min(FETCH_MAX)
@@ -483,9 +544,18 @@ pub struct BrokerClient {
     runners: Arc<RunnerCgroups>,
     violation: Arc<Violation>,
     fetch_limit: Duration,
+    /// Held over all the frames of one `RefreshPrefixes`, so two refreshes never interleave parts.
+    refresh: tokio::sync::Mutex<()>,
+    /// When a request too long to send was last paged.
+    too_large_paged: Mutex<Option<std::time::Instant>>,
     /// Windows: what the broker's silence is judged by ([`Silence`]).
     #[cfg(windows)]
     silence: Arc<Mutex<Silence>>,
+    /// The broker's control version, once it answered (or 0: it could not read the question).
+    version: tokio::sync::OnceCell<u32>,
+    /// Told when the broker answers `Error{Malformed}` under id 0: what a broker from before the
+    /// version was asked answers it ([`BrokerClient::check_version`]).
+    unread_request: Arc<Notify>,
 }
 
 impl Drop for BrokerClient {
@@ -503,11 +573,13 @@ impl BrokerClient {
         let pending: Pending = Arc::default();
         let next_id = Arc::new(AtomicU64::new(1));
         let violation = Arc::new(Violation::default());
+        let unread_request = Arc::new(Notify::new());
         let reader = tokio::spawn(read_loop(
             sock.clone(),
             pending.clone(),
             next_id.clone(),
             violation.clone(),
+            unread_request.clone(),
         ));
         Ok(Self {
             sock,
@@ -518,6 +590,10 @@ impl BrokerClient {
             runners: Arc::default(),
             violation,
             fetch_limit: fetch_limit(crate::config::TimeoutConfig::default().artifact_fetch()),
+            refresh: tokio::sync::Mutex::new(()),
+            too_large_paged: Mutex::new(None),
+            version: tokio::sync::OnceCell::new(),
+            unread_request,
         })
     }
 
@@ -530,11 +606,13 @@ impl BrokerClient {
         let next_id = Arc::new(AtomicU64::new(1));
         let violation = Arc::new(Violation::default());
         let silence: Arc<Mutex<Silence>> = Arc::default();
+        let unread_request = Arc::new(Notify::new());
         let reader = tokio::spawn(read_loop(
             sock.clone(),
             pending.clone(),
             next_id.clone(),
             violation.clone(),
+            unread_request.clone(),
             peer.clone(),
             silence.clone(),
         ));
@@ -548,7 +626,11 @@ impl BrokerClient {
             runners: Arc::default(),
             violation,
             fetch_limit: fetch_limit(crate::config::TimeoutConfig::default().artifact_fetch()),
+            refresh: tokio::sync::Mutex::new(()),
+            too_large_paged: Mutex::new(None),
             silence,
+            version: tokio::sync::OnceCell::new(),
+            unread_request,
         })
     }
 
@@ -587,9 +669,13 @@ impl BrokerClient {
     }
 
     /// Writes one request frame within [`SEND_TIMEOUT`]; a broker that does not take it in time
-    /// has broken the protocol.
+    /// has broken the protocol. A frame the broker would not read ([`MAX_CONTROL_BYTES`]) is not
+    /// written at all (see the module doc).
     async fn send(&self, id: u64, body: ControlRequest, fd: Attach<'_>) -> Result<(), ClientError> {
         let payload = encode_control(&ControlMessage { id, body });
+        if payload.len() > MAX_CONTROL_BYTES as usize {
+            return Err(self.too_large(payload.len()));
+        }
         let sent = tokio::time::timeout(SEND_TIMEOUT, async {
             let _g = self.write.lock().await;
             send_with_fd_async(&self.sock, KIND_CONTROL, &payload, fd).await
@@ -605,8 +691,77 @@ impl BrokerClient {
         }
     }
 
-    /// Sends a request and returns its entry in `pending` and the channel its answers arrive on.
+    /// The error for a request of `len` encoded bytes, which is not sent; paged at most every
+    /// [`TOO_LARGE_PAGE_EVERY`].
+    fn too_large(&self, len: usize) -> ClientError {
+        let mut paged = self
+            .too_large_paged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if paged.is_none_or(|t| t.elapsed() >= TOO_LARGE_PAGE_EVERY) {
+            *paged = Some(std::time::Instant::now());
+            tracing::error!(
+                "PAGE: WITNESS-BROKER-REQUEST a {len}-byte request to the witness broker was not sent: the \
+                 broker reads at most {MAX_CONTROL_BYTES} bytes and would have ended on it. The work that \
+                 needed it fails as this host's own (no caller is blamed) and the broker keeps serving. \
+                 No request should be this long: please report it with this line"
+            );
+        }
+        ClientError::TooLarge(format!(
+            "a {len}-byte control frame, over the {MAX_CONTROL_BYTES} bytes the broker reads"
+        ))
+    }
+
+    /// The broker's control version, asked once, before anything else is sent to it: every request
+    /// waits for it, and the broker process serves the broker's connector only once it has passed
+    /// (`zkminer-witness-host`). [`ClientError::Version`] unless it is this build's, with what to
+    /// install. A broker of this build answers the question with its version. One from before the
+    /// question cannot read it and answers `Error{Malformed}` under id 0; that, or any other answer
+    /// under the question's id, is version 0. A channel that ends or a broker that does not answer
+    /// in time is not taken for a version: the next request asks again.
+    pub async fn check_version(&self) -> Result<(), ClientError> {
+        let version = self
+            .version
+            .get_or_try_init(|| async {
+                let asked = self.call_raw(ControlRequest::Version, None, CALL_TIMEOUT);
+                tokio::select! {
+                    answer = asked => match answer {
+                        Ok((ControlResponse::Version { control_version }, None)) => {
+                            Ok(control_version)
+                        }
+                        Ok(_) | Err(ClientError::Refused(_)) => Ok(0),
+                        Err(e) => Err(e),
+                    },
+                    () = self.unread_request.notified() => Ok(0),
+                }
+            })
+            .await?;
+        if *version == zkminer_witness::ipc::CONTROL_VERSION {
+            Ok(())
+        } else {
+            Err(ClientError::Version { broker: *version })
+        }
+    }
+
+    /// Tests whose fake broker answers no `Version`: its version taken as this build's.
+    #[cfg(test)]
+    fn assume_own_version(self) -> Self {
+        let _ = self.version.set(zkminer_witness::ipc::CONTROL_VERSION);
+        self
+    }
+
+    /// [`Self::start_raw`], once the broker's version has passed ([`Self::check_version`]).
     async fn start(
+        &self,
+        body: ControlRequest,
+        fd: Attach<'_>,
+    ) -> Result<(InFlight<'_>, mpsc::Receiver<Answer>), ClientError> {
+        self.check_version().await?;
+        self.start_raw(body, fd).await
+    }
+
+    /// Sends a request and returns its entry in `pending` and the channel its answers arrive on.
+    async fn start_raw(
         &self,
         body: ControlRequest,
         fd: Attach<'_>,
@@ -632,8 +787,19 @@ impl BrokerClient {
         Ok((req, rx))
     }
 
-    /// One request and its one answer, within `limit` (then [`ClientError::Timeout`]).
+    /// [`Self::call_raw`], once the broker's version has passed ([`Self::check_version`]).
     async fn call(
+        &self,
+        body: ControlRequest,
+        fd: Attach<'_>,
+        limit: Duration,
+    ) -> Result<Answer, ClientError> {
+        self.check_version().await?;
+        self.call_raw(body, fd, limit).await
+    }
+
+    /// One request and its one answer, within `limit` (then [`ClientError::Timeout`]).
+    async fn call_raw(
         &self,
         body: ControlRequest,
         fd: Attach<'_>,
@@ -641,7 +807,7 @@ impl BrokerClient {
     ) -> Result<Answer, ClientError> {
         #[cfg(windows)]
         let sent = tokio::time::Instant::now();
-        let (_req, mut rx) = self.start(body, fd).await?;
+        let (_req, mut rx) = self.start_raw(body, fd).await?;
         let answer = tokio::time::timeout(limit, rx.recv()).await;
         #[cfg(windows)]
         if answer.is_err() && limit == CALL_TIMEOUT {
@@ -887,36 +1053,40 @@ impl BrokerClient {
         }
     }
 
+    /// The broker's self-test, from a broker of this miner's build: one that reports another
+    /// control version (or none) is an error ([`ClientError::Version`]), whatever its checks say.
     pub async fn self_test(&self) -> Result<SelfTestResult, ClientError> {
         match self
             .call(ControlRequest::SelfTest, None, SELF_TEST_TIMEOUT)
             .await?
         {
-            (ControlResponse::SelfTest { ok, checks }, None) => Ok(SelfTestResult { ok, checks }),
+            (response, None) => self_test_answer(response),
             _ => Err(ClientError::Protocol),
         }
     }
 
     /// `RefreshPrefixes` (see [`crate::hostinfo::refresh_message`]): returns the prefix count.
+    ///
+    /// A list too long for one frame is sent in parts ([`crate::hostinfo::refresh_parts`]), which
+    /// the broker applies as one list when the last is in; if a part fails, the broker's view is
+    /// unchanged and the next refresh starts over. A list above
+    /// [`zkminer_witness::ipc::MAX_REFRESH_ENTRIES`] is not sent: [`ClientError::TooLarge`].
     pub async fn refresh_prefixes(
         &self,
         prefixes: Vec<IpPrefix>,
         own_addresses: Vec<IpAddr>,
     ) -> Result<u32, ClientError> {
-        match self
-            .call(
-                ControlRequest::RefreshPrefixes {
-                    prefixes,
-                    own_addresses,
-                },
-                None,
-                CALL_TIMEOUT,
-            )
-            .await?
-        {
-            (ControlResponse::PrefixesRefreshed { count }, None) => Ok(count),
-            _ => Err(ClientError::Protocol),
+        let parts = crate::hostinfo::refresh_parts(prefixes, own_addresses)
+            .map_err(|e| ClientError::TooLarge(e.to_string()))?;
+        let _one_at_a_time = self.refresh.lock().await;
+        let mut count = 0;
+        for part in parts {
+            match self.call(part, None, CALL_TIMEOUT).await? {
+                (ControlResponse::PrefixesRefreshed { count: c }, None) => count = c,
+                _ => return Err(ClientError::Protocol),
+            }
         }
+        Ok(count)
     }
 }
 
@@ -934,6 +1104,7 @@ async fn read_loop(
     pending: Pending,
     next_id: Arc<AtomicU64>,
     violation: Arc<Violation>,
+    unread_request: Arc<Notify>,
     #[cfg(windows)] peer: BrokerPeer,
     #[cfg(windows)] silence: Arc<Mutex<Silence>>,
 ) {
@@ -947,6 +1118,13 @@ async fn read_loop(
         // A received fd is owned by the frame: closed with it unless handed on.
         let frame = match read {
             Ok(Some(f)) => f,
+            // A frame the reader gave up on: more descriptors on one message than a frame may
+            // carry, or a frame begun and not finished in its time (`crate::frame_fds`). What it
+            // brought is closed, the stream is out of frame, and it is the broker's doing: not a
+            // channel that closed.
+            Err(FrameError::Io(e)) if crate::frame_fds::refusal(&e).is_some() => {
+                break Some(e.to_string())
+            }
             Ok(None) | Err(FrameError::Io(_)) => break None,
             Err(e) => break Some(format!("a malformed frame ({e})")),
         };
@@ -995,6 +1173,17 @@ async fn read_loop(
             if frame.fd.is_some() && (msg.id == 0 || msg.id >= next_id.load(Ordering::Relaxed)) {
                 break Some("a file descriptor for a request never made".into());
             }
+            // What a broker answers a request it cannot read (a broker from before `Version`).
+            if msg.id == 0
+                && matches!(
+                    msg.body,
+                    ControlResponse::Error {
+                        code: ControlErrorCode::Malformed
+                    }
+                )
+            {
+                unread_request.notify_one();
+            }
             continue;
         };
         match tx.try_send((msg.body, frame.fd)) {
@@ -1015,6 +1204,55 @@ async fn read_loop(
     pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use zkminer_witness::ipc::{decode_control, CONTROL_VERSION};
+
+    /// A broker of this build passes with its checks; one from before the version was reported
+    /// (its answer as it was written then), or of any other version, is refused whatever its
+    /// checks say, in words that name the binary to replace.
+    #[test]
+    fn a_broker_of_another_build_fails_its_self_test() {
+        let answer = |control_version| ControlResponse::SelfTest {
+            ok: true,
+            checks: vec![(SelfTestCheck::SeccompActive, true)],
+            control_version,
+        };
+        let r = self_test_answer(answer(CONTROL_VERSION)).unwrap();
+        assert!(r.ok && r.checks.len() == 1);
+        let old: ControlResponse =
+            decode_control(br#"{"type":"self_test","ok":true,"checks":[["seccomp_active",true]]}"#)
+                .unwrap();
+        for (response, version) in [
+            (old, 0),
+            (answer(0), 0),
+            (answer(CONTROL_VERSION + 1), CONTROL_VERSION + 1),
+        ] {
+            let e = self_test_answer(response).unwrap_err();
+            assert!(
+                matches!(e, ClientError::Version { broker } if broker == version),
+                "{e:?}"
+            );
+            let text = e.to_string();
+            for part in [
+                format!("version {version}, the miner's {CONTROL_VERSION}"),
+                "zkminer-witness-broker that came with this zkminer".to_string(),
+                "[broker] binary".to_string(),
+                "restart the miner".to_string(),
+            ] {
+                assert!(text.contains(&part), "{part}: {text}");
+            }
+            assert!(!text.contains("  "), "{text}");
+        }
+        // Any other answer is the protocol error it was.
+        assert!(matches!(
+            self_test_answer(ControlResponse::Provisioned { ok: Vec::new() }),
+            Err(ClientError::Protocol)
+        ));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::{Read, Write};
@@ -1027,7 +1265,7 @@ mod tests {
         let (miner, broker) = UnixStream::pair().unwrap();
         broker.set_nonblocking(true).unwrap();
         (
-            BrokerClient::new(miner).unwrap(),
+            BrokerClient::new(miner).unwrap().assume_own_version(),
             Arc::new(tokio::net::UnixStream::from_std(broker).unwrap()),
         )
     }
@@ -1101,6 +1339,88 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), c.violated())
             .await
             .expect("a violation")
+    }
+
+    /// A client whose broker's version is still to be asked.
+    fn unchecked_pair() -> (BrokerClient, Arc<tokio::net::UnixStream>) {
+        let (miner, broker) = UnixStream::pair().unwrap();
+        broker.set_nonblocking(true).unwrap();
+        (
+            BrokerClient::new(miner).unwrap(),
+            Arc::new(tokio::net::UnixStream::from_std(broker).unwrap()),
+        )
+    }
+
+    /// The version is asked first: a broker of another version is asked nothing else, and its
+    /// self-test fails with what to install, not with what its connector or checks would say.
+    #[tokio::test]
+    async fn a_broker_of_another_version_is_asked_nothing_else() {
+        let (client, broker) = unchecked_pair();
+        let other = zkminer_witness::ipc::CONTROL_VERSION + 1;
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (msg, _) = request(&broker).await;
+                assert_eq!(msg.body, ControlRequest::Version);
+                let v = ControlResponse::Version {
+                    control_version: other,
+                };
+                answer(&broker, msg.id, v, None).await.unwrap();
+                let more = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    recv_with_fd_async(&broker, MAX_CONTROL_BYTES),
+                )
+                .await;
+                assert!(more.is_err(), "asked more: {more:?}");
+            }
+        });
+        let e = client.self_test().await.unwrap_err();
+        assert!(
+            matches!(e, ClientError::Version { broker } if broker == other),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("not from this miner's build"), "{e}");
+        fake.await.unwrap();
+    }
+
+    /// A broker from before the version was asked cannot read the question and answers it
+    /// `Malformed` under id 0; one that answers it under its id with anything but a version is not
+    /// of this build either. Each is version 0, at once, and is asked nothing else.
+    #[tokio::test]
+    async fn a_broker_that_does_not_answer_its_version_is_version_0() {
+        for under_its_id in [false, true] {
+            let (client, broker) = unchecked_pair();
+            let fake = tokio::spawn({
+                let broker = broker.clone();
+                async move {
+                    let (msg, _) = request(&broker).await;
+                    let id = if under_its_id { msg.id } else { 0 };
+                    let e = ControlResponse::Error {
+                        code: ControlErrorCode::Malformed,
+                    };
+                    answer(&broker, id, e, None).await.unwrap();
+                    let more = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        recv_with_fd_async(&broker, MAX_CONTROL_BYTES),
+                    )
+                    .await;
+                    assert!(more.is_err(), "asked more: {more:?}");
+                }
+            });
+            let r = tokio::time::timeout(Duration::from_secs(5), client.check_version())
+                .await
+                .expect("at once, not at the call's timeout");
+            assert!(
+                matches!(r, Err(ClientError::Version { broker: 0 })),
+                "{r:?}"
+            );
+            let r = client.check_provisioned(Vec::new()).await;
+            assert!(
+                matches!(r, Err(ClientError::Version { broker: 0 })),
+                "{r:?}"
+            );
+            fake.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1246,6 +1566,61 @@ mod tests {
         );
     }
 
+    /// A frame begun and never finished used to leave every descriptor attached to its payload
+    /// bytes in this process (28 a byte: 36 bytes for a thousand, against a limit of 1,024), with
+    /// no end. The first such byte is now a violation, and none of them stays open.
+    #[tokio::test]
+    async fn descriptors_on_an_unfinished_frame_are_a_violation_at_once_and_none_is_kept() {
+        use std::os::fd::AsRawFd;
+        let (client, broker) = pair();
+        let (probe, passed) = passed_fd();
+        // A header announcing the longest payload a control frame may have, one byte of it with
+        // 28 descriptors attached, and nothing more.
+        let len = (MAX_CONTROL_BYTES - 1).to_be_bytes();
+        let header = [KIND_CONTROL, len[0], len[1], len[2], len[3]];
+        let raw = broker.as_raw_fd();
+        assert_eq!(crate::fdpass::sendmsg_fds(raw, &header, &[]).unwrap(), 5);
+        let fds = [passed.as_raw_fd(); 28];
+        assert_eq!(crate::fdpass::sendmsg_fds(raw, b"x", &fds).unwrap(), 1);
+        drop(passed);
+        let why = violated_soon(&client).await;
+        assert!(why.contains("malformed frame"), "{why}");
+        assert!(
+            all_copies_closed(&probe).await,
+            "the miner kept a descriptor of a frame it refused"
+        );
+        // More than its control buffer takes on one message: refused as well, by its own name.
+        let (client, broker) = pair();
+        let (probe, passed) = passed_fd();
+        let raw = broker.as_raw_fd();
+        let fds = [passed.as_raw_fd(); 64];
+        assert_eq!(crate::fdpass::sendmsg_fds(raw, &header, &fds).unwrap(), 5);
+        drop(passed);
+        let why = violated_soon(&client).await;
+        assert!(why.contains("ancillary data truncated"), "{why}");
+        assert!(all_copies_closed(&probe).await);
+    }
+
+    /// A frame has `FRAME_TIMEOUT` from its first byte to its last: a broker that begins one (its
+    /// one descriptor on the header, as the convention has it) and stops is cut off for it, and
+    /// the descriptor is closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_left_unfinished_is_a_violation_and_its_descriptor_is_closed() {
+        use std::os::fd::AsRawFd;
+        let (client, broker) = pair();
+        let (probe, passed) = passed_fd();
+        let header = [KIND_CONTROL, 0, 0, 0, 64];
+        let sent = crate::fdpass::sendmsg_fds(broker.as_raw_fd(), &header, &[passed.as_raw_fd()]);
+        assert_eq!(sent.unwrap(), 5);
+        drop(passed);
+        let limit = crate::fdpass::FRAME_TIMEOUT + Duration::from_secs(5);
+        let why = tokio::time::timeout(limit, client.violated())
+            .await
+            .expect("a violation");
+        assert!(why.contains("left unfinished"), "{why}");
+        assert!(all_copies_closed(&probe).await);
+    }
+
     #[tokio::test]
     async fn a_descriptor_for_a_request_never_made_is_a_violation() {
         let (client, broker) = pair();
@@ -1316,7 +1691,7 @@ mod tests {
                 Err(e) => panic!("{e}"),
             }
         }
-        let client = BrokerClient::new(miner).unwrap();
+        let client = BrokerClient::new(miner).unwrap().assume_own_version();
         let t0 = tokio::time::Instant::now();
         let r = client
             .fetch_artifact(fetch_request(), |_| async { true })
@@ -1406,6 +1781,198 @@ mod tests {
         assert!(client.violation().is_none());
         assert!(all_copies_closed(&probe).await);
     }
+
+    /// A request whose frame would be over the limit ended the broker: its reader refuses the
+    /// frame by its header and its channel ends there. It is not written; the channel carries the
+    /// next request as if nothing had happened.
+    #[tokio::test]
+    async fn a_request_too_long_for_a_frame_is_not_sent() {
+        let (client, broker) = pair();
+        // No envelope names this many sources (8 at most): about 130 KiB of JSON.
+        let long: Vec<(B256, Vec<u8>)> = (0..32).map(|_| (B256::ZERO, vec![0xab; 1024])).collect();
+        let r = client.check_provisioned(long).await;
+        assert!(matches!(r, Err(ClientError::TooLarge(_))), "{r:?}");
+        assert!(client.violation().is_none());
+        assert_eq!(client.pending.lock().unwrap().len(), 0);
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                // The first frame the broker ever sees is the next request, whole.
+                let (msg, _) = request(&broker).await;
+                assert_eq!(
+                    msg.body,
+                    ControlRequest::CheckProvisioned {
+                        sources: Vec::new()
+                    }
+                );
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        });
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
+        fake.await.unwrap();
+    }
+
+    fn many_prefixes(n: u32) -> Vec<IpPrefix> {
+        (0..n)
+            .map(|i| IpPrefix {
+                addr: IpAddr::V6(std::net::Ipv6Addr::from(
+                    (0xfd12_3456_789a_0000_u128 | u128::from(i)) << 64,
+                )),
+                len: 64,
+            })
+            .collect()
+    }
+
+    /// A refresh too long for one frame goes out in parts, each a frame the broker reads, and
+    /// together the list as it was given.
+    #[tokio::test]
+    async fn a_long_refresh_goes_out_in_parts() {
+        let (client, broker) = pair();
+        let prefixes = many_prefixes(2_500);
+        let own: Vec<IpAddr> = vec!["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (mut got, mut got_own, mut frames) = (Vec::new(), Vec::new(), 0u32);
+                loop {
+                    let (msg, _) = request(&broker).await;
+                    let ControlRequest::RefreshPrefixes {
+                        prefixes,
+                        own_addresses,
+                        part,
+                        more,
+                    } = msg.body
+                    else {
+                        panic!("{:?}", msg.body);
+                    };
+                    assert_eq!(part, frames);
+                    frames += 1;
+                    got.extend(prefixes);
+                    got_own.extend(own_addresses);
+                    let count = (got.len() + got_own.len()) as u32;
+                    answer(
+                        &broker,
+                        msg.id,
+                        ControlResponse::PrefixesRefreshed { count },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    if !more {
+                        return (got, got_own, frames);
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            client
+                .refresh_prefixes(prefixes.clone(), own.clone())
+                .await
+                .unwrap(),
+            2_502
+        );
+        assert_eq!(fake.await.unwrap(), (prefixes, own, 3));
+        // More than the broker takes: refused here, nothing sent.
+        let r = client
+            .refresh_prefixes(
+                many_prefixes(zkminer_witness::ipc::MAX_REFRESH_ENTRIES as u32 + 1),
+                Vec::new(),
+            )
+            .await;
+        assert!(matches!(r, Err(ClientError::TooLarge(_))), "{r:?}");
+        assert!(client.violation().is_none());
+    }
+
+    /// A part the broker refuses ends the refresh: no later part is sent after it.
+    #[tokio::test]
+    async fn a_refused_part_ends_the_refresh() {
+        let (client, broker) = pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (first, _) = request(&broker).await;
+                answer(
+                    &broker,
+                    first.id,
+                    ControlResponse::Error {
+                        code: ControlErrorCode::Malformed,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+                // The next frame is the next request, not the refresh's second part.
+                let (next, _) = request(&broker).await;
+                assert_eq!(
+                    next.body,
+                    ControlRequest::CheckProvisioned {
+                        sources: Vec::new()
+                    }
+                );
+                answer(
+                    &broker,
+                    next.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let r = client
+            .refresh_prefixes(many_prefixes(1_500), Vec::new())
+            .await;
+        assert!(
+            matches!(r, Err(ClientError::Refused(ControlErrorCode::Malformed))),
+            "{r:?}"
+        );
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
+        fake.await.unwrap();
+    }
+
+    /// A broker from another build answers its self-test with no control version: the client
+    /// fails the self-test with what to do, without counting it against the broker, and takes
+    /// the same answer from a broker of its own build.
+    #[tokio::test]
+    async fn a_self_test_from_another_builds_broker_is_an_error() {
+        let (client, broker) = pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                for control_version in [0, zkminer_witness::ipc::CONTROL_VERSION] {
+                    let (msg, _) = request(&broker).await;
+                    assert_eq!(msg.body, ControlRequest::SelfTest);
+                    let body = ControlResponse::SelfTest {
+                        ok: true,
+                        checks: Vec::new(),
+                        control_version,
+                    };
+                    answer(&broker, msg.id, body, None).await.unwrap();
+                }
+            }
+        });
+        let r = client.self_test().await;
+        assert!(
+            matches!(r, Err(ClientError::Version { broker: 0 })),
+            "{r:?}"
+        );
+        assert!(client.violation().is_none());
+        assert!(client.self_test().await.unwrap().ok);
+        fake.await.unwrap();
+    }
 }
 
 /// Windows: the same protocol checks over a pipe, this process standing in for the broker (the
@@ -1421,7 +1988,9 @@ mod tests_windows {
 
     fn pair() -> (BrokerClient, Arc<Pipe>) {
         let (miner, broker) = crate::winpipe::pair().unwrap();
-        let client = BrokerClient::new(miner, BrokerPeer::current().unwrap()).unwrap();
+        let client = BrokerClient::new(miner, BrokerPeer::current().unwrap())
+            .unwrap()
+            .assume_own_version();
         (client, Arc::new(Pipe::from_handle(broker).unwrap()))
     }
 
@@ -1557,6 +2126,140 @@ mod tests_windows {
             client.violation().unwrap().contains("sent nothing for 90s"),
             "{:?}",
             client.violation()
+        );
+    }
+
+    /// A client whose broker's version is still to be asked.
+    fn unchecked_pair() -> (BrokerClient, Arc<Pipe>) {
+        let (miner, broker) = crate::winpipe::pair().unwrap();
+        let client = BrokerClient::new(miner, BrokerPeer::current().unwrap()).unwrap();
+        (client, Arc::new(Pipe::from_handle(broker).unwrap()))
+    }
+
+    /// The version is asked first: a broker of another version is asked nothing else, and its
+    /// self-test fails with what to install, not with what its connector or checks would say.
+    #[tokio::test]
+    async fn a_broker_of_another_version_is_asked_nothing_else() {
+        let (client, broker) = unchecked_pair();
+        let other = zkminer_witness::ipc::CONTROL_VERSION + 1;
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (msg, _) = request(&broker).await;
+                assert_eq!(msg.body, ControlRequest::Version);
+                let v = ControlResponse::Version {
+                    control_version: other,
+                };
+                answer(&broker, msg.id, v, None).await.unwrap();
+                let more = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    recv_with_fd_async(&broker, MAX_CONTROL_BYTES),
+                )
+                .await;
+                assert!(more.is_err(), "asked more: {more:?}");
+            }
+        });
+        let e = client.self_test().await.unwrap_err();
+        assert!(
+            matches!(e, ClientError::Version { broker } if broker == other),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("not from this miner's build"), "{e}");
+        let r = client.check_provisioned(Vec::new()).await;
+        assert!(matches!(r, Err(ClientError::Version { .. })), "{r:?}");
+        fake.await.unwrap();
+    }
+
+    /// A broker from before the version was asked cannot read the question and answers it
+    /// `Malformed` under id 0; one that answers it under its id with anything but a version is not
+    /// of this build either. Each is version 0, at once, and is asked nothing else.
+    #[tokio::test]
+    async fn a_broker_that_does_not_answer_its_version_is_version_0() {
+        for under_its_id in [false, true] {
+            let (client, broker) = unchecked_pair();
+            let fake = tokio::spawn({
+                let broker = broker.clone();
+                async move {
+                    let (msg, _) = request(&broker).await;
+                    let id = if under_its_id { msg.id } else { 0 };
+                    let e = ControlResponse::Error {
+                        code: ControlErrorCode::Malformed,
+                    };
+                    answer(&broker, id, e, None).await.unwrap();
+                    let more = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        recv_with_fd_async(&broker, MAX_CONTROL_BYTES),
+                    )
+                    .await;
+                    assert!(more.is_err(), "asked more: {more:?}");
+                }
+            });
+            let r = tokio::time::timeout(Duration::from_secs(5), client.check_version())
+                .await
+                .expect("at once, not at the call's timeout");
+            assert!(
+                matches!(r, Err(ClientError::Version { broker: 0 })),
+                "{r:?}"
+            );
+            let r = client.check_provisioned(Vec::new()).await;
+            assert!(
+                matches!(r, Err(ClientError::Version { broker: 0 })),
+                "{r:?}"
+            );
+            fake.await.unwrap();
+        }
+    }
+
+    /// A broker of this version is asked once, by the first requests together; then they go.
+    #[tokio::test]
+    async fn the_version_is_asked_once_and_then_requests_go() {
+        let (client, broker) = unchecked_pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (msg, _) = request(&broker).await;
+                assert_eq!(msg.body, ControlRequest::Version);
+                let v = ControlResponse::Version {
+                    control_version: zkminer_witness::ipc::CONTROL_VERSION,
+                };
+                answer(&broker, msg.id, v, None).await.unwrap();
+                for _ in 0..2 {
+                    let (msg, _) = request(&broker).await;
+                    assert!(
+                        matches!(msg.body, ControlRequest::CheckProvisioned { .. }),
+                        "{:?}",
+                        msg.body
+                    );
+                    let ok = ControlResponse::Provisioned { ok: Vec::new() };
+                    answer(&broker, msg.id, ok, None).await.unwrap();
+                }
+            }
+        });
+        let (a, b) = tokio::join!(
+            client.check_provisioned(Vec::new()),
+            client.check_provisioned(Vec::new())
+        );
+        assert!(a.unwrap().is_empty() && b.unwrap().is_empty());
+        fake.await.unwrap();
+    }
+
+    /// A frame has `FRAME_TIMEOUT` from its first byte to its last on Windows as on Linux: a broker
+    /// that begins one and stops is cut off for it then, whether or not a call is waiting (the
+    /// silence rule judges only while calls wait, and 90 s on).
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_left_unfinished_is_a_violation() {
+        let (client, broker) = pair();
+        broker.send_all(&[KIND_CONTROL, 0, 0, 0, 64]).await.unwrap();
+        let t0 = tokio::time::Instant::now();
+        let limit = crate::fdpass::FRAME_TIMEOUT + Duration::from_secs(5);
+        let why = tokio::time::timeout(limit, client.violated())
+            .await
+            .expect("a violation");
+        assert!(why.contains("left unfinished"), "{why}");
+        assert!(
+            t0.elapsed() >= crate::fdpass::FRAME_TIMEOUT,
+            "{:?}",
+            t0.elapsed()
         );
     }
 
@@ -1917,6 +2620,167 @@ mod tests_windows {
         assert!(closed(&probe).await);
     }
 
+    /// A request whose frame would be over the limit ended the broker: its reader refuses the
+    /// frame by its header and its channel ends there. It is not written; the channel carries the
+    /// next request as if nothing had happened.
+    #[tokio::test]
+    async fn a_request_too_long_for_a_frame_is_not_sent() {
+        let (client, broker) = pair();
+        // No envelope names this many sources (8 at most): about 130 KiB of JSON.
+        let long: Vec<(B256, Vec<u8>)> = (0..32).map(|_| (B256::ZERO, vec![0xab; 1024])).collect();
+        let r = client.check_provisioned(long).await;
+        assert!(matches!(r, Err(ClientError::TooLarge(_))), "{r:?}");
+        assert!(client.violation().is_none());
+        assert_eq!(client.pending.lock().unwrap().len(), 0);
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                // The first frame the broker ever sees is the next request, whole.
+                let (msg, _) = request(&broker).await;
+                assert_eq!(
+                    msg.body,
+                    ControlRequest::CheckProvisioned {
+                        sources: Vec::new()
+                    }
+                );
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        });
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
+        fake.await.unwrap();
+    }
+
+    fn many_prefixes(n: u32) -> Vec<IpPrefix> {
+        (0..n)
+            .map(|i| IpPrefix {
+                addr: IpAddr::V6(std::net::Ipv6Addr::from(
+                    (0xfd12_3456_789a_0000_u128 | u128::from(i)) << 64,
+                )),
+                len: 64,
+            })
+            .collect()
+    }
+
+    /// A refresh too long for one frame goes out in parts, each a frame the broker reads, and
+    /// together the list as it was given.
+    #[tokio::test]
+    async fn a_long_refresh_goes_out_in_parts() {
+        let (client, broker) = pair();
+        let prefixes = many_prefixes(2_500);
+        let own: Vec<IpAddr> = vec!["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (mut got, mut got_own, mut frames) = (Vec::new(), Vec::new(), 0u32);
+                loop {
+                    let (msg, _) = request(&broker).await;
+                    let ControlRequest::RefreshPrefixes {
+                        prefixes,
+                        own_addresses,
+                        part,
+                        more,
+                    } = msg.body
+                    else {
+                        panic!("{:?}", msg.body);
+                    };
+                    assert_eq!(part, frames);
+                    frames += 1;
+                    got.extend(prefixes);
+                    got_own.extend(own_addresses);
+                    let count = (got.len() + got_own.len()) as u32;
+                    answer(
+                        &broker,
+                        msg.id,
+                        ControlResponse::PrefixesRefreshed { count },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    if !more {
+                        return (got, got_own, frames);
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            client
+                .refresh_prefixes(prefixes.clone(), own.clone())
+                .await
+                .unwrap(),
+            2_502
+        );
+        assert_eq!(fake.await.unwrap(), (prefixes, own, 3));
+        // More than the broker takes: refused here, nothing sent.
+        let r = client
+            .refresh_prefixes(
+                many_prefixes(zkminer_witness::ipc::MAX_REFRESH_ENTRIES as u32 + 1),
+                Vec::new(),
+            )
+            .await;
+        assert!(matches!(r, Err(ClientError::TooLarge(_))), "{r:?}");
+        assert!(client.violation().is_none());
+    }
+
+    /// A part the broker refuses ends the refresh: no later part is sent after it.
+    #[tokio::test]
+    async fn a_refused_part_ends_the_refresh() {
+        let (client, broker) = pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (first, _) = request(&broker).await;
+                answer(
+                    &broker,
+                    first.id,
+                    ControlResponse::Error {
+                        code: ControlErrorCode::Malformed,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+                // The next frame is the next request, not the refresh's second part.
+                let (next, _) = request(&broker).await;
+                assert_eq!(
+                    next.body,
+                    ControlRequest::CheckProvisioned {
+                        sources: Vec::new()
+                    }
+                );
+                answer(
+                    &broker,
+                    next.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let r = client
+            .refresh_prefixes(many_prefixes(1_500), Vec::new())
+            .await;
+        assert!(
+            matches!(r, Err(ClientError::Refused(ControlErrorCode::Malformed))),
+            "{r:?}"
+        );
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
+        fake.await.unwrap();
+    }
+
     #[test]
     fn runners_are_killed_with_the_set_and_after_it_closes() {
         let set = RunnerCgroups::default();
@@ -1938,5 +2802,36 @@ mod tests_windows {
             "registered after the end: killed at once"
         );
         assert_eq!(killed.load(Ordering::SeqCst), 2);
+    }
+
+    /// A broker from another build answers its self-test with no control version: the client
+    /// fails the self-test with what to do, without counting it against the broker, and takes
+    /// the same answer from a broker of its own build.
+    #[tokio::test]
+    async fn a_self_test_from_another_builds_broker_is_an_error() {
+        let (client, broker) = pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                for control_version in [0, zkminer_witness::ipc::CONTROL_VERSION] {
+                    let (msg, _) = request(&broker).await;
+                    assert_eq!(msg.body, ControlRequest::SelfTest);
+                    let body = ControlResponse::SelfTest {
+                        ok: true,
+                        checks: Vec::new(),
+                        control_version,
+                    };
+                    answer(&broker, msg.id, body, None).await.unwrap();
+                }
+            }
+        });
+        let r = client.self_test().await;
+        assert!(
+            matches!(r, Err(ClientError::Version { broker: 0 })),
+            "{r:?}"
+        );
+        assert!(client.violation().is_none());
+        assert!(client.self_test().await.unwrap().ok);
+        fake.await.unwrap();
     }
 }

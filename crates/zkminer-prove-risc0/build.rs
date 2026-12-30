@@ -111,7 +111,15 @@ fn build_grind_kernel() {
     println!("cargo:rustc-cfg=grind_kernel");
 }
 
+// Windows: the manifest every zk-miner program embeds (UTF-8 as its ANSI code page, long paths).
+// The Groth16 provers and the Intel kernels of the risc0 fork open files through narrow calls, so
+// a profile path with a letter outside ASCII needs it.
+#[path = "../zkminer-prover-protocol/src/windows_manifest.rs"]
+mod windows_manifest;
+
 fn main() {
+    windows_manifest::embed_in_this_crates_binaries();
+
     // The Intel worker loads its SYCL kernels from shared libraries the risc0 -sys crates build (and
     // oneAPI's SYCL runtime), none of which is on the system's search path and none of which the build
     // gives an rpath. Look for them in `zkminer-intel/lib/` next to the binary, where

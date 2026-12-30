@@ -3,7 +3,10 @@
 //! Each check the miner makes before it claims, run once and printed with a verdict: the config and
 //! key, the chain and the deployment, gas and stake, and card by card what this host can prove (the
 //! same table `zkminer run` prints at startup). Signs and sends nothing, and starts no worker, so it
-//! is safe beside a running miner.
+//! is safe beside a running miner: what goes out is read-only RPC calls and, in public mode, the
+//! near-hop probes the miner sends before every requester connection, to the `[chain] rpc_url`
+//! endpoint's public address and, only while `[egress] discover_public_addresses` is on,
+//! Cloudflare's and Google's public resolvers (port 443; no data is written).
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -28,22 +31,40 @@ struct Report {
 }
 
 impl Report {
+    /// One line of the report. Whatever `what` and `detail` quote (an RPC's answer, a file's
+    /// name, a card's), it is one line with nothing a terminal would act on ([`printable`]).
     fn say(&mut self, level: Level, what: &str, detail: impl AsRef<str>) {
+        self.put(level, printable(what), printable(detail.as_ref()));
+    }
+
+    /// [`Self::say`] for a detail of several lines (a TOML parser's excerpt of the config file):
+    /// each line as `say` prints one, those after the first indented under it, so none reads as
+    /// a verdict of its own.
+    fn say_lines(&mut self, level: Level, what: &str, detail: &str) {
+        let lines: Vec<String> = detail.lines().map(printable).collect();
+        self.put(level, printable(what), lines.join("\n         "));
+    }
+
+    fn put(&mut self, level: Level, what: String, detail: String) {
+        match level {
+            Level::Warn => self.warnings += 1,
+            Level::Fail => self.failures += 1,
+            _ => {}
+        }
+        println!("{}", Self::line(level, &what, &detail));
+        #[cfg(test)]
+        self.lines.push((level, what, detail));
+    }
+
+    /// A verdict as printed.
+    fn line(level: Level, what: &str, detail: &str) -> String {
         let tag = match level {
             Level::Pass => "  ok  ",
             Level::Info => "  --  ",
             Level::Warn => " WARN ",
             Level::Fail => " FAIL ",
         };
-        match level {
-            Level::Warn => self.warnings += 1,
-            Level::Fail => self.failures += 1,
-            _ => {}
-        }
-        println!("[{tag}] {what}: {}", detail.as_ref());
-        #[cfg(test)]
-        self.lines
-            .push((level, what.to_string(), detail.as_ref().to_string()));
+        format!("[{tag}] {what}: {detail}")
     }
 
     fn section(&self, title: &str) {
@@ -60,10 +81,28 @@ fn rpc_host(url: &str) -> String {
     host.rsplit_once('@').map_or(host, |(_, h)| h).to_string()
 }
 
-/// An error's text with any URL in it reduced to its host: transport errors quote the request URL,
-/// and providers put API keys in its path or query.
+/// `text` as a report line shows it: each control character, bidi control and line separator as
+/// a space. A line may quote what an RPC answered, name a file another user of this host made, or
+/// a card as its driver names it, and the terminal would act on an escape sequence or a line
+/// break in it: erase the verdicts above, hide those below, or print a passing line of its own.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// An error's text for a report line: its context chain as one bounded line with no control
+/// character (an RPC's own error message is part of it, and a body that is not JSON is quoted
+/// whole) and any URL reduced to its host: transport errors quote the request URL, and providers
+/// put API keys in its path or query.
 fn redact(e: &anyhow::Error) -> String {
-    super::simulate::redact_urls(&format!("{e:#}"))
+    crate::logging::clean_line(&format!("{e:#}"))
 }
 
 /// Free bytes on the filesystem holding `path`.
@@ -161,64 +200,224 @@ fn key_on_disk_warning(
     })
 }
 
-/// Windows, Low-integrity workers on: what to say of the key file, `.env` and the journal found
-/// without a label that keeps the workers from reading them
-/// (`windows_sandbox::secrets_unlabelled`), given as (file, whether this account can label it).
+/// What `doctor` says of a secret whose presence could not be told (`why`): the miner refuses Low
+/// workers beside it as beside one it cannot protect.
 #[cfg(any(windows, test))]
-fn secret_label_findings(unlabelled: &[(PathBuf, bool)]) -> Vec<(Level, String)> {
+fn unexaminable_secret_finding(file: &Path, why: &str) -> (Level, String) {
+    (
+        Level::Fail,
+        format!(
+            "{} {why}, so it may be there unprotected, and the miner starts no worker while it \
+             cannot be examined (PAGE: SECRETS-UNLABELLED)",
+            file.display()
+        ),
+    )
+}
+
+/// Windows, Low-integrity workers on: what to say of the state directory, the key file, `.env` and
+/// the journal found without a label that keeps the workers from reading them
+/// (`windows_sandbox::secrets_unlabelled`), given as (file, whether this account can label it, or
+/// why it could not be examined), and whether a miner runs under this home (`running`: a lock
+/// probe). One this account can label fails only while a miner runs, whose workers can read it
+/// until it labels it again; with none running it is labelled at the next start, before any
+/// worker, so it is said (`zkminer init`, a config written by hand, an upgrade, come here).
+/// This account as an `icacls` argument names it, by SID, so the line works on a Windows in any
+/// language (`windows_sandbox::own_sid_arg`); `*<this account's SID>` elsewhere (tests).
+#[cfg(any(windows, test))]
+fn own_sid_arg() -> String {
+    #[cfg(windows)]
+    return zkminer_prover::windows_sandbox::own_sid_arg();
+    #[cfg(not(windows))]
+    "*<this account's SID>".to_string()
+}
+
+#[cfg(any(windows, test))]
+fn secret_label_findings(
+    unlabelled: &[(PathBuf, Result<bool, String>)],
+    running: bool,
+) -> Vec<(Level, String)> {
     unlabelled
         .iter()
-        .map(|(file, labellable)| {
-            if *labellable {
-                (
-                    Level::Info,
-                    format!(
-                        "{} is not labelled yet: the miner labels it unreadable to its \
-                         Low-integrity workers when it starts",
-                        file.display()
-                    ),
-                )
-            } else {
-                (
-                    Level::Fail,
-                    format!(
-                        "{} cannot be labelled unreadable to Low-integrity workers by this account \
-                         (it is private to it without the right to change its owner), so the \
-                         miner starts no worker (PAGE: SECRETS-UNLABELLED). As an administrator, \
-                         run `icacls \"{}\" /grant <account>:(WO)`, or make the account its owner",
-                        file.display(),
-                        file.display()
-                    ),
-                )
-            }
+        .map(|(file, labellable)| match labellable {
+            Ok(true) if file.is_dir() => (
+                if running { Level::Fail } else { Level::Info },
+                format!(
+                    "{} itself carries no label closing it to Low-integrity workers: one could hold \
+                     it open and keep the miner from saving its journal. {}",
+                    file.display(),
+                    if running {
+                        "The running miner labels it again before its next worker and within 2 \
+                         minutes (PAGE: SECRET-WAS-OPEN)"
+                    } else {
+                        "It is labelled at the miner's next start, before any worker"
+                    }
+                ),
+            ),
+            Ok(true) if !running => (
+                Level::Info,
+                format!(
+                    "{} is not labelled closed to Low-integrity workers yet, or carries an older \
+                     label: it is labelled at the miner's next start, before any worker",
+                    file.display()
+                ),
+            ),
+            // A failure, not a note: a miner running now has workers that can read it until it
+            // labels it again (before its next worker, and every 2 minutes).
+            Ok(true) => (
+                Level::Fail,
+                format!(
+                    "{} is not labelled closed to Low-integrity workers (never yet, by an older \
+                     label, or it was replaced since: an editor's save by renaming, a restore, an \
+                     unpack). The running miner's workers can read it until the miner labels it \
+                     again, before its next worker and within 2 minutes (PAGE: SECRET-WAS-OPEN). \
+                     If it holds the key, consider the key exposed",
+                    file.display()
+                ),
+            ),
+            Ok(false) => (
+                Level::Fail,
+                format!(
+                    "{} cannot be labelled unreadable to Low-integrity workers by this account (it \
+                     is private to it without the right to change its owner), so the miner starts \
+                     no worker (PAGE: SECRETS-UNLABELLED). As an administrator, in cmd or \
+                     PowerShell, run `icacls \"{}\" /grant \"{}:(WO)\"`, or make the account its \
+                     owner",
+                    file.display(),
+                    file.display(),
+                    own_sid_arg()
+                ),
+            ),
+            Err(why) => unexaminable_secret_finding(file, why),
         })
         .collect()
 }
 
-/// Windows, an `env` key source: what to say of each copy of the key's variable `var` kept in the
-/// registry (`zkminer_config::wallet_win`), given as (where, readable by every user of this PC).
-/// Both fail: a machine-wide copy is readable by every user, and with a copy in the user's own
-/// environment no Low worker starts (`windows_sandbox::other_key_copies`). Each gives the steps
-/// that keep the key: import, check the address, then delete (`wallet::key_env_move_steps`).
+/// Windows: what to say of the miner's config file at `path` that others may open (`exposure`:
+/// `wallet::secret_file_exposure`), whatever the workers' integrity: another account of the PC, or
+/// an AppContainer (the witness sandboxes), which reads it through the label. A failure, as it is
+/// open now, miner or not: the miner makes it private at its start when this account owns it, and
+/// otherwise pages it (CONFIG-READABLE) and starts no witness sandbox.
 #[cfg(any(windows, test))]
-fn key_env_copy_findings(var: &str, copies: &[(String, bool)]) -> Vec<(Level, String)> {
+fn config_privacy_finding(
+    path: &Path,
+    exposure: Result<Option<zkminer_config::wallet::KeyFileExposure>, String>,
+) -> Option<(Level, String)> {
+    match exposure {
+        Ok(None) => None,
+        Ok(Some(e)) => Some((
+            Level::Fail,
+            format!(
+                "{} can be opened by others ({}): other accounts of this PC, and AppContainers (the \
+                 witness sandboxes among them), which read it whatever its label, could read its \
+                 RPC URLs and any provider key in them. The miner makes it this account's alone at \
+                 its start if this account owns it; otherwise it pages CONFIG-READABLE and starts \
+                 no witness sandbox. As its owner or an administrator, in cmd or PowerShell, run \
+                 `{}`, and replace a provider key it held",
+                path.display(),
+                e.why,
+                e.fix
+            ),
+        )),
+        Err(e) => Some((Level::Warn, e)),
+    }
+}
+
+/// Windows, Low-integrity workers on: what to say of the witness broker's config and key files a
+/// Low worker could read (`windows_sandbox::broker_files_exposed`), given as (file, whether this
+/// account can change its DACL, or why it could not be examined), and whether a miner runs
+/// (`running`): as [`secret_label_findings`], one the miner fixes at its start fails only while one
+/// runs.
+#[cfg(any(windows, test))]
+fn broker_file_findings(
+    exposed: &[(PathBuf, Result<bool, String>)],
+    running: bool,
+) -> Vec<(Level, String)> {
+    exposed
+        .iter()
+        .map(|(file, fixable)| match fixable {
+            Ok(true) if !running => (
+                Level::Info,
+                format!(
+                    "{} is readable to Low-integrity workers yet: the miner gives it the DACL that \
+                     grants it to itself and the broker only at its next start, before any worker",
+                    file.display()
+                ),
+            ),
+            Ok(true) => (
+                Level::Fail,
+                format!(
+                    "{} is readable to Low-integrity workers: a running miner's workers can read it \
+                     until the miner gives it back the DACL that grants it to itself and the broker \
+                     only (before its next worker, and within 2 minutes: PAGE: SECRET-WAS-OPEN); a \
+                     stopped miner gives it that DACL when it starts",
+                    file.display()
+                ),
+            ),
+            Ok(false) => (
+                Level::Fail,
+                format!(
+                    "{} is readable to Low-integrity workers, and this account cannot change its \
+                     DACL, so the miner starts no worker (PAGE: SECRETS-UNLABELLED). As an \
+                     administrator, in cmd or PowerShell, run `icacls \"{}\" /setowner \"{}\"`",
+                    file.display(),
+                    file.display(),
+                    own_sid_arg()
+                ),
+            ),
+            Err(why) => unexaminable_secret_finding(file, why),
+        })
+        .collect()
+}
+
+/// Windows, whatever the key source: what to say of each copy, kept in the registry
+/// (`zkminer_config::wallet_win`), of the variable `var`, one the key is or was given as
+/// (`wallet::key_env_names` of `wallet`), given as (where, readable by every user of this PC).
+/// Both fail: a machine-wide copy is readable by every user, and with either no Low worker starts
+/// (`windows_sandbox::other_key_copies`). Each gives the steps
+/// that keep the key (`wallet::key_env_copy_steps`): for the variable an `env` key is read from,
+/// import, check the address, then delete; for another (the key moved to a key file), check the
+/// address, then delete.
+#[cfg(any(windows, test))]
+fn key_env_copy_findings(
+    wallet: &zkminer_config::config::WalletConfig,
+    var: &str,
+    copies: &[(String, bool)],
+) -> Vec<(Level, String)> {
     copies
         .iter()
         .map(|(place, machine_wide)| {
-            let steps = zkminer_config::wallet::key_env_move_steps(var, place);
+            let steps = zkminer_config::wallet::key_env_copy_steps(wallet, var, place);
             let what = if *machine_wide {
                 "every user of this PC can read it there, and so can any process of theirs, \
-                 Low-integrity ones included"
+                 Low-integrity ones included, so no Low worker starts while it exists (PAGE: \
+                 SECRETS-UNLABELLED)"
             } else {
                 "every process of this user can read it there, Low-integrity workers included, so \
                  no Low worker starts while it exists (PAGE: SECRETS-UNLABELLED)"
             };
             (
                 Level::Fail,
-                format!("{place} holds the key's variable: {what}. Move the key: {steps}"),
+                format!("{place} holds a copy of the key's variable: {what}. {steps}"),
             )
         })
         .collect()
+}
+
+/// Windows: what to say of a key file other accounts of this PC may open
+/// (`wallet::windows_key_file_exposure`): the miner pages it (`KEY-FILE-READABLE`) at every start,
+/// and its label keeps out only this user's Low-integrity processes.
+#[cfg(any(windows, test))]
+fn key_file_readable_finding(
+    key_file: &str,
+    exposure: &zkminer_config::wallet::KeyFileExposure,
+) -> String {
+    format!(
+        "the key file {key_file} ({}) can be read or changed by other accounts of this PC, whatever \
+         its label (`zkminer run` pages KEY-FILE-READABLE). As its owner or an administrator, in \
+         cmd or PowerShell, run `{}`; if another account could read it, consider the key exposed \
+         and rotate it",
+        exposure.why, exposure.fix
+    )
 }
 
 /// A key file inside a folder a sync client uploads (review 7 HT-1): it has left this PC, and old
@@ -237,16 +436,24 @@ fn cloud_key_file_finding(key_file: &str, folder: Option<String>) -> Option<Stri
 
 async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
     report.section("Chain and funds");
+    // A fixed price that leaves a fulfil's fee ladder no step (what `run` says at start).
+    if let Some(warning) = zkminer_chain::client::fixed_price_flat_ladder(
+        config.chain.gas_price_gwei,
+        config.chain.fee_ceiling_gwei,
+    ) {
+        report.say(Level::Warn, "fees", warning);
+    }
     // Before the key is loaded: a copy kept in the registry is there whether or not this
-    // process was given the variable.
+    // process was given the variable, under any name the key is or was given as, whatever the key
+    // source (a copy outlives a move of the key to a key file).
     #[cfg(windows)]
-    if config.wallet.key_source == "env" {
+    for var in zkminer_config::wallet::key_env_names(&config.wallet) {
         let copies: Vec<(String, bool)> =
-            zkminer_config::wallet_win::persisted_key_env_copies(&config.wallet.key_env_var)
+            zkminer_config::wallet_win::persisted_key_env_copies(&var)
                 .into_iter()
                 .map(|c| (c.location, c.machine_wide))
                 .collect();
-        for (level, finding) in key_env_copy_findings(&config.wallet.key_env_var, &copies) {
+        for (level, finding) in key_env_copy_findings(&config.wallet, &var, &copies) {
             report.say(level, "key", finding);
         }
     }
@@ -255,6 +462,18 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
             let folder = zkminer_config::wallet::cloud_synced_folder(Path::new(key_file));
             if let Some(finding) = cloud_key_file_finding(key_file, folder) {
                 report.say(Level::Fail, "key", finding);
+            }
+            // Windows: other accounts of this PC that may open it (its DACL), which no label
+            // keeps out.
+            #[cfg(windows)]
+            if let Some(exposure) =
+                zkminer_config::wallet::windows_key_file_exposure(Path::new(key_file))
+            {
+                report.say(
+                    Level::Fail,
+                    "key",
+                    key_file_readable_finding(key_file, &exposure),
+                );
             }
         }
     }
@@ -284,6 +503,80 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
     ) {
         report.say(Level::Warn, "key", warning);
     }
+    // The state directory (or what it links to): this account's alone, or the miner refuses to
+    // start (`wallet::ensure_private_state_dir`, which repairs one this account owns).
+    // Windows: PowerShell logging on by policy keeps a key typed into PowerShell in an event log
+    // others read: said whenever it is on, and as a failure when the key was given as a variable.
+    #[cfg(windows)]
+    {
+        let logging = zkminer_config::wallet_win::powershell_logging();
+        match zkminer_config::wallet::powershell_logging_text(&config.wallet, &logging) {
+            // A warning: whether the key ever went through PowerShell cannot be told from here.
+            Some(text) => report.say(
+                Level::Warn,
+                "key",
+                format!("{text} (PAGE: KEY-IN-POWERSHELL-LOG, once for a key)"),
+            ),
+            None if !logging.is_empty() => report.say(
+                Level::Warn,
+                "key",
+                format!(
+                    "this PC's policy turns on PowerShell {}: never type or paste the key into \
+                     PowerShell (it would be kept in an event log every account that signs in \
+                     here and this account's Low-integrity workers may read); keep it in a key \
+                     file (`zkminer init --generate-key`)",
+                    logging.join(", ")
+                ),
+            ),
+            None => {}
+        }
+    }
+    // Windows: a profile Windows deletes or resets at sign-out keeps nothing of the miner's; a
+    // roaming one carries the key to a server and every PC the account signs in to.
+    #[cfg(windows)]
+    if let Some(flags) = zkminer_config::wallet::profile_type() {
+        let home = dirs::home_dir().unwrap_or_default();
+        match zkminer_config::wallet::profile_verdict(flags, &home) {
+            Err(why) => report.say(Level::Fail, "profile", why),
+            Ok(Some(warning)) => report.say(Level::Warn, "profile", warning),
+            Ok(None) => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        let state = ZkMinerConfig::default_dir();
+        if state.is_dir() {
+            match zkminer_config::wallet::state_dir_exposure(&state) {
+                Ok(open) if open.is_empty() => {}
+                Ok(open) => report.say(
+                    Level::Fail,
+                    "state",
+                    format!(
+                        "{} is open to other accounts of this PC ({}): any of them could leave a stop \
+                         request the miner obeys, take its lock or read its files. The miner makes it \
+                         this account's alone at its next start where this account owns it, and \
+                         refuses to start otherwise",
+                        state.display(),
+                        open.join("; ")
+                    ),
+                ),
+                Err(e) => report.say(
+                    Level::Warn,
+                    "state",
+                    format!("{}: its owner and ACL could not be read ({e})", state.display()),
+                ),
+            }
+        }
+    }
+    // Whatever the workers' integrity: the config's DACL (an AppContainer reads through a label).
+    #[cfg(windows)]
+    if let Some(path) = config.source.as_deref() {
+        if let Some((level, finding)) =
+            config_privacy_finding(path, zkminer_config::wallet::secret_file_exposure(path))
+        {
+            report.say(level, "config", finding);
+        }
+    }
     // With Low-integrity workers, the label that keeps them from the key: there, or settable.
     #[cfg(windows)]
     if zkminer_prover::windows_sandbox::low_il_workers() {
@@ -295,17 +588,66 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
             key_file,
             &home,
             &crate::journal::JobJournal::default_path(),
+            config.source.as_deref(),
         );
-        for (level, finding) in secret_label_findings(&unlabelled) {
+        let running = miner_running() == Some(true);
+        // A config this account cannot label but whose DACL closes it to every other account and
+        // every AppContainer stops no worker (it holds no signing key): said, as the miner pages it.
+        let (closed_configs, unlabelled): (Vec<_>, Vec<_>) =
+            unlabelled.into_iter().partition(|(path, labellable)| {
+                *labellable == Ok(false)
+                    && (config.source.as_deref() == Some(path.as_path())
+                        || *path == ZkMinerConfig::default_path())
+                    && zkminer_prover::windows_sandbox::config_closed_by_dacl(path)
+            });
+        for (path, _) in &closed_configs {
+            report.say(
+                Level::Warn,
+                "config",
+                format!(
+                    "{} (PAGE: CONFIG-UNLABELLED)",
+                    zkminer_prover::windows_sandbox::config_unlabelled_text(
+                        path,
+                        "this account may not change its label"
+                    )
+                ),
+            );
+        }
+        for (level, finding) in secret_label_findings(&unlabelled, running) {
             report.say(level, "key", finding);
+        }
+        // PowerShell's histories: labelled on this PC; on a network share, read for the key's
+        // variables, as the miner does (no label holds there).
+        if let Some(appdata) = dirs::config_dir() {
+            let histories = zkminer_prover::windows_sandbox::histories_unlabelled(&appdata);
+            for (level, finding) in secret_label_findings(&histories, running) {
+                report.say(level, "key", finding);
+            }
+            for (refuses, finding) in
+                zkminer_prover::windows_sandbox::remote_history_findings(&config.wallet, &appdata)
+            {
+                report.say(
+                    if refuses { Level::Fail } else { Level::Warn },
+                    "key",
+                    finding,
+                );
+            }
+        }
+        let exposed = zkminer_prover::windows_sandbox::broker_files_exposed(
+            &super::run::broker_files(config),
+        );
+        for (level, finding) in broker_file_findings(&exposed, running) {
+            report.say(level, "broker keys", finding);
         }
         // Old unlabelled copies in Volume Shadow Copies: the miner refuses Low workers on an
         // exposure (SECRETS-IN-SNAPSHOT), and only warns of what it could not check.
         let snapshots = zkminer_prover::windows_snapshots::inspect(
             key_file,
-            (config.wallet.key_source == "env").then_some(config.wallet.key_env_var.as_str()),
+            &zkminer_config::wallet::key_env_names(&config.wallet),
             Some(&home),
             dirs::config_dir().as_deref(),
+            config.source.as_deref(),
+            &super::run::broker_files(config),
         );
         if let Some(refusal) = snapshots.refusal() {
             report.say(
@@ -316,6 +658,33 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
         }
         if let Some(warning) = snapshots.warning() {
             report.say(Level::Warn, "key", warning);
+        }
+        if let Some(warning) = snapshots.provider_warning() {
+            report.say(
+                Level::Warn,
+                "config",
+                format!("{warning} (PAGE: PROVIDER-KEYS-IN-SNAPSHOT)"),
+            );
+        }
+    }
+    // A proxy that carries an endpoint's requests (a variable, or Windows' own setting); for an
+    // endpoint on this machine, who listens there, as the RPC clients check it before each request
+    // (Windows).
+    for (what, url) in [
+        ("[chain] rpc_url", Some(config.chain.rpc_url.as_str())),
+        ("[artifacts] rpc_url", config.artifacts.rpc_url.as_deref()),
+    ] {
+        use zkminer_chain::rpc_path::listener::{doctor_line, DoctorLine};
+        let Some(url) = url else { continue };
+        match zkminer_chain::rpc_path::proxy::doctor_line(what, url) {
+            Ok(t) => report.say(Level::Pass, "proxy", t),
+            Err(t) => report.say(Level::Warn, "proxy", t),
+        }
+        match doctor_line(what, url, &config.chain.rpc_listener_accounts) {
+            Some(DoctorLine::Pass(t)) => report.say(Level::Pass, "RPC listener", t),
+            Some(DoctorLine::Info(t)) => report.say(Level::Info, "RPC listener", t),
+            Some(DoctorLine::Fail(t)) => report.say(Level::Fail, "RPC listener", t),
+            None => {}
         }
     }
     let host = rpc_host(&config.chain.rpc_url);
@@ -457,7 +826,11 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
         Err(e) => report.say(Level::Warn, "stake", format!("unreadable: {}", redact(&e))),
     }
     // The slash latch: tripped, `run` takes no new work until `zkminer resume-claims`.
-    let (latched, lines) = super::run::slash_latch::describe(client.chain_id, client.address);
+    let (latched, lines) = super::run::slash_latch::describe(
+        client.chain_id,
+        client.address,
+        config.prover.daily_penalty_budget_fraction,
+    );
     let slashed = client
         .get_prover_stats(client.address)
         .await
@@ -502,29 +875,84 @@ fn account_finding(
         Some(AccountRisk::AdminService) => (
             Level::Fail,
             format!(
-                "an administrator under a service logon: `zkminer run` {run} as it: every prover \
-                 worker would be an administrator of this PC. Run the miner as a dedicated \
-                 standard user (README: Windows service)"
+                "an administrator under a service logon: `zkminer run` {run} as it: the prover \
+                 workers would hold the Administrators group deny-only, but the miner and every \
+                 other program it starts would be administrators of this PC. Run the miner as a \
+                 dedicated standard user (README: Windows service)"
             ),
         ),
         Some(AccountRisk::Elevated) => (
             Level::Warn,
-            "an administrator, elevated: the prover workers would be too, so a requester's \
-             guest that broke out of one would be an administrator of this PC. Run the miner \
-             from a console that is not elevated, or as a dedicated standard user"
-                .to_string(),
+            format!(
+                "an administrator, elevated: the prover workers would hold the Administrators \
+                 group deny-only, but the miner and every other program it starts would be \
+                 administrators of this PC. {}",
+                zkminer_prover::windows_sandbox::elevated_remedy(
+                    zkminer_prover::windows_account::always_elevated()
+                )
+            ),
         ),
         Some(AccountRisk::FilteredAdmin) => (
             Level::Warn,
             "an administrator, not elevated: UAC is not a security boundary, so a requester's \
              guest that broke out of a prover worker could become an administrator of this PC. \
-             Run the miner as a dedicated standard user, or with \
-             ZKMINER_WINDOWS_LOW_IL_WORKERS=1"
+             Run the miner as a dedicated standard user (its workers run at Low integrity \
+             either way, unless ZKMINER_WINDOWS_LOW_IL_WORKERS=0 turned that off)"
                 .to_string(),
         ),
         None => (
             Level::Pass,
             "a standard account, not an administrator".to_string(),
+        ),
+    }
+}
+
+/// Windows, Low-integrity workers on: what to say of the console host of the terminal this runs in
+/// (`windows_sandbox::console_host_status`), which `zkminer run` started there labels closed to
+/// them (`windows_sandbox::protect_console_host`). One this account cannot label warns, as `run`
+/// does, which starts all the same.
+#[cfg(windows)]
+fn console_host_finding(host: zkminer_prover::windows_sandbox::ConsoleHost) -> (Level, String) {
+    use zkminer_prover::windows_sandbox::ConsoleHost;
+    const ONLY_HERE: &str = "this is the terminal doctor runs in; a miner run as a service pages \
+                             CONSOLE-HOST-UNPROTECTED if its own console's host cannot be labelled";
+    match host {
+        ConsoleHost::None => (
+            Level::Info,
+            "none: this runs without a console, and a miner started so has no terminal to lose"
+                .to_string(),
+        ),
+        ConsoleHost::Labelled(pid) => (
+            Level::Pass,
+            format!(
+                "this terminal's (pid {pid}) is closed to Low-integrity workers: a miner started \
+                 here labelled it ({ONLY_HERE})"
+            ),
+        ),
+        ConsoleHost::Unlabelled(pid) => (
+            Level::Info,
+            format!(
+                "this terminal's (pid {pid}) is not labelled yet: `zkminer run` started here labels \
+                 it closed to Low-integrity workers, so that none can end it and the terminal with it \
+                 ({ONLY_HERE})"
+            ),
+        ),
+        ConsoleHost::OutOfReach(pid) => (
+            Level::Pass,
+            format!(
+                "this terminal's (pid {pid}) is another account's or an elevated one: this account \
+                 may not end it, and so no Low-integrity worker of it may ({ONLY_HERE})"
+            ),
+        ),
+        ConsoleHost::Unprotected(pid, why) => (
+            Level::Warn,
+            format!(
+                "this terminal's{} cannot be closed to Low-integrity workers: {why}. A requester's \
+                 guest that broke out of a worker could end it, and the terminal with it (a miner \
+                 then carries on without its dashboard, paged DASHBOARD-GONE). Start the miner \
+                 from a terminal this account opened itself, not elevated",
+                pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+            ),
         ),
     }
 }
@@ -621,43 +1049,88 @@ fn low_il_findings(on: bool, misset: Option<&str>, tampered: &[String]) -> Vec<(
 }
 
 /// Windows: what to say of who can replace what the miner runs. `checked`: each file or directory
-/// (the miner's program, its configuration, its workers, a service wrapper, and their
-/// directories) with the principals other than SYSTEM, Administrators, TrustedInstaller and this
-/// account that can write it (`windows_account::writers_of`), or why its ACL could not be read.
+/// (the miner's program, its configuration, its workers, a service wrapper, their directories and
+/// every directory above them) with the principals other than SYSTEM, Administrators,
+/// TrustedInstaller and this account that own it, can write it or, above, can rename or delete
+/// what is in it (`windows_account::replace_report`), or why its ACL could not be read.
 /// `service`: the miner runs as a service (one runs this program, or this is a service logon),
 /// where any of them fails; on a console they warn. `services`: each service that runs this
 /// program, with its wrapper's path, whether that `ImagePath` is unquoted with a space, and
 /// whether `sc privs` was set.
 #[cfg(windows)]
 fn replaceable_findings(
-    checked: &[(PathBuf, Result<Vec<String>, String>)],
+    checked: &[(
+        PathBuf,
+        Result<zkminer_prover::windows_account::Replacers, String>,
+    )],
     service: bool,
     services: &[(String, PathBuf, bool, bool)],
 ) -> Vec<(Level, String)> {
-    use zkminer_prover::windows_account::{principal_name, KEPT_PRIVILEGES};
+    use zkminer_prover::windows_account::KEPT_PRIVILEGES;
     let mut findings = Vec::new();
     let level = if service { Level::Fail } else { Level::Warn };
-    for (path, writers) in checked {
-        match writers {
-            Ok(writers) if !writers.is_empty() => {
+    for (path, found) in checked {
+        match found.as_ref().map(|found| found.describe()) {
+            // A Low label alone: no other user, but every Low-integrity process of this account
+            // (a worker that ran a requester's guest) can change it; `zkminer run` refuses to
+            // start a program below one, so this fails on a console too.
+            // A folder a sync client keeps in step with an online account: whoever can change that
+            // account's files replaces it here (`zkminer run` refuses what is run from there).
+            Ok(Some(what)) if found.as_ref().is_ok_and(|found| found.cloud) => {
+                let refusal = zkminer_prover::windows_account::Refusal {
+                    path: path.clone(),
+                    found: found.clone(),
+                };
                 findings.push((
-                    level,
+                    Level::Fail,
                     format!(
-                    "{} can be written by {}: another user of this PC could replace it and run \
-                     code as the miner's account, its key included. Keep the miner, its \
-                     workers{}, and its configuration in a directory only administrators can \
-                     write (C:\\Program Files\\zkminer, README: Windows service)",
-                    path.display(),
-                    writers
-                        .iter()
-                        .map(|s| principal_name(s))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if services.is_empty() { "" } else { ", nssm.exe" }
-                ),
+                        "{} {what}: what the miner runs or reads from there can be replaced from \
+                         that online account. {}",
+                        path.display(),
+                        refusal.remedy()
+                    ),
                 ))
             }
-            Ok(_) => {}
+            Ok(Some(what))
+                if found.as_ref().is_ok_and(|found| {
+                    found.owner.is_none() && found.writers.is_empty() && !found.remote
+                }) =>
+            {
+                let refusal = zkminer_prover::windows_account::Refusal {
+                    path: path.clone(),
+                    found: found.clone(),
+                };
+                findings.push((
+                    Level::Fail,
+                    format!(
+                        "{} {what}: what the miner runs or loads from there could be changed \
+                         from a worker. {}",
+                        path.display(),
+                        refusal.remedy()
+                    ),
+                ))
+            }
+            Ok(Some(what)) => findings.push((
+                level,
+                format!(
+                    "{} {what}: another user of this PC could replace it and run \
+                     code as the miner's account, its key included. Keep the miner, its \
+                     workers{}, and its configuration in a directory only administrators can \
+                     write (C:\\Program Files\\zkminer, README: Windows service). {}",
+                    path.display(),
+                    if services.is_empty() {
+                        ""
+                    } else {
+                        ", nssm.exe"
+                    },
+                    zkminer_prover::windows_account::Refusal {
+                        path: path.clone(),
+                        found: found.clone(),
+                    }
+                    .remedy()
+                ),
+            )),
+            Ok(None) => {}
             Err(e) => findings.push((
                 Level::Info,
                 format!("{}: its ACL could not be read ({e})", path.display()),
@@ -696,8 +1169,9 @@ fn replaceable_findings(
             (
                 Level::Pass,
                 format!(
-                    "only SYSTEM, Administrators, TrustedInstaller and this account can write the \
-                     miner, its workers and configuration{}",
+                    "only SYSTEM, Administrators, TrustedInstaller and this account own or can \
+                     write the miner, its workers, its configuration and ~/.sp1/bin, or rename a \
+                     directory above them{}",
                     if services.is_empty() {
                         String::new()
                     } else {
@@ -717,9 +1191,65 @@ fn replaceable_findings(
     findings
 }
 
+/// The binaries a witness job runs, which the miner trusts for the cycles and build ids they report:
+/// `[witness] builder_binary`, `execute_binary` and `sp1_execute_binary`, each beside the miner
+/// unless configured.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn witness_binaries(config: &ZkMinerConfig) -> Vec<PathBuf> {
+    use zkminer_witness_host::paths;
+    let w = &config.witness;
+    [
+        (w.builder_binary.as_deref(), paths::BUILDER_BINARY),
+        (w.execute_binary.as_deref(), paths::EXECUTE_BINARY),
+        (w.sp1_execute_binary.as_deref(), paths::SP1_EXECUTE_BINARY),
+    ]
+    .into_iter()
+    .filter_map(|(configured, name)| paths::binary(configured, name).ok())
+    .collect()
+}
+
+/// Windows: who besides this account, SYSTEM and Administrators can reach the retention store and
+/// the segment directory (`run::store_access`): one others can write fails (the miner takes no
+/// new witness job while it is so), one others can only read warns.
+#[cfg(windows)]
+fn retention_access_checks(report: &mut Report, config: &ZkMinerConfig) {
+    let Some(r) = &config.retention else {
+        return;
+    };
+    let found = super::run::store_access::check(&[
+        ("retention store", r.dir.as_path()),
+        ("segment directory", r.segment_dir.as_path()),
+    ]);
+    if found.is_empty() && r.dir.exists() {
+        report.say(
+            Level::Pass,
+            "retention",
+            "only this account, SYSTEM and Administrators can reach the retention store and the \
+             segment directory",
+        );
+    }
+    for f in found {
+        match f {
+            Ok(e) if e.refuse => report.say(
+                Level::Fail,
+                "retention",
+                format!("{} (PAGE: WITNESS-DISABLED)", e.text),
+            ),
+            Ok(e) => report.say(
+                Level::Warn,
+                "retention",
+                format!("{} (PAGE: RETENTION-EXPOSED)", e.text),
+            ),
+            Err(why) => report.say(Level::Info, "retention", why),
+        }
+    }
+}
+
 /// Windows: who can replace what the miner runs ([`replaceable_findings`]): this program, the
-/// configuration file `config_file`, the worker binaries configured and those in the directories
-/// searched for them, the wrapper of any service that runs this program, and each one's directory.
+/// configuration file `config_file`, the worker binaries configured, those in the directories
+/// searched for them and those on PATH, the witness jobs' binaries ([`witness_binaries`]),
+/// `~/.sp1/bin` and what is in it, the wrapper of any service that runs this program, each one's
+/// directory and every directory above it.
 #[cfg(windows)]
 fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: &Path) {
     use zkminer_prover::windows_account as account;
@@ -759,23 +1289,47 @@ fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: 
             }));
         }
     }
-    let mut all: Vec<PathBuf> = Vec::new();
-    for path in paths {
-        let parent = path.parent().map(Path::to_path_buf);
-        all.push(path);
-        all.extend(parent);
+    // Those on PATH, where discovery looks last (it skips one another user can write).
+    paths.extend(zkminer_prover::discovery::workers_on_path());
+    paths.extend(witness_binaries(config));
+    // The SP1 server the workers run (its `-lib` and DLLs beside it), which `--install-artifacts`
+    // runs at Medium (its `--prepare`), and the directory it is installed in.
+    if let Some(home) = dirs::home_dir() {
+        let sp1_bin = home.join(".sp1").join("bin");
+        if let Ok(entries) = std::fs::read_dir(&sp1_bin) {
+            paths.extend(entries.flatten().map(|e| e.path()));
+        }
+        paths.push(sp1_bin);
     }
-    all.extend(searched);
+    paths.extend(searched);
+    // The configuration and key files `zkminer run` refuses to start with, in its words.
+    if let Some(why) = super::run::config_replace_refusal(Some(config_file), config) {
+        report.say(Level::Fail, "who can replace the miner", why);
+    }
+    // What `zkminer run` will not start, in its own words: every worker binary wherever it was
+    // found (with an SP1 worker's server) and the witness binaries, held to the rule at run time
+    // (`discovery::worker_refusal`).
+    let mut refused = std::collections::BTreeSet::new();
+    for program in paths.iter().filter(|p| {
+        p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|n| n.starts_with("zkminer-") && n.ends_with(".exe"))
+            && **p != exe
+    }) {
+        if let Some(why) = zkminer_prover::discovery::worker_refusal(program) {
+            if refused.insert(program.clone()) {
+                report.say(
+                    Level::Fail,
+                    "who can replace the miner",
+                    format!("not running {}: {why}", program.display()),
+                );
+            }
+        }
+    }
     // Once each, and only what is there: a missing file is said elsewhere.
-    let mut seen = std::collections::BTreeSet::new();
-    all.retain(|p| p.exists() && seen.insert(p.to_string_lossy().to_lowercase()));
-    let checked: Vec<(PathBuf, Result<Vec<String>, String>)> = all
-        .into_iter()
-        .map(|p| {
-            let writers = account::writers_of(&p, &own).map_err(|e| e.to_string());
-            (p, writers)
-        })
-        .collect();
+    let checked = account::replace_report(&paths, &own);
     let service = !services.is_empty() || account::is_service_logon().unwrap_or(false);
     let services: Vec<(String, PathBuf, bool, bool)> = services
         .into_iter()
@@ -840,6 +1394,35 @@ fn linux_replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_
             ),
         );
     }
+    // A secret of the miner where a worker's confinement lets it read (`run::file_access`).
+    let within = access::worker_reach_findings(config, service.as_deref());
+    if within.is_empty() {
+        report.say(
+            Level::Pass,
+            "secrets and the workers",
+            "the key's files, the config and the broker's keys lie outside what a worker that ran \
+             a guest could read",
+        );
+    }
+    for finding in within {
+        report.say(Level::Fail, "secrets and the workers", finding);
+    }
+}
+
+/// Whether a zkminer holds this home's instance lock (a miner, a benchmark, a stake prompt), read by
+/// trying it: `None` when the lock file cannot be opened to tell. (Taking the lock to probe it holds
+/// it for an instant: a miner started in that instant would be told another one is running.)
+fn miner_running() -> Option<bool> {
+    let lock = super::run::zkminer_home().join("miner.lock");
+    match std::fs::OpenOptions::new().write(true).open(&lock) {
+        Ok(f) => match f.try_lock() {
+            Ok(()) => Some(false),
+            Err(std::fs::TryLockError::WouldBlock) => Some(true),
+            Err(std::fs::TryLockError::Error(_)) => None,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
 fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
@@ -849,15 +1432,7 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
     // (Taking the lock to probe it holds it for an instant: a miner started in that instant would
     // be told another one is running.)
     let lock = home.join("miner.lock");
-    let running = match std::fs::OpenOptions::new().write(true).open(&lock) {
-        Ok(f) => match f.try_lock() {
-            Ok(()) => Some(false),
-            Err(std::fs::TryLockError::WouldBlock) => Some(true),
-            Err(std::fs::TryLockError::Error(_)) => None,
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Err(_) => None,
-    };
+    let running = miner_running();
     report.say(
         Level::Info,
         "miner",
@@ -915,10 +1490,34 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         {
             report.say(level, "Low-integrity workers", detail);
         }
+        // The console host of this terminal, which `run` started here labels closed to them (a
+        // service's is not this one: its miner pages CONSOLE-HOST-UNPROTECTED itself).
+        if on {
+            let (level, detail) = console_host_finding(sandbox::console_host_status());
+            report.say(level, "console host", detail);
+        }
+        // The folders the operator names for the workers to write, judged as `zkminer run` judges
+        // them at its start (which, with locks on record, then proves none of that backend's).
+        for refused in super::run::worker_folders::refusals(config) {
+            report.say(Level::Fail, "worker folders", refused.why);
+        }
         // Witness jobs: no cgroups to delegate on Windows; the sandbox the miner requires before it
         // serves them is the AppContainer one, checked as the miner checks it.
-        let (level, detail) = witness_sandbox_verdict(config.witness.enabled);
+        let (level, detail) = witness_sandbox_verdict(config);
         report.say(level, "witness sandbox", detail);
+        use zkminer_prover_protocol::windows_program as program;
+        let findings = windows_paths_findings(
+            program::ansi_code_page(),
+            program::long_paths_on(),
+            super::windows_service::reg_dword(
+                r"SYSTEM\CurrentControlSet\Control\FileSystem",
+                "LongPathsEnabled",
+            ),
+            &dirs::home_dir().unwrap_or_default(),
+        );
+        for ((level, detail), what) in findings.into_iter().zip(["code page", "long paths"]) {
+            report.say(level, what, detail);
+        }
     }
     if super::run::stop_request_path().exists() {
         report.say(
@@ -931,18 +1530,20 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
             ),
         );
     }
-    let journal = crate::journal::JobJournal::peek();
+    // Read where a held-locks-only miner writes it when the journal cannot be used; one that
+    // cannot be read is said, never taken for none.
+    let held = crate::journal::JobJournal::report();
+    if let Some(caveat) = held.caveat() {
+        report.say(Level::Fail, "journal", caveat);
+    }
     // Only locks a start can still finish or release: a breadcrumb past its cutoff is kept until a
-    // keeper slashes it, and nothing the operator does changes it.
+    // keeper slashes it, and nothing the operator does changes it. (An entry this build cannot
+    // read counts, its cutoff unknown.)
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let live: Vec<u64> = journal
-        .iter()
-        .filter(|e| e.lock_deadline == 0 || e.lock_deadline > now)
-        .map(|e| e.lock_deadline)
-        .collect();
+    let live = held.live(now);
     if !live.is_empty() {
         report.say(
             if running { Level::Info } else { Level::Warn },
@@ -1078,12 +1679,20 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
     #[cfg(windows)]
     if let Some(figures) = zkminer_prover::memory::commit_figures() {
         let learned = zkminer_prover::host_peaks::load(&zkminer_prover::host_peaks::default_path());
-        commit_check(report, figures, |backend| {
+        let ram = zkminer_prover::memory::mem_total_bytes().unwrap_or(0);
+        commit_check(report, figures, ram, |backend| {
             learned
                 .values()
                 .filter(|c| c.card.split('@').next() == Some(backend))
                 .flat_map(|c| c.commit.values().copied())
                 .max()
+        });
+        ram_check(report, ram, |backend| {
+            learned
+                .values()
+                .filter(|c| c.card.split('@').next() == Some(backend))
+                .flat_map(|c| c.ram.values().copied())
+                .min()
         });
     }
     sp1_shard_caps_check(report, zkminer_prover::sp1_shard_caps::default_path());
@@ -1102,11 +1711,22 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
              nothing)",
         );
     }
-    if let Some((level, detail)) = near_hop_finding(
-        config.dev.private_network,
-        zkminer_chain::programs::near_hop_supported(),
-    ) {
+    let supported = zkminer_chain::programs::near_hop_supported();
+    let can_probe = supported.is_ok();
+    if let Some((level, detail)) = near_hop_finding(config.dev.private_network, supported) {
         report.say(level, "network guard", detail);
+    }
+    // Public mode, and the check can run here: what it finds on this host's real paths (an
+    // `[egress]` the miner would refuse is the config's own finding).
+    if can_probe && !config.dev.private_network {
+        if let Ok(options) = config.egress_facts_options() {
+            near_hop_path_checks(
+                report,
+                options.near_hop_limit,
+                &config.chain.rpc_url,
+                options.discover_public_addresses,
+            );
+        }
     }
 }
 
@@ -1152,6 +1772,239 @@ fn near_hop_finding(
     }
 }
 
+/// One destination the near-hop path check asks about: its address, and whether it is one of the
+/// two best-known public resolvers (Cloudflare's, Google's), which filtered networks single out (a
+/// firewall that resets connections to them reads as near).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PathTarget {
+    addr: std::net::SocketAddr,
+    resolver: bool,
+}
+
+impl PathTarget {
+    /// How a finding names it.
+    fn name(&self) -> String {
+        if self.resolver {
+            self.addr.ip().to_string()
+        } else {
+            format!("{} (the [chain] rpc_url endpoint)", self.addr.ip())
+        }
+    }
+}
+
+/// The well-known resolvers on port 443 per family (IPv4, IPv6), asked only while `[egress]
+/// discover_public_addresses` is on: the miner then contacts Cloudflare anyway (the
+/// public-address reflector).
+const PUBLIC_RESOLVERS: [[&str; 2]; 2] = [
+    ["1.1.1.1:443", "8.8.8.8:443"],
+    ["[2606:4700:4700::1111]:443", "[2001:4860:4860::8888]:443"],
+];
+
+/// The public addresses of `[chain] rpc_url`'s host, as the system resolver gives them (the RPC
+/// client's own lookup; a local or private node gives none). Blocking.
+fn rpc_targets(rpc_url: &str) -> Vec<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let Ok(url) = zkminer_netguard::Url::parse(rpc_url) else {
+        return Vec::new();
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Vec::new();
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (host, port)
+        .to_socket_addrs()
+        .map(|a| a.filter(|a| zkminer_netguard::is_global(a.ip())).collect())
+        .unwrap_or_default()
+}
+
+/// The destinations asked about, per family (IPv4, IPv6), in order: the RPC endpoint's first
+/// public address of the family (`rpc`), then the well-known resolvers when `third_parties`.
+fn path_targets(rpc: &[std::net::SocketAddr], third_parties: bool) -> [Vec<PathTarget>; 2] {
+    [false, true].map(|v6| {
+        let mut v: Vec<PathTarget> = rpc
+            .iter()
+            .find(|a| a.is_ipv6() == v6)
+            .map(|&addr| PathTarget {
+                addr,
+                resolver: false,
+            })
+            .into_iter()
+            .collect();
+        if third_parties {
+            v.extend(
+                PUBLIC_RESOLVERS[usize::from(v6)]
+                    .iter()
+                    .map(|a| PathTarget {
+                        addr: a.parse().expect("a fixed address"),
+                        resolver: true,
+                    }),
+            );
+        }
+        v
+    })
+}
+
+/// The network guard's near-hop decision, as it runs before every requester connection, on this
+/// host's real path, per family it routes ([`path_targets`]: the RPC endpoint first, the
+/// well-known resolvers only with `third_parties`), asking a second destination only when the
+/// first looks near, and what it means ([`near_hop_path_finding`]): that the platform can run the
+/// probes says nothing of what they find (a virtual machine's NAT adapter answers every one).
+/// Blocking: a few seconds, both families at once.
+fn near_hop_path_checks(report: &mut Report, hops: u8, rpc_url: &str, third_parties: bool) {
+    use zkminer_netguard::nearhop::{decide, TtlProbe, Verdict};
+    let targets = path_targets(&rpc_targets(rpc_url), third_parties);
+    let found: Vec<(String, (Level, String))> = std::thread::scope(|s| {
+        let runs: Vec<_> = targets
+            .iter()
+            .zip(["IPv4", "IPv6"])
+            .map(|(targets, family)| {
+                s.spawn(move || {
+                    let what = format!("near-hop path ({family})");
+                    let Some(&first) = targets.first() else {
+                        return Some((
+                            what,
+                            (
+                                Level::Info,
+                                format!(
+                                    "not asked: [egress] discover_public_addresses is off, so \
+                                     doctor sends no probe to a third party, and the [chain] \
+                                     rpc_url endpoint has no public {family} address to ask \
+                                     instead"
+                                ),
+                            ),
+                        ));
+                    };
+                    if !routed(first.addr) {
+                        return None;
+                    }
+                    let verdict = decide(&TtlProbe, first.addr, hops);
+                    let second = targets.get(1).copied();
+                    let then = match (&verdict, second) {
+                        (Verdict::Near(_), Some(t)) => Some(decide(&TtlProbe, t.addr, hops)),
+                        _ => None,
+                    };
+                    let finding =
+                        near_hop_path_finding(hops, first, &verdict, second, then.as_ref());
+                    Some((what, finding))
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|r| r.join().ok().flatten())
+            .collect()
+    });
+    for (what, (level, detail)) in found {
+        report.say(level, &what, detail);
+    }
+}
+
+/// Whether this host routes `addr`'s family toward it: a UDP socket connected to it (nothing is
+/// sent).
+fn routed(addr: std::net::SocketAddr) -> bool {
+    let any: std::net::SocketAddr = if addr.is_ipv6() {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    std::net::UdpSocket::bind(any)
+        .and_then(|s| s.connect(addr))
+        .is_ok()
+}
+
+/// What the near-hop decision found on the path to `first` (`verdict`), and to `second` (`then`,
+/// asked only when `first` looked near), for the operator. Two unlike destinations both near (the
+/// RPC endpoint and a resolver) is what a NAT that re-creates each connection from the host gives
+/// (a desktop hypervisor's NAT adapter, a proxy VPN): every requester connection is then refused,
+/// at any `near_hop_limit`. Two well-known resolvers alone can also be a firewall singling them out,
+/// so that is said as a possibility. A path whose routers send no "time exceeded" refuses every
+/// destination too. Pure.
+fn near_hop_path_finding(
+    hops: u8,
+    first: PathTarget,
+    verdict: &zkminer_netguard::nearhop::Verdict,
+    second: Option<PathTarget>,
+    then: Option<&zkminer_netguard::nearhop::Verdict>,
+) -> (Level, String) {
+    use zkminer_netguard::nearhop::{only_silence, Verdict};
+    let a = first.name();
+    const VM_NAT: &str = "a virtual machine whose network adapter is in NAT mode (VirtualBox, \
+                          VMware Workstation or Fusion, Parallels Desktop), a proxy VPN, a \
+                          transparent proxy";
+    const REMEDY: &str = "give the virtual machine a bridged network adapter, or run the miner on \
+                          the host itself; no setting helps (a higher [egress] near_hop_limit \
+                          refuses more, not less)";
+    match (verdict, second, then) {
+        (Verdict::Far(e), _, _) => (
+            Level::Pass,
+            format!(
+                "{a} is farther than {hops} hops (a router at hop {} said a probe ran out of \
+                 hops): requester connections pass the near-hop check on this path",
+                e.ttl
+            ),
+        ),
+        (Verdict::Near(how), Some(b), Some(Verdict::Near(_)))
+            if !(first.resolver && b.resolver) =>
+        {
+            (
+                Level::Warn,
+                format!(
+                    "every requester connection will be refused as near (ELF, IPFS and Arweave \
+                 downloads, artifact publish), so the miner claims no job whose ELF it must \
+                 download: {a} and {} both answered a probe limited to {hops} hops ({how}). Every \
+                 destination looks that near behind a NAT that re-creates each connection from \
+                 the host: {VM_NAT}. To fix it, {REMEDY}",
+                    b.name()
+                ),
+            )
+        }
+        (Verdict::Near(how), Some(b), Some(Verdict::Near(_))) => (
+            Level::Warn,
+            format!(
+                "{a} and {} both answered a probe limited to {hops} hops ({how}). That may be a \
+                 NAT that re-creates each connection from the host ({VM_NAT}), and then every \
+                 requester connection is refused; or a firewall that resets connections to these \
+                 two well-known resolvers alone, and then other destinations are judged one by \
+                 one. If it is the first, {REMEDY}",
+                b.name()
+            ),
+        ),
+        (Verdict::Near(how), Some(b), _) => (
+            Level::Warn,
+            format!(
+                "{a} answered a probe limited to {hops} hops ({how}), and {} did not: something \
+                 on this network answers for {a}, and requester connections to it are refused; \
+                 other destinations are judged one by one",
+                b.name()
+            ),
+        ),
+        (Verdict::Near(how), None, _) => (
+            Level::Warn,
+            format!(
+                "{a} answered a probe limited to {hops} hops ({how}). If every destination does \
+                 ({VM_NAT}), every requester connection is refused; with [egress] \
+                 discover_public_addresses off doctor asks no third party to tell. If so, {REMEDY}"
+            ),
+        ),
+        (Verdict::NoEvidence(why), _, _) if only_silence(why) => (
+            Level::Warn,
+            format!(
+                "no router past {hops} hops on the path to {a} said a probe ran out of hops (an \
+                 ICMP \"time exceeded\"), and silence is not taken as far: where that is so \
+                 every time, every requester connection is refused (paths whose routers send \
+                 none, as cloud servers such as EC2 have, are not supported for now). Run doctor \
+                 again to tell a rate-limited router from one that never answers"
+            ),
+        ),
+        (Verdict::NoEvidence(why) | Verdict::Failed(why), _, _) => (
+            Level::Warn,
+            format!(
+                "the near-hop check could not tell how near {a} is ({why}): requester \
+                 connections whose path looks the same are refused"
+            ),
+        ),
+    }
+}
+
 /// Windows: the services that run this miner, as a service logon will find them (review 6 OJ-1):
 /// their account's password; and whether NSSM stops when the miner does and waits for a drain
 /// (OJ-2). See `windows_service`.
@@ -1160,6 +2013,7 @@ fn service_checks(report: &mut Report) {
     use super::windows_service as service;
     let mut findings = service::service_password_findings();
     findings.extend(service::service_nssm_findings());
+    findings.extend(service::service_logon_right_findings());
     if findings.is_empty() {
         return;
     }
@@ -1201,12 +2055,13 @@ fn root_verdict(run: super::run::privilege::RootRun) -> (Level, String) {
 }
 
 /// Windows: the witness sandbox self-test (`zkminer_witness_host::sandbox_check`: the probe in the
-/// builder runner's, the execute worker's and the broker's AppContainer and job object), which the
-/// miner requires before it serves witness jobs, in place of Linux's cgroup delegation. A failure
-/// fails only when `[witness] enabled` asks for serving.
+/// builder runner's, the execute worker's and the broker's AppContainer and job object, refused
+/// `config`'s secret files), which the miner requires before it serves witness jobs, in place of
+/// Linux's cgroup delegation. A failure fails only when `[witness] enabled` asks for serving.
 #[cfg(windows)]
-fn witness_sandbox_verdict(enabled: bool) -> (Level, String) {
+fn witness_sandbox_verdict(config: &ZkMinerConfig) -> (Level, String) {
     use zkminer_witness_host::{paths, sandbox_check};
+    let enabled = config.witness.enabled;
     let failed = if enabled { Level::Fail } else { Level::Warn };
     // Nothing to test: only a problem when witness jobs are to be served.
     let absent = if enabled { Level::Fail } else { Level::Info };
@@ -1223,14 +2078,44 @@ fn witness_sandbox_verdict(enabled: bool) -> (Level, String) {
         }
         Err(e) => return (absent, format!("locating the probe: {e}")),
     };
-    match sandbox_check::self_test(&probe) {
-        Ok(p) => (
-            Level::Pass,
+    let secrets = sandbox_check::secrets_of(config, None);
+    // With Low-integrity workers `zkminer run` gives the broker's files an access list of their own
+    // before its self-test (`windows_sandbox::protect_broker_files`), which no other sandbox can
+    // read: one that a sandbox reads now is not a reason to fail here.
+    let run_locks = zkminer_prover::windows_sandbox::low_il_workers();
+    let broker_file = |c: &zkminer_witness_winsandbox::Check| {
+        run_locks
+            && c.name == "secret_unreadable"
+            && secrets
+                .broker
+                .iter()
+                .any(|f| c.observed.starts_with(&format!("{}: ", f.display())))
+    };
+    match sandbox_check::self_test_excusing(&probe, &secrets, broker_file) {
+        Ok((p, locked_by_run)) => (
+            if locked_by_run.is_empty() {
+                Level::Pass
+            } else {
+                Level::Warn
+            },
             format!(
-                "AppContainer self-test passed ({} checks in {} roles: no network, no user file, no \
-                 child process, the memory cap){}",
+                "AppContainer self-test passed ({} checks in {} roles: no network, no user file nor \
+                 secret of the miner's, no child process, the memory cap){}{}",
                 p.checks,
                 p.roles,
+                if locked_by_run.is_empty() {
+                    String::new()
+                } else {
+                    let files: Vec<&str> = locked_by_run
+                        .iter()
+                        .filter_map(|o| o.split_once(": ").map(|x| x.0))
+                        .collect();
+                    format!(
+                        "; a sandbox can read {} now, and zkminer run will lock it down (it gives \
+                         the broker's files an access list of their own before it serves)",
+                        files.join(", ")
+                    )
+                },
                 if enabled { "" } else { "; [witness] enabled is off" }
             ),
         ),
@@ -1246,6 +2131,80 @@ fn witness_sandbox_verdict(enabled: bool) -> (Level, String) {
             ),
         ),
     }
+}
+
+/// Windows: how this process takes paths, from its code page (`code_page`, 65001 for UTF-8), whether
+/// long paths are on in it (`long_paths`, `None` before Windows 10 version 1607), the
+/// `LongPathsEnabled` policy (`policy`, `None` when unset) and the profile directory (`profile`).
+/// Every program of the miner asks for UTF-8 and long paths in its manifest
+/// (`zkminer_prover_protocol::windows_manifest`); Windows grants the first from version 1903, and
+/// the second only where the policy is on.
+#[cfg(any(windows, test))]
+fn windows_paths_findings(
+    code_page: u32,
+    long_paths: Option<bool>,
+    policy: Option<u32>,
+    profile: &Path,
+) -> Vec<(Level, String)> {
+    use zkminer_prover_protocol::windows_program::UTF8_CODE_PAGE;
+    let ascii = profile.as_os_str().as_encoded_bytes().is_ascii();
+    let code_page = match (code_page == UTF8_CODE_PAGE, ascii) {
+        (true, _) => (
+            Level::Pass,
+            "UTF-8: the GPU runtimes and the zkVMs' native code read every path as it is written"
+                .to_string(),
+        ),
+        (false, true) => (
+            Level::Info,
+            format!(
+                "{code_page}, not UTF-8 (this Windows predates version 1903, which honours the \
+                 miner's request for UTF-8): fine while the paths the miner uses are ASCII, as \
+                 the profile {} is",
+                profile.display()
+            ),
+        ),
+        (false, false) => (
+            Level::Warn,
+            format!(
+                "{code_page}, not UTF-8 (this Windows predates version 1903, which honours the \
+                 miner's request for UTF-8), and the profile {} has letters outside ASCII: the \
+                 RISC Zero Groth16 prover cannot open its files there, so risc0 declines its \
+                 warm-up and claims nothing. Update Windows, or run the miner under an account \
+                 whose profile path is ASCII",
+                profile.display()
+            ),
+        ),
+    };
+    let turn_on = "an administrator turns it on with the DWORD LongPathsEnabled = 1 under \
+                   HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem (then restart Windows)";
+    let long = match (long_paths, policy) {
+        (Some(true), _) => (
+            Level::Pass,
+            "on (LongPathsEnabled = 1): configured paths of 260 characters or more work"
+                .to_string(),
+        ),
+        (Some(false), Some(1)) => (
+            Level::Warn,
+            "LongPathsEnabled is 1 but this zkminer is not long-path aware: its manifest is \
+             missing, so it was not built from this release's sources; reinstall it"
+                .to_string(),
+        ),
+        (Some(false), _) => (
+            Level::Info,
+            format!(
+                "off (Windows' LongPathsEnabled policy is not 1): a configured path of 260 \
+                 characters or more (a [retention] segment_dir, a store root) fails in the \
+                 miner's own Windows calls; keep them shorter, or {turn_on}"
+            ),
+        ),
+        (None, _) => (
+            Level::Info,
+            "not available (Windows before version 1607): keep configured paths under 260 \
+             characters"
+                .to_string(),
+        ),
+    };
+    vec![code_page, long]
 }
 
 /// The systemd unit the miner is documented to run as (`contrib/zkminer.service`).
@@ -1368,13 +2327,15 @@ fn unit_verdict(unit: &str, props: &str) -> (Level, String) {
 
 /// Windows: whether this host can commit what a proof of each zkVM commits (`memory::CommitFigures`):
 /// the most its proofs here took (`learned`, raw, with an eighth added as the miner charges it), else
-/// the default. A host that cannot is never given that zkVM's jobs, and says nothing about it
-/// unless asked: on a ~100 GB commit limit an SP1 proof (63 GB at once on a 5090) fits only with most
-/// of it free, so the page file decides.
+/// the default. `run` claims none of that zkVM's jobs on a host that cannot (`PAGE:
+/// HOST-COMMIT-TOO-SMALL`); this says so before it starts, with the page file that would do, sized
+/// beside what the PC commits now and its `ram`: on a ~100 GB commit limit an SP1 proof (63 GB at
+/// once on a 5090) fits only with most of it free, so the page file decides.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn commit_check(
     report: &mut Report,
     figures: zkminer_prover::memory::CommitFigures,
+    ram: u64,
     learned: impl Fn(&str) -> Option<u64>,
 ) {
     const GIB: f64 = (1u64 << 30) as f64;
@@ -1394,27 +2355,28 @@ fn commit_check(
         let need = learned(backend)
             .map(|peak| peak / 8 * 9)
             .unwrap_or_else(|| zkminer_prover::memory::unmeasured_commit_for(backend));
-        // What the miner charges a proof is capped to what this host can admit at all
-        // (`memory::max_admissible_budget`): past it, the job is still claimed, charged the cap.
-        let charged = need.min(zkminer_prover::memory::max_admissible_budget(figures.total));
-        if need.saturating_add(reserve) > figures.total {
+        if zkminer_prover::memory::commit_never_admitted(need, figures.total) {
+            let page_file = zkminer_prover::memory::page_file_to_hold(
+                need,
+                figures.limit.saturating_sub(figures.free_now),
+                ram,
+            );
             report.say(
                 Level::Warn,
                 "commit",
                 format!(
                     "a {name} proof commits about {:.0} GiB, more than this host can ever \
-                     commit ({:.0} GiB with {:.0} GiB kept for Windows): its jobs are claimed, \
-                     charged {:.0} GiB, and their proofs can fail for want of commit. A larger \
-                     page file fixes it (System Properties -> Advanced -> Performance -> Virtual \
-                     memory): {:.0} GB more at least",
+                     commit ({:.0} GiB with {:.0} GiB kept for Windows): `zkminer run` claims none \
+                     of its jobs here. A page file of at least {:.0} GB lets it run beside what \
+                     this PC commits now (System Properties -> Advanced -> Performance -> Virtual \
+                     memory)",
                     gib(need),
                     gib(figures.total),
                     gib(reserve),
-                    gib(charged),
-                    (gib(need.saturating_add(reserve) - figures.total) + 1.0).ceil(),
+                    (page_file as f64 / 1e9).ceil(),
                 ),
             );
-        } else if charged.saturating_add(reserve) > figures.available {
+        } else if need.saturating_add(reserve) > figures.available {
             report.say(
                 Level::Info,
                 "commit",
@@ -1423,6 +2385,35 @@ fn commit_check(
                      with page-file growth): its jobs wait until programs give memory back",
                     gib(need),
                     gib(figures.available),
+                ),
+            );
+        }
+    }
+}
+
+/// Windows: whether this PC can give one proof of each zkVM the RAM it takes (`learned`: the least
+/// any card's proofs here took, raw, else the default): `run` claims none of a zkVM's jobs whose
+/// proofs take more than three quarters of RAM less 3 GiB (`memory::ram_never_admitted`), as on
+/// Windows nothing would stop such a proof and the PC would page instead.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ram_check(report: &mut Report, ram: u64, learned: impl Fn(&str) -> Option<u64>) {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let gib = |b: u64| b as f64 / GIB;
+    for (backend, name) in [("sp1", "SP1"), ("risc0", "RISC Zero")] {
+        let need = learned(backend)
+            .map(|peak| peak / 8 * 9)
+            .unwrap_or_else(|| zkminer_prover::memory::unmeasured_peak_for(backend));
+        if ram > 0 && zkminer_prover::memory::ram_never_admitted(need, ram) {
+            report.say(
+                Level::Warn,
+                "RAM",
+                format!(
+                    "a {name} proof takes about {:.0} GiB of RAM, more than this {:.0} GiB PC can \
+                     give one proof beside Windows ({:.0} GiB): it would page the whole PC, so \
+                     `zkminer run` claims none of its jobs here. Mine another zkVM, or add RAM",
+                    gib(need),
+                    gib(ram),
+                    gib(zkminer_prover::memory::max_admissible_budget(ram)),
                 ),
             );
         }
@@ -1486,12 +2477,17 @@ const SYSMEM_BEHAVIOUR: &str = "not readable here (the NVIDIA driver hides its C
 /// Each dangerous override set in the environment (`zkminer_config::env::DANGEROUS_OVERRIDES`), as
 /// a warning naming what it turns off; one passing line when none is.
 fn dangerous_overrides_check(report: &mut Report, get: impl Fn(&str) -> Option<String>) {
-    let active = zkminer_config::env::active_dangerous_overrides_with(get);
-    if active.is_empty() {
+    let active = zkminer_config::env::active_dangerous_overrides_with(&get);
+    let lifted = zkminer_config::env::active_lifted_limits_with(&get);
+    if active.is_empty()
+        && lifted.is_empty()
+        && get(super::run::collateral::FRACTION_ENV)
+            .is_none_or(|raw| super::run::collateral::parse_fraction(Some(&raw)).is_ok())
+    {
         report.say(
             Level::Pass,
             "overrides",
-            "no dangerous override is set (README: Dangerous overrides)",
+            "no dangerous override is set and no limit is lifted (README: Dangerous overrides)",
         );
     }
     for o in active {
@@ -1499,6 +2495,23 @@ fn dangerous_overrides_check(report: &mut Report, get: impl Fn(&str) -> Option<S
             Level::Warn,
             "override",
             format!("{} is set: {} is OFF", o.name, o.disables),
+        );
+    }
+    let fraction_env = super::run::collateral::FRACTION_ENV;
+    let fraction_refused =
+        get(fraction_env).filter(|raw| super::run::collateral::parse_fraction(Some(raw)).is_err());
+    if let Some(raw) = &fraction_refused {
+        report.say(
+            Level::Fail,
+            "override",
+            super::run::collateral::refused_fraction_text(raw),
+        );
+    }
+    for (l, value) in lifted {
+        report.say(
+            Level::Warn,
+            "override",
+            format!("{}={value:?} is set: {} is LIFTED", l.name, l.limit),
         );
     }
 }
@@ -1564,10 +2577,39 @@ pub async fn run(config_path: Option<&Path>) -> Result<()> {
             Some(c)
         }
         Err(e) => {
-            report.say(Level::Fail, "config", redact(&e));
+            // A file that does not parse: where (line, column, table, key), never the line's text,
+            // which may hold a pasted key (`zkminer_config::config` says so), cleaned and with any
+            // URL cut to its host as the rest.
+            report.say_lines(
+                Level::Fail,
+                "config",
+                &zkminer_chain::programs::clean_error_lines(&format!("{e:#}")),
+            );
             None
         }
     };
+    // Before its probes start anything: no copy of the key in what they inherit (an `env` key's
+    // value is kept for the key check below).
+    super::run::take_key_env(&config.clone().unwrap_or_default());
+    // A witness broker key file that is one of the miner's own secrets: the broker would send it to
+    // its endpoint, so the miner starts no broker (`broker_proc::check_key_files`).
+    if let Some((c, broker)) = config
+        .as_ref()
+        .and_then(|c| c.broker.as_ref().map(|b| (c, b)))
+    {
+        if let Ok(keys) = zkminer_witness_host::broker_proc::broker_key_files(&broker.config) {
+            if let Some(why) = zkminer_witness_host::broker_proc::miner_secret_named(&keys, c) {
+                report.say(
+                    Level::Fail,
+                    "broker keys",
+                    format!(
+                        "the broker config {}: {why}; until then the miner serves no witness job",
+                        broker.config.display()
+                    ),
+                );
+            }
+        }
+    }
     dangerous_overrides_check(&mut report, |name| std::env::var(name).ok());
     if let Some(c) = &config {
         match c.validate_for_chain() {
@@ -1586,6 +2628,8 @@ pub async fn run(config_path: Option<&Path>) -> Result<()> {
         host_checks(&mut host_report, &host_config);
         #[cfg(windows)]
         replaceable_checks(&mut host_report, &host_config, &config_file);
+        #[cfg(windows)]
+        retention_access_checks(&mut host_report, &host_config);
         #[cfg(target_os = "linux")]
         linux_replaceable_checks(&mut host_report, &host_config, &config_file);
         #[cfg(windows)]
@@ -1629,6 +2673,30 @@ mod tests {
         let mut report = Report::default();
         dangerous_overrides_check(&mut report, |_| None);
         assert_eq!((report.warnings, report.lines[0].0), (0, Level::Pass));
+        // A variable that lifts a limit at its lifting value is named too; a value that keeps
+        // the limit is not.
+        let mut report = Report::default();
+        dangerous_overrides_check(&mut report, |n| match n {
+            "ZKMINER_MIN_AVAILABLE_VRAM_MB" => Some("0".to_string()),
+            "ZKMINER_CRASH_DUMP" => Some("1".to_string()),
+            "ZKMINER_ELF_CACHE_MAX_BYTES" => Some("1000".to_string()),
+            _ => None,
+        });
+        assert_eq!(report.warnings, 2, "{:?}", report.lines);
+        assert!(report.lines.iter().any(
+            |l| l.2.contains("ZKMINER_MIN_AVAILABLE_VRAM_MB=\"0\"") && l.2.contains("spilling")
+        ));
+        assert!(report
+            .lines
+            .iter()
+            .any(|l| l.2.contains("ZKMINER_CRASH_DUMP") && l.2.contains("signing key")));
+        // A collateral share written as a percent fails doctor and names the share used.
+        let mut report = Report::default();
+        dangerous_overrides_check(&mut report, |n| {
+            (n == "ZKMINER_MAX_JOB_COLLATERAL_FRACTION").then(|| "5".to_string())
+        });
+        assert_eq!(report.failures, 1, "{:?}", report.lines);
+        assert!(report.lines.iter().any(|l| l.2.contains("at most 5%")));
     }
 
     /// The workers' copy of the flag rules and of their overrides' table (they do not depend on
@@ -1770,6 +2838,209 @@ mod tests {
         assert!(here.is_none(), "{here:?}");
     }
 
+    /// What doctor says of the near-hop decision on a real path. Far passes. The RPC endpoint and a
+    /// resolver both near (a virtual machine's NAT adapter answers every probe itself) says every
+    /// requester connection is refused and what to change; two well-known resolvers alone say it
+    /// may be that or a firewall singling them out; one near address alone is that address's;
+    /// the RPC endpoint alone (discovery off) says what could not be told; silence and a failure
+    /// say what they mean.
+    #[test]
+    fn doctor_says_what_the_near_hop_check_finds_on_a_real_path() {
+        use zkminer_netguard::nearhop::{rule, FarEvidence, Obs, ProbeOutcome, Verdict};
+        let t = |a: &str, resolver: bool| PathTarget {
+            addr: a.parse().unwrap(),
+            resolver,
+        };
+        let (rpc, cf, google) = (
+            t("203.0.113.7:443", false),
+            t("1.1.1.1:443", true),
+            t("8.8.8.8:443", true),
+        );
+        let far = Verdict::Far(FarEvidence {
+            ttl: 3,
+            from: "100.64.0.1".parse().unwrap(),
+            local: None,
+        });
+        let near = Verdict::Near("accepted a connection");
+        let (level, text) = near_hop_path_finding(2, rpc, &far, Some(cf), None);
+        assert_eq!(level, Level::Pass, "{text}");
+        let (level, text) = near_hop_path_finding(2, rpc, &near, Some(cf), Some(&near));
+        assert_eq!(level, Level::Warn);
+        for part in [
+            "every requester connection will be refused",
+            "203.0.113.7 (the [chain] rpc_url endpoint) and 1.1.1.1 both answered",
+            "VirtualBox",
+            "bridged network adapter",
+            "near_hop_limit refuses more",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        // Two well-known resolvers alone: a possibility, not a diagnosis.
+        let (level, text) = near_hop_path_finding(2, cf, &near, Some(google), Some(&near));
+        assert_eq!(level, Level::Warn);
+        assert!(
+            text.contains("may be") && text.contains("firewall"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("every requester connection will be refused"),
+            "{text}"
+        );
+        let (_, text) = near_hop_path_finding(2, rpc, &near, Some(cf), Some(&far));
+        assert!(!text.contains("every requester connection"), "{text}");
+        assert!(text.contains("answers for 203.0.113.7"), "{text}");
+        let (level, text) = near_hop_path_finding(2, rpc, &near, None, None);
+        assert_eq!(level, Level::Warn);
+        assert!(text.contains("discover_public_addresses off"), "{text}");
+        // Silence, worded as the rule words it.
+        let silent: Vec<Obs> = (2..=4)
+            .map(|ttl| Obs {
+                ttl,
+                outcome: ProbeOutcome::TimedOut,
+                local: None,
+            })
+            .collect();
+        let v = rule(cf.addr.ip(), 2, &silent);
+        let (level, text) = near_hop_path_finding(2, cf, &v, Some(google), None);
+        assert_eq!(level, Level::Warn);
+        assert!(
+            text.contains("time exceeded") && text.contains("EC2"),
+            "{text}"
+        );
+        let failed = Verdict::Failed("a probe failed: no buffer".into());
+        let (_, text) = near_hop_path_finding(2, cf, &failed, Some(google), None);
+        assert!(text.contains("could not tell how near 1.1.1.1"), "{text}");
+    }
+
+    /// The RPC endpoint's public address comes first, per family; the well-known resolvers only
+    /// with public-address discovery on (the miner contacts no third party otherwise); a private
+    /// or local RPC endpoint is not asked.
+    #[test]
+    fn doctor_asks_the_rpc_endpoint_first_and_third_parties_only_with_discovery() {
+        let rpc: Vec<std::net::SocketAddr> = vec![
+            "203.0.113.7:8545".parse().unwrap(),
+            "[2001:db8::7]:8545".parse().unwrap(),
+        ];
+        let [v4, v6] = path_targets(&rpc, true);
+        assert_eq!(v4.len(), 3);
+        assert_eq!((v4[0].addr, v4[0].resolver), (rpc[0], false));
+        assert!(v4[1..].iter().all(|t| t.resolver && t.addr.is_ipv4()));
+        assert_eq!(v6[0].addr, rpc[1]);
+        let [v4, v6] = path_targets(&rpc, false);
+        assert_eq!((v4.len(), v6.len()), (1, 1));
+        let [v4, v6] = path_targets(&[], false);
+        assert!(v4.is_empty() && v6.is_empty());
+        assert!(rpc_targets("http://127.0.0.1:8545").is_empty());
+        assert!(rpc_targets("http://192.168.1.10:8545").is_empty());
+        assert_eq!(
+            rpc_targets("https://1.1.1.1/rpc"),
+            vec!["1.1.1.1:443".parse::<std::net::SocketAddr>().unwrap()]
+        );
+        // A documentation address is not public either.
+        assert!(rpc_targets("https://203.0.113.7/rpc").is_empty());
+        assert!(rpc_targets("not a url").is_empty());
+    }
+
+    /// This host's real paths (sends the near-hop probes to Cloudflare's and Google's resolvers,
+    /// as the miner does before a requester connection; run by hand): one line per family it
+    /// routes, whatever the path is like.
+    /// `cargo test -p zkminer-cli --bins -- --ignored doctor_asks_the_near_hop_check`
+    #[test]
+    #[ignore = "sends probes to public addresses"]
+    fn doctor_asks_the_near_hop_check_about_this_hosts_paths() {
+        let mut report = Report::default();
+        near_hop_path_checks(&mut report, 2, "https://1.1.1.1/", true);
+        for line in &report.lines {
+            eprintln!("{line:?}");
+        }
+        let routed_families = PUBLIC_RESOLVERS
+            .iter()
+            .filter(|[first, _]| routed(first.parse().unwrap()))
+            .count();
+        assert_eq!(report.lines.len(), routed_families, "{:?}", report.lines);
+        assert!(report
+            .lines
+            .iter()
+            .all(|l| l.1.starts_with("near-hop path (")));
+    }
+
+    /// A report line prints nothing a terminal would act on, whatever its source: an RPC's error
+    /// (an escape sequence that rewrites the lines above, megabytes of body, the request URL with
+    /// its key) or a file name another user chose (a forged passing line after a line break).
+    #[test]
+    fn a_report_line_prints_no_terminal_escapes() {
+        let rpc = anyhow::anyhow!(
+            "server returned an error response: error code 1: \u{1b}[1A\u{1b}[2K[  ok  ] deployment: \
+             verified\u{1b}[8m\u{1b}]52;c;QUJD\u{7}\r\n{}",
+            "x".repeat(100_000)
+        )
+        .context("error sending request for url (https://rpc.example.org/v2/SECRETKEY)");
+        let text = redact(&rpc);
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(
+            text.contains("(https://rpc.example.org/…)") && !text.contains("SECRETKEY"),
+            "{}",
+            text.chars().take(300).collect::<String>()
+        );
+        assert!(text.chars().count() <= 4096, "{}", text.chars().count());
+
+        let mut report = Report::default();
+        let forged = "/home/z/.zkminer/provers/zkminer-prove\u{1b}[1A\u{1b}[2K\n[  ok  ] who can \
+                      replace the miner: only root and this user\u{1b}[8m\u{202e}";
+        report.say(
+            Level::Fail,
+            "who can replace\tthe miner",
+            format!("{forged} is writable by every user (mode 0777)"),
+        );
+        let (level, what, detail) = &report.lines[0];
+        let printed = Report::line(*level, what, detail);
+        assert!(
+            !printed
+                .chars()
+                .any(|c| c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c)),
+            "{printed:?}"
+        );
+        // One line, the finding's own: the forged verdict is inside it, after the real tag.
+        assert!(
+            printed.starts_with("[ FAIL ] who can replace the miner: /home/z/")
+                && printed.contains("zkminer-prove [1A [2K [  ok  ] who can")
+                && printed.ends_with("is writable by every user (mode 0777)"),
+            "{printed}"
+        );
+        assert_eq!(report.failures, 1);
+
+        // A config that does not parse keeps the parser's excerpt on its own lines, indented
+        // under the verdict, with no control character and no URL's key.
+        let parse: anyhow::Error = toml::from_str::<ZkMinerConfig>(
+            "[chain]\nrpc_url = \"https://rpc.example.org/v2/SECRETKEY\" \u{1b}[2J oops\n",
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .into();
+        let mut report = Report::default();
+        report.say_lines(
+            Level::Fail,
+            "config",
+            &zkminer_chain::programs::clean_error_lines(&format!(
+                "{:#}",
+                parse.context("Failed to parse config from /etc/zkminer/config.toml")
+            )),
+        );
+        let (level, what, detail) = &report.lines[0];
+        let printed = Report::line(*level, what, detail);
+        let lines: Vec<&str> = printed.lines().collect();
+        assert!(lines.len() > 2, "{printed}");
+        assert!(lines[0].starts_with("[ FAIL ] config: Failed to parse config from"));
+        assert!(
+            lines[1..].iter().all(|l| l.starts_with("         ")),
+            "{printed}"
+        );
+        assert!(
+            !printed.contains("SECRETKEY") && !printed.chars().any(|c| c.is_control() && c != '\n'),
+            "{printed:?}"
+        );
+    }
+
     #[test]
     fn rpc_urls_lose_their_secrets() {
         assert_eq!(
@@ -1811,26 +3082,129 @@ mod tests {
         assert!(w.contains(".env, if it holds the key,"), "{w}");
     }
 
-    /// Windows, Low-integrity workers: an unlabelled secret the miner can label is only noted; one
-    /// it cannot fails, with the icacls remedy naming the file.
+    /// Windows, Low-integrity workers: an unlabelled secret the miner cannot label fails (with the
+    /// icacls remedy naming the file); one it can fails while a miner runs (its workers read it
+    /// until it labels it again) and is only said with none running (labelled at the next start: a
+    /// fresh `zkminer init` comes here).
     #[test]
     fn doctor_fails_a_secret_the_miner_cannot_label() {
-        assert!(secret_label_findings(&[]).is_empty());
-        let found = secret_label_findings(&[
-            (PathBuf::from(r"C:\keys\miner.key"), false),
-            (PathBuf::from(r"C:\Users\z\.zkminer\.env"), true),
-        ]);
-        assert_eq!(found.len(), 2);
+        assert!(secret_label_findings(&[], true).is_empty());
+        let unlabelled = [
+            (PathBuf::from(r"C:\keys\miner.key"), Ok(false)),
+            (PathBuf::from(r"C:\Users\z\.zkminer\.env"), Ok(true)),
+            (
+                PathBuf::from(r"C:\keys\other.key"),
+                Err("it could not be examined: denied".into()),
+            ),
+        ];
+        let idle = secret_label_findings(&unlabelled, false);
+        assert_eq!(idle[1].0, Level::Info);
+        assert!(idle[1].1.contains("next start"), "{}", idle[1].1);
+        assert_eq!((idle[0].0, idle[2].0), (Level::Fail, Level::Fail));
+        let found = secret_label_findings(&unlabelled, true);
+        assert_eq!(found.len(), 3);
         assert_eq!(found[0].0, Level::Fail);
+        // The account by SID, quoted: a name fails on a Windows in another language.
         assert!(
-            found[0]
-                .1
-                .contains(r#"icacls "C:\keys\miner.key" /grant <account>:(WO)"#),
+            found[0].1.contains(&format!(
+                r#"icacls "C:\keys\miner.key" /grant "{}:(WO)""#,
+                own_sid_arg()
+            )),
             "{}",
             found[0].1
         );
-        assert_eq!(found[1].0, Level::Info);
-        assert!(found[1].1.contains("labels it"), "{}", found[1].1);
+        #[cfg(windows)]
+        assert!(own_sid_arg().starts_with("*S-1-5-"), "{}", own_sid_arg());
+        // Labellable but unlabelled: a failure too (a running miner's workers read it meanwhile).
+        assert_eq!(found[1].0, Level::Fail);
+        assert!(
+            found[1].1.contains("labels it again") && found[1].1.contains("SECRET-WAS-OPEN"),
+            "{}",
+            found[1].1
+        );
+        // One whose presence could not be told is no missing file: a failure.
+        assert_eq!(found[2].0, Level::Fail);
+        assert!(
+            found[2]
+                .1
+                .contains("other.key it could not be examined: denied"),
+            "{}",
+            found[2].1
+        );
+    }
+
+    /// Windows: a key file other accounts may open is named with who and the remedy, and says that
+    /// the run pages it.
+    #[test]
+    fn doctor_names_a_key_file_other_accounts_can_open() {
+        let exposure = zkminer_config::wallet::KeyFileExposure {
+            why: "an entry (A;;FR;;;WD) for S-1-1-0 (Everyone)".into(),
+            fix: r#"icacls "C:\k" /inheritance:r /grant:r "*S-1-5-21-1:F" "*S-1-5-18:F""#.into(),
+        };
+        let text = key_file_readable_finding(r"C:\k", &exposure);
+        assert!(
+            text.contains("Everyone")
+                && text.contains("KEY-FILE-READABLE")
+                && text.contains(r#"/grant:r "*S-1-5-21-1:F""#)
+                && text.contains("whatever its label"),
+            "{text}"
+        );
+    }
+
+    /// Windows: a config others may open fails, naming who and the remedy, miner or not; one that
+    /// is private says nothing; one whose ACL cannot be read is warned of.
+    #[test]
+    fn doctor_fails_a_config_others_can_open() {
+        let path = Path::new(r"C:\Program Files\zkminer\config.toml");
+        assert!(config_privacy_finding(path, Ok(None)).is_none());
+        let exposure = zkminer_config::wallet::KeyFileExposure {
+            why: "an entry (allowed, rights 0x1200a9) for S-1-15-2-1 (ALL APPLICATION PACKAGES: \
+                  every AppContainer)"
+                .into(),
+            fix: r#"icacls "C:\Program Files\zkminer\config.toml" /inheritance:r /grant:r "*S-1-5-21-1:F" "*S-1-5-18:F""#
+                .into(),
+        };
+        let (level, text) = config_privacy_finding(path, Ok(Some(exposure))).unwrap();
+        assert_eq!(level, Level::Fail);
+        assert!(
+            text.contains("ALL APPLICATION PACKAGES")
+                && text.contains("CONFIG-READABLE")
+                && text.contains(r#"run `icacls "C:\Program Files\zkminer\config.toml""#),
+            "{text}"
+        );
+        let (level, _) = config_privacy_finding(path, Err("unreadable".into())).unwrap();
+        assert_eq!(level, Level::Warn);
+    }
+
+    /// Windows, Low-integrity workers: a broker file a Low worker could read fails while a miner
+    /// runs whether the miner can close it (at start and while it runs) or not (with the remedy
+    /// naming the file); with none running the first is only said.
+    #[test]
+    fn doctor_fails_a_broker_file_the_miner_cannot_close() {
+        assert!(broker_file_findings(&[], true).is_empty());
+        let exposed = [
+            (PathBuf::from(r"C:\broker\rpc.key"), Ok(false)),
+            (PathBuf::from(r"C:\Users\z\.zkminer\broker.toml"), Ok(true)),
+            (
+                PathBuf::from(r"C:\broker\x.key"),
+                Err("it could not be examined: x".into()),
+            ),
+        ];
+        assert_eq!(broker_file_findings(&exposed, false)[1].0, Level::Info);
+        let found = broker_file_findings(&exposed, true);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[2].0, Level::Fail);
+        assert_eq!(found[0].0, Level::Fail);
+        assert!(
+            found[0].1.contains(&format!(
+                r#"icacls "C:\broker\rpc.key" /setowner "{}""#,
+                own_sid_arg()
+            )),
+            "{}",
+            found[0].1
+        );
+        assert_eq!(found[1].0, Level::Fail);
+        assert!(found[1].1.contains("when it starts"), "{}", found[1].1);
     }
 
     /// Windows, an `env` key: a copy in the machine's or a service's environment fails (every user
@@ -1839,8 +3213,10 @@ mod tests {
     /// before delete.
     #[test]
     fn doctor_flags_a_key_kept_in_a_readable_environment() {
-        assert!(key_env_copy_findings("ZKMINER_PRIVATE_KEY", &[]).is_empty());
+        let env_key = zkminer_config::config::WalletConfig::default();
+        assert!(key_env_copy_findings(&env_key, "ZKMINER_PRIVATE_KEY", &[]).is_empty());
         let found = key_env_copy_findings(
+            &env_key,
             "ZKMINER_PRIVATE_KEY",
             &[
                 (
@@ -1876,6 +3252,30 @@ mod tests {
             assert!(import < delete, "{text}");
             assert!(!text.contains("--generate-key"), "{text}");
         }
+        // The key moved to a key file (`init --import-env-key`): a copy left behind fails too, and
+        // the remedy is to delete it once the address is checked, not to import it again.
+        let file_key = zkminer_config::config::WalletConfig {
+            key_source: "file".into(),
+            key_file_path: Some(r"C:\k".into()),
+            imported_key_env_var: Some("MINER_KEY".into()),
+            ..Default::default()
+        };
+        let found = key_env_copy_findings(
+            &file_key,
+            "MINER_KEY",
+            &[(r"HKCU\Environment (MINER_KEY)".into(), false)],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, Level::Fail);
+        assert!(
+            found[0].1.contains(r"the key file C:\k")
+                && found[0]
+                    .1
+                    .contains("SetEnvironmentVariable('MINER_KEY', $null, 'User')")
+                && !found[0].1.contains("--import-env-key"),
+            "{}",
+            found[0].1
+        );
     }
 
     /// HT-1: a key file in a cloud-synced folder fails, naming the folder; elsewhere nothing.
@@ -1931,6 +3331,47 @@ mod tests {
         assert!(text.contains("not an administrator"), "{text}");
     }
 
+    /// Windows: a console host a miner labelled passes, one it can label is said to be labelled at
+    /// the next start, one it cannot warns with why and what to do; no console is only noted.
+    #[cfg(windows)]
+    #[test]
+    fn doctor_reports_the_console_host() {
+        use zkminer_prover::windows_sandbox::ConsoleHost;
+        let (level, text) = console_host_finding(ConsoleHost::Labelled(1234));
+        assert_eq!(level, Level::Pass);
+        assert!(
+            text.contains("pid 1234") && text.contains("closed"),
+            "{text}"
+        );
+        let (level, text) = console_host_finding(ConsoleHost::Unlabelled(1234));
+        assert_eq!(level, Level::Info);
+        assert!(
+            text.contains("`zkminer run`") && text.contains("labels"),
+            "{text}"
+        );
+        let (level, text) = console_host_finding(ConsoleHost::Unprotected(
+            Some(1234),
+            "this account may not change its label (Access is denied.)".into(),
+        ));
+        assert_eq!(level, Level::Warn);
+        assert!(
+            text.contains("pid 1234")
+                && text.contains("Access is denied")
+                && text.contains("Start"),
+            "{text}"
+        );
+        let (level, text) = console_host_finding(ConsoleHost::Unprotected(
+            None,
+            "it could not be found".into(),
+        ));
+        assert_eq!(level, Level::Warn);
+        assert!(!text.contains("pid"), "{text}");
+        assert_eq!(console_host_finding(ConsoleHost::None).0, Level::Info);
+        let (level, text) = console_host_finding(ConsoleHost::OutOfReach(1234));
+        assert_eq!(level, Level::Pass);
+        assert!(text.contains("may not end it"), "{text}");
+    }
+
     /// Windows: SeImpersonate (a service logon's) warns, naming `sc privs`; a strip that fails
     /// fails; a token with none of the dangerous privileges passes.
     #[cfg(windows)]
@@ -1958,31 +3399,89 @@ mod tests {
 
     /// Windows: a file another user can write fails under a service and warns on a console; a
     /// service's unquoted path fails and a missing `sc privs` warns; nothing found passes.
+    /// A folder a sync client keeps in step with an online account (OneDrive) fails, on a
+    /// console too, with where to unzip the release instead.
+    #[cfg(windows)]
+    #[test]
+    fn doctor_fails_a_synced_folder() {
+        use zkminer_prover::windows_account::Replacers;
+        let found = replaceable_findings(
+            &[(
+                PathBuf::from(r"C:\Users\me\OneDrive\Desktop\zkminer"),
+                Ok(Replacers {
+                    cloud: true,
+                    ..Replacers::default()
+                }),
+            )],
+            false,
+            &[],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, Level::Fail);
+        assert!(
+            found[0].1.contains("online account")
+                && found[0].1.contains(r"%LOCALAPPDATA%\Programs\zkminer"),
+            "{}",
+            found[0].1
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn doctor_reports_who_can_replace_the_miner() {
         let nssm = PathBuf::from(r"C:\tools\nssm.exe");
+        use zkminer_prover::windows_account::Replacers;
         let writable = vec![
-            (nssm.clone(), Ok(vec!["S-1-5-11".to_string()])),
-            (PathBuf::from(r"C:\Program Files\zkminer"), Ok(Vec::new())),
+            (
+                nssm.clone(),
+                Ok(Replacers {
+                    writers: vec!["S-1-5-11".to_string()],
+                    ..Replacers::default()
+                }),
+            ),
+            (
+                PathBuf::from(r"C:\Program Files\zkminer"),
+                Ok(Replacers::default()),
+            ),
             (PathBuf::from(r"C:\gone"), Err("denied".to_string())),
+            (
+                PathBuf::from(r"C:\tools"),
+                Ok(Replacers {
+                    owner: Some("S-1-5-21-1-2-3-1002".to_string()),
+                    above: true,
+                    ..Replacers::default()
+                }),
+            ),
         ];
         let service = vec![("zkminer".to_string(), nssm.clone(), false, true)];
         let found = replaceable_findings(&writable, true, &service);
-        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found.len(), 3, "{found:?}");
         assert_eq!(found[0].0, Level::Fail);
         assert!(
-            found[0].1.contains(r"C:\tools\nssm.exe")
-                && found[0].1.contains("Authenticated Users")
+            found[0]
+                .1
+                .contains(r"C:\tools\nssm.exe can be written by Authenticated Users")
                 && found[0].1.contains("nssm.exe, and its configuration"),
             "{}",
             found[0].1
         );
         assert_eq!(found[1].0, Level::Info);
+        // A directory above that another account owns fails like a file one can write.
+        assert_eq!(found[2].0, Level::Fail);
+        assert!(
+            found[2]
+                .1
+                .contains(r"C:\tools is owned by S-1-5-21-1-2-3-1002: another user"),
+            "{}",
+            found[2].1
+        );
         // On a console, with no service, the same file only warns.
         let found = replaceable_findings(&writable[..1], false, &[]);
         assert_eq!(found[0].0, Level::Warn);
-        let clean = vec![(PathBuf::from(r"C:\Program Files\zkminer"), Ok(Vec::new()))];
+        let clean = vec![(
+            PathBuf::from(r"C:\Program Files\zkminer"),
+            Ok(Replacers::default()),
+        )];
         let unquoted = vec![(
             "zkminer".to_string(),
             PathBuf::from(r"C:\Program Files\zkminer\nssm.exe"),
@@ -1999,6 +3498,38 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, Level::Pass);
         assert!(found[0].1.contains("service wrapper"), "{}", found[0].1);
+    }
+
+    /// The witness jobs' binaries the replace checks cover: each one configured, else the default
+    /// beside the miner.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn the_witness_binaries_are_checked_where_configured_or_beside_the_miner() {
+        let mut config = ZkMinerConfig::default();
+        let beside = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let exe = |n: &str| beside.join(format!("{n}{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(
+            witness_binaries(&config),
+            [
+                exe("zkminer-witness-builder"),
+                exe("zkminer-prove-risc0-cpu"),
+                exe("zkminer-prove-sp1")
+            ]
+        );
+        config.witness.builder_binary = Some(PathBuf::from("/opt/zk/builder"));
+        config.witness.sp1_execute_binary = Some(PathBuf::from("/opt/zk/sp1"));
+        assert_eq!(
+            witness_binaries(&config),
+            [
+                PathBuf::from("/opt/zk/builder"),
+                exe("zkminer-prove-risc0-cpu"),
+                PathBuf::from("/opt/zk/sp1")
+            ]
+        );
     }
 
     /// Windows, live: this test binary and its directory are read, no service runs it, and the
@@ -2053,6 +3584,48 @@ mod tests {
         assert_eq!(tampered.len(), 2);
         assert_eq!(tampered[1].0, Level::Warn);
         assert!(tampered[1].1.contains("neo is a file"), "{}", tampered[1].1);
+    }
+
+    /// Windows paths as doctor reports them: UTF-8 passes; a legacy code page is only worth a warning
+    /// with a profile outside ASCII, which it names; long paths pass when on, are a warning when the
+    /// policy is on and this program does not take them (no manifest), and otherwise say how to turn
+    /// them on.
+    #[test]
+    fn doctor_reports_how_windows_takes_paths() {
+        let ascii = Path::new(r"C:\Users\miner");
+        let accented = Path::new(r"C:\Users\José");
+        let utf8 = windows_paths_findings(65001, Some(true), Some(1), accented);
+        assert_eq!(utf8[0].0, Level::Pass, "{}", utf8[0].1);
+        assert_eq!(utf8[1].0, Level::Pass, "{}", utf8[1].1);
+        let legacy = windows_paths_findings(1252, Some(false), None, ascii);
+        assert_eq!(legacy[0].0, Level::Info, "{}", legacy[0].1);
+        assert!(legacy[0].1.contains("1252"), "{}", legacy[0].1);
+        assert_eq!(legacy[1].0, Level::Info, "{}", legacy[1].1);
+        assert!(
+            legacy[1].1.contains("LongPathsEnabled = 1"),
+            "{}",
+            legacy[1].1
+        );
+        let named = windows_paths_findings(1252, Some(false), Some(0), accented);
+        assert_eq!(named[0].0, Level::Warn, "{}", named[0].1);
+        assert!(
+            named[0].1.contains("José") && named[0].1.contains("risc0 declines its warm-up"),
+            "{}",
+            named[0].1
+        );
+        let unaware = windows_paths_findings(65001, Some(false), Some(1), ascii);
+        assert_eq!(unaware[1].0, Level::Warn, "{}", unaware[1].1);
+        assert!(unaware[1].1.contains("manifest"), "{}", unaware[1].1);
+        let old = windows_paths_findings(1252, None, None, ascii);
+        assert_eq!(old[1].0, Level::Info, "{}", old[1].1);
+    }
+
+    /// This test program, linked by the crate's build script as `zkminer.exe` is, embeds the
+    /// manifest and runs with UTF-8 as its code page.
+    #[cfg(windows)]
+    #[test]
+    fn zkminer_embeds_the_windows_manifest() {
+        zkminer_prover_protocol::windows_program::this_program_runs_as_built().unwrap();
     }
 
     #[test]
@@ -2143,7 +3716,9 @@ mod tests {
         };
         // A learned SP1 peak of 96 GiB is charged 108: past the 100 GiB limit.
         let mut report = Report::default();
-        commit_check(&mut report, figures, |b| (b == "sp1").then_some(96 * G));
+        commit_check(&mut report, figures, 64 * G, |b| {
+            (b == "sp1").then_some(96 * G)
+        });
         let warned: Vec<&String> = report
             .lines
             .iter()
@@ -2152,10 +3727,39 @@ mod tests {
             .collect();
         assert_eq!(warned.len(), 1);
         assert!(warned[0].contains("SP1 proof commits about 108 GiB"));
-        assert!(warned[0].contains("claimed, charged 72 GiB"));
-        assert!(warned[0].contains("12 GB more at least"));
+        assert!(warned[0].contains("claims none of its jobs here"));
+        // 108 GiB beside the 40 GiB committed now, with the 3 GiB reserve, past 64 GiB of RAM.
+        assert!(warned[0].contains("at least 94 GB"), "{}", warned[0]);
         // RISC Zero's 30 GiB default fits.
         assert!(!report.lines.iter().any(|(_, _, d)| d.contains("RISC Zero")));
+    }
+
+    /// A PC that cannot give one proof the RAM it takes is told so; one that can is not.
+    #[test]
+    fn doctor_says_when_a_proof_cannot_have_its_ram() {
+        let warned = |ram: u64, learned: Option<u64>| {
+            let mut report = Report::default();
+            ram_check(
+                &mut report,
+                ram,
+                |b| if b == "sp1" { learned } else { None },
+            );
+            report
+                .lines
+                .iter()
+                .filter(|(l, w, _)| *l == Level::Warn && w == "RAM")
+                .map(|(_, _, d)| d.clone())
+                .collect::<Vec<_>>()
+        };
+        let need = zkminer_prover::memory::unmeasured_peak_for("sp1");
+        // Below the RAM SP1's figure needs: told, for SP1 alone.
+        let small = warned(need, None);
+        assert_eq!(small.len(), 1, "{small:?}");
+        assert!(small[0].contains("a SP1 proof") && small[0].contains("claims none"));
+        // Plenty of RAM: nothing.
+        assert!(warned(4 * need, None).is_empty());
+        // A card that learned less than the RAM can give: nothing.
+        assert!(warned(need, Some(need / 4)).is_empty());
     }
 
     /// What doctor says of GPU memory under Windows: the measured behaviour, not a driver setting

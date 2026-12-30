@@ -9,24 +9,49 @@ use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Child;
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Environment-variable names that must NEVER be passed to a prover worker or the sp1-gpu-server it
-/// forks (they carry the operator's signing secret). Workers prove; they never sign a chain tx.
-/// Matches the default `ZKMINER_PRIVATE_KEY` plus common secret-bearing patterns; an operator using
-/// a non-standard `key_env_var` that matches none of these should add it here.
+/// forks (they carry the operator's signing secret, or another credential of the host's). Workers
+/// prove; they never sign a chain tx, call an API or reach an RPC node. Matches the default
+/// `ZKMINER_PRIVATE_KEY` plus common secret-bearing patterns: secrets, passwords, tokens
+/// (`AWS_SESSION_TOKEN`, `GITHUB_TOKEN`), API and access keys, credentials (files too:
+/// `GOOGLE_APPLICATION_CREDENTIALS`), and RPC URLs, which often carry a provider's key in their
+/// path. Not `_URL` as such: an SDK's download or cache location is a URL too. No variable a worker,
+/// its SDKs or a GPU runtime (CUDA, HIP, oneAPI) reads is named so. An operator using a
+/// non-standard `key_env_var` that matches none of these should add it here.
 fn is_secret_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.contains("PRIVATE_KEY")
-        || upper.contains("SECRET_KEY")
+        || upper.contains("SECRET")
         || upper == "MNEMONIC"
         || upper.ends_with("_MNEMONIC")
         || upper.contains("SEED_PHRASE")
-        || upper == "ZKMINER_KEYSTORE_PASSWORD"
+        || upper.contains("PASSWORD")
+        || upper.contains("PASSWD")
+        || upper.contains("TOKEN")
+        || upper.contains("API_KEY")
+        || upper.contains("APIKEY")
+        || upper.contains("ACCESS_KEY")
+        || upper.contains("CREDENTIAL")
+        || upper == "RPC_URL"
+        || upper.ends_with("_RPC_URL")
+}
+
+/// Whether `name`=`value` is a proxy setting that may carry a user name and password
+/// (`http://user:password@proxy:3128`): `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, in either
+/// case, whose value has an `@` (or is not text). Such a setting is not passed to a worker, which
+/// may end up running a requester's code with its environment in reach. A proxy named without
+/// credentials is no secret and is kept: a worker's one-time setup downloads may need it.
+fn is_proxy_with_credentials(name: &str, value: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY"
+    ) && value.to_str().is_none_or(|v| v.contains('@'))
 }
 
 /// Sanitize a line of worker stderr before it reaches the operator's terminal or log file.
@@ -46,6 +71,21 @@ fn is_worker_log_unsafe_format(c: char) -> bool {
         | '\u{200E}' | '\u{200F}' | '\u{061C}' // LRM / RLM / ALM
         | '\u{202A}'..='\u{202E}'             // LRE / RLE / PDF / LRO / RLO
         | '\u{2066}'..='\u{2069}'             // LRI / RLI / FSI / PDI (isolates)
+        // Invisible characters (format or filler): text in them is drawn as nothing, so a name
+        // or a refused URI could hide part of itself. Kept out at the price of an emoji joined by
+        // a zero-width joiner or a variation selector showing as its parts.
+        | '\u{00AD}' | '\u{034F}' | '\u{180E}'   // soft hyphen, grapheme joiner, Mongolian VS
+        | '\u{200B}'..='\u{200D}'             // zero-width space / non-joiner / joiner
+        | '\u{2060}'..='\u{2064}'             // word joiner, invisible operators
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' // variation selectors, zero-width no-break space
+        | '\u{E0000}'..='\u{E007F}'           // tag characters
+        | '\u{E0100}'..='\u{E01EF}'           // variation selectors supplement
+        | '\u{180B}'..='\u{180D}' | '\u{180F}' // Mongolian free variation selectors
+        | '\u{2065}' | '\u{206A}'..='\u{206F}' // unassigned, deprecated format controls
+        | '\u{FFF9}'..='\u{FFFB}'             // interlinear annotation
+        | '\u{1BCA0}'..='\u{1BCA3}'           // shorthand format controls
+        | '\u{1D173}'..='\u{1D17A}'           // musical format controls
+        | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' // Hangul fillers: blank width
     )
 }
 
@@ -69,17 +109,71 @@ fn sanitize_worker_line(line: &str) -> String {
 /// prove on a host that happens to export it, and on no other.
 const GUEST_VISIBLE_ENV: &[&str] = &["DUMP_ELF_OUTPUT"];
 
-/// The directories a risc0 worker's witness proofs use: the retention store (read) and the root of
-/// the segment directories (written). Passed to every risc0 worker spawned from now on
-/// (`WITNESS_READ_DIR_ENV`, `WITNESS_SEGMENT_DIR_ENV`), which confines itself to them before its
-/// first guest; the retention store alone to every SP1 worker (`witness_dirs_env`). Unset: a
+/// The directories a risc0 worker's witness proofs use: the retention store (read) and the
+/// directory its own segment directory is made below (`WITNESS_READ_DIR_ENV`,
+/// `WITNESS_SEGMENT_DIR_ENV`). Passed to every risc0 worker spawned from now on that proves jobs
+/// (never one that only measures, nor the Keccak unit: [`NO_WITNESS_DIRS`]), which confines itself
+/// before its first guest: to the store, to read, and to a directory of its own below the other,
+/// to write. The retention store alone to every proving SP1 worker (`witness_dirs_env`). Unset: a
 /// worker reads and writes neither (no witness jobs).
 static RISC0_WITNESS_DIRS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
 
 /// Set the directories passed to risc0 workers spawned from now on (see `RISC0_WITNESS_DIRS`). Once
-/// per process.
+/// per process. Made absolute: a worker's current directory is not the miner's (on Windows, its own
+/// directory: `windows_sandbox::spawn_worker`).
 pub fn set_risc0_witness_dirs(retention: PathBuf, segments: PathBuf) {
-    let _ = RISC0_WITNESS_DIRS.set((retention, segments));
+    let absolute = |dir: PathBuf| std::path::absolute(&dir).unwrap_or(dir);
+    let _ = RISC0_WITNESS_DIRS.set((absolute(retention), absolute(segments)));
+}
+
+/// Test hooks the released worker binaries read from their environment: `RISC0_TEST_INJECT_INVALID`
+/// (the first N proofs of a risc0 worker fail on purpose) and `ZKMINER_TEST_FORCE_FAIL` (the named
+/// warm-up and benchmark steps fail on purpose). They are for a worker started by hand or by a
+/// test. A miner does not pass them on, from its own environment or from an override
+/// ([`worker_env`]): left in a service's environment after a test run, the first one failed every
+/// proof of every claimed job, each released at its penalty. Unless the miner was built for the
+/// tests ([`PASS_TEST_HOOKS`]).
+const TEST_HOOK_ENV: &[&str] = &["RISC0_TEST_INJECT_INVALID", "ZKMINER_TEST_FORCE_FAIL"];
+
+/// Whether [`TEST_HOOK_ENV`] reaches the workers: only in a build with the `testing` feature, which
+/// no released miner has.
+const PASS_TEST_HOOKS: bool = cfg!(feature = "testing");
+
+/// Whether `name` is one of [`TEST_HOOK_ENV`] (in any case: Windows reads a variable's name so).
+fn is_test_hook(name: &str) -> bool {
+    TEST_HOOK_ENV.iter().any(|h| h.eq_ignore_ascii_case(name))
+}
+
+/// In a worker's overrides, from whoever spawns one that proves no requester's job (a measure
+/// worker, the Keccak unit): such a worker is told of no witness directory ([`worker_env`], which
+/// does not pass this on). A measure worker runs every requester's guest before any claim, for
+/// free, and would otherwise be let into the retention store and the segments of the proofs under
+/// way; it needs neither.
+pub(crate) const NO_WITNESS_DIRS: &str = "ZKMINER_NO_WITNESS_DIRS";
+
+/// In a worker's overrides, from whoever spawns one that only measures: the commit, in bytes, its
+/// processes may hold together (Windows: the limit on its job, `windows_job::new_worker_job_limited`;
+/// elsewhere ignored). For the spawn alone ([`worker_env`] does not pass it on). A worker that cannot
+/// be given it is not started.
+pub const JOB_COMMIT_LIMIT: &str = "ZKMINER_WORKER_JOB_COMMIT_LIMIT";
+
+/// The job commit limit `overrides` ask for ([`JOB_COMMIT_LIMIT`]): `Err` for a value that is not a
+/// positive number of bytes, so that a measure worker is never started without one by a slip.
+fn job_commit_limit(overrides: &HashMap<String, String>) -> Result<Option<u64>> {
+    match overrides.get(JOB_COMMIT_LIMIT) {
+        None => Ok(None),
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(bytes) if bytes > 0 => Ok(Some(bytes)),
+            _ => anyhow::bail!("{JOB_COMMIT_LIMIT} is not a number of bytes: {v:?}"),
+        },
+    }
+}
+
+/// Whether a worker spawned with `overrides` proves jobs, and so is told of the witness directories:
+/// not one marked [`NO_WITNESS_DIRS`], nor an SP1 worker that only measures.
+fn proves_jobs(overrides: &HashMap<String, String>) -> bool {
+    !overrides.contains_key(NO_WITNESS_DIRS)
+        && !overrides.contains_key(zkminer_prover_protocol::types::SP1_MEASURE_ONLY_ENV)
 }
 
 /// Settings of the pinned risc0 and SP1 SDKs that hand proving or execution to someone else (a
@@ -112,45 +206,289 @@ const REMOTE_PROVER_AND_DEV_ENV: &[&str] = &[
     "WITHOUT_VK_VERIFICATION",
 ];
 
-/// The environment a worker for `backend` starts with: `inherited` minus secret-named variables and
-/// [`GUEST_VISIBLE_ENV`], then the dispatcher's `overrides`, all without
-/// [`REMOTE_PROVER_AND_DEV_ENV`]; then `RISC0_PROVER=local`, and for a risc0 worker the witness
-/// directories (see [`set_risc0_witness_dirs`]). Later entries win.
+/// The GPU runtimes' device visibility variables. Not passed from the miner's environment to a
+/// worker pinned to a card: its pin is an index over every device (as discovery numbers them, and
+/// its HIP probe drops these too), and the check of which card it is on asks its runtime inside
+/// the worker. An inherited `CUDA_VISIBLE_DEVICES=1` left an SP1 CUDA worker, which takes no
+/// `CUDA_VISIBLE_DEVICES` of the miner's (its SDK gives the server one), seeing a renumbered subset,
+/// and every SP1 slot was declined as GPU-GONE on a healthy host. HIP reads `CUDA_VISIBLE_DEVICES`
+/// and `GPU_DEVICE_ORDINAL` too, and ROCr `ROCR_VISIBLE_DEVICES` under HIP's.
+const DEVICE_VISIBILITY_ENV: &[&str] = &[
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "ZE_AFFINITY_MASK",
+];
+
+/// Switches of the pinned SDKs that make a worker's proofs fail on purpose, skip a check whose
+/// absence gives invalid proofs, or write a file where the variable says. Never for a worker,
+/// whoever sets them. `SP1_WRAP_VERIFY_FAIL_INJECT`: the SP1 fork's test hook, live in every
+/// released `sp1-gpu-server` (the final wrap's check fails that many times, so every claimed SP1
+/// job failed and was released at its penalty). `RISC0_EVAL_CHECK_SKIP_SYNC`: the risc0 fork's,
+/// which by its own comment gives invalid multi-segment proofs on RDNA3 and Blackwell.
+/// `RISC0_PPROF_OUT`: the executor writes a profile to that path; `RISC0_DUMP_PATH` and
+/// `RISC0_WORK_DIR`: the prover writes its intermediate files (the guest's memory among them) there.
+/// `CUDA_INJECTION64_PATH` (and the 32-bit one): the CUDA driver loads the DLL it names into the
+/// worker at `cuInit`, as a profiler's.
+const NOT_FOR_WORKERS_ENV: &[&str] = &[
+    "SP1_WRAP_VERIFY_FAIL_INJECT",
+    "RISC0_EVAL_CHECK_SKIP_SYNC",
+    "RISC0_PPROF_OUT",
+    "RISC0_DUMP_PATH",
+    "RISC0_WORK_DIR",
+    "CUDA_INJECTION64_PATH",
+    "CUDA_INJECTION32_PATH",
+];
+
+/// The names a worker is given of the miner's environment ([`worker_env`]; matched without case on
+/// Windows, whose lookups ignore it): what Windows, the C runtime and the loaders read, where
+/// temporary files go, the host's proxies and certificates (a warm-up's downloads), and the Go
+/// runtime's settings (SP1's gnark). With [`WORKER_ENV_PREFIXES`], nothing else: a variable a
+/// launcher or a secrets manager put in the miner's environment (an RPC key under a name of its own,
+/// a database URL) never reaches a process that runs a requester's guest.
+const WORKER_ENV_NAMES: &[&str] = &[
+    // Windows.
+    "SystemRoot",
+    "windir",
+    "SystemDrive",
+    "ComSpec",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ALLUSERSPROFILE",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "PUBLIC",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "COMPUTERNAME",
+    "USERNAME",
+    "USERDOMAIN",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "DriverData",
+    // Both.
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    // Unix.
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    // Downloads (a proxy that carries credentials is dropped all the same).
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    // The Go runtime of SP1's gnark.
+    "GOGC",
+    "GOMAXPROCS",
+    "GOMEMLIMIT",
+    "GODEBUG",
+    "GOTRACEBACK",
+    // The GPU driver's own settings where they are not a family below.
+    "NVCC",
+];
+
+/// The families of names a worker is given ([`WORKER_ENV_NAMES`]): the processor's description and
+/// the locale, the desktop's directories (Linux), the GPU runtimes' settings (CUDA and NVIDIA's
+/// driver, ROCm/HIP and AMD's, oneAPI's Level Zero, SYCL, the unified runtime and the graphics
+/// compiler, Metal), Docker's (the risc0 Groth16 helper), the zkVM SDKs' and the miner's own, and
+/// Rust's and Rayon's. The switches in those families that fake or weaken proofs are taken out by
+/// name ([`REMOTE_PROVER_AND_DEV_ENV`], [`NOT_FOR_WORKERS_ENV`]).
+const WORKER_ENV_PREFIXES: &[&str] = &[
+    "PROCESSOR_",
+    "LC_",
+    "XDG_",
+    "CUDA_",
+    "NVIDIA_",
+    "__NV_",
+    "HIP_",
+    "HSA_",
+    "ROCR_",
+    "ROCM_",
+    "AMD_",
+    "GPU_",
+    "HCC_",
+    "ZE_",
+    "SYCL_",
+    "ONEAPI_",
+    "UR_",
+    "IGC_",
+    "NEO",
+    "OCL_",
+    "MTL_",
+    "DOCKER_",
+    "RISC0_",
+    "SP1_",
+    "ZKMINER_",
+    "RUST_",
+    "RAYON_",
+];
+
+/// The family of the tests' stand-in worker's settings (`mock-worker`, `src/bin/mock_worker.rs`:
+/// the backend it reports, the journal and seal it replays, a failure, delay or crash to act out). A
+/// test sets them in the environment of the miner it starts (the localnet and `zkminer benchmark`
+/// tests), and they reach the workers ([`is_worker_env_name`]), as every inherited name did before
+/// the allow-list. No worker the miner ships reads a `MOCK_*` name
+/// (`no_shipped_code_reads_a_mock_setting`), and the mock worker is built only with the `testing`
+/// feature: in a released miner they reach workers that ignore them. Unlike [`TEST_HOOK_ENV`], none
+/// changes what a real worker does. A secret-like name in the family is still dropped.
+const MOCK_WORKER_ENV_PREFIX: &str = "MOCK_";
+
+/// Whether `a` and `b` name the same variable: without case on Windows, exactly elsewhere.
+fn same_env_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Whether an inherited variable named `name` is one a worker is given ([`WORKER_ENV_NAMES`],
+/// [`WORKER_ENV_PREFIXES`], [`MOCK_WORKER_ENV_PREFIX`]). Proxy settings are matched without case
+/// everywhere: both spellings are in use.
+fn is_worker_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    WORKER_ENV_NAMES
+        .iter()
+        .any(|n| same_env_name(n, name) || (n.ends_with("_PROXY") && n.eq_ignore_ascii_case(name)))
+        || WORKER_ENV_PREFIXES
+            .iter()
+            .chain(std::iter::once(&MOCK_WORKER_ENV_PREFIX))
+            .any(|p| {
+                if cfg!(windows) {
+                    upper.starts_with(p)
+                } else {
+                    name.starts_with(p)
+                }
+            })
+}
+
+/// Whether `name` must never reach a worker, from the miner's environment or the dispatcher's
+/// overrides: [`REMOTE_PROVER_AND_DEV_ENV`], [`NOT_FOR_WORKERS_ENV`], the dispatcher's own markers
+/// ([`NO_WITNESS_DIRS`], [`JOB_COMMIT_LIMIT`]) and the workers' test hooks. Matched as the worker's own lookups match: without case on Windows.
+fn is_never_for_workers(name: &str) -> bool {
+    REMOTE_PROVER_AND_DEV_ENV
+        .iter()
+        .chain(NOT_FOR_WORKERS_ENV)
+        .any(|n| same_env_name(n, name))
+        || same_env_name(NO_WITNESS_DIRS, name)
+        || same_env_name(JOB_COMMIT_LIMIT, name)
+        || (!PASS_TEST_HOOKS && is_test_hook(name))
+}
+
+/// The environment a worker for `backend` starts with: of `inherited`, only the names it needs
+/// ([`is_worker_env_name`]), less secret-named variables, proxy settings that carry credentials
+/// ([`is_proxy_with_credentials`]) and [`GUEST_VISIBLE_ENV`]; then the dispatcher's `overrides`;
+/// none of either that must never reach it ([`is_never_for_workers`]); then on Windows `HOME` and
+/// `USERPROFILE` set to the miner's home, and for an SP1 worker where its stripped circuit is
+/// ([`sp1_stripped_circuit_root`]); `RISC0_PROVER=local`, and for a worker that proves jobs the
+/// witness directories (see [`set_risc0_witness_dirs`], [`NO_WITNESS_DIRS`]). Later entries win.
 fn worker_env(
     backend: &str,
     inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     overrides: &HashMap<String, String>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    // A worker pinned to a card (`gpu_env` names it) sees the devices discovery numbered, all of
+    // them: the operator's own visibility variables are not passed on, and the pin's are set below.
+    let pinned = overrides.contains_key(zkminer_prover_protocol::types::GPU_PCI_BUS_ID_ENV);
     let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = inherited
         .into_iter()
-        .filter(|(k, _)| {
-            !k.to_str()
-                .is_some_and(|k| is_secret_env_name(k) || GUEST_VISIBLE_ENV.contains(&k))
+        // A name that is not text is no name a worker needs.
+        .filter(|(k, v)| {
+            k.to_str().is_some_and(|k| {
+                is_worker_env_name(k)
+                    && !is_secret_env_name(k)
+                    && !GUEST_VISIBLE_ENV.iter().any(|g| same_env_name(g, k))
+                    && !is_proxy_with_credentials(k, v)
+                    && !(pinned && DEVICE_VISIBILITY_ENV.iter().any(|d| same_env_name(d, k)))
+            })
         })
         .chain(overrides.iter().map(|(k, v)| (k.into(), v.into())))
-        // Exact names: they are the SDKs' own, which read them case-sensitively.
-        .filter(|(k, _)| {
-            !k.to_str()
-                .is_some_and(|n| REMOTE_PROVER_AND_DEV_ENV.contains(&n))
-        })
+        .filter(|(k, _)| !k.to_str().is_some_and(is_never_for_workers))
         .collect();
+    // Windows: a worker's home is the miner's (`dirs::home_dir`, the profile), whatever `HOME` the
+    // miner was started with. The SP1 SDK runs `~/.sp1/bin`'s server from below `HOME` first; the
+    // miner installs it below the profile, and that is what `zkminer doctor` checks.
+    #[cfg(windows)]
+    if let Some(home) = dirs::home_dir() {
+        env.push(("HOME".into(), home.clone().into()));
+        env.push(("USERPROFILE".into(), home.into()));
+    }
+    // Windows: an SP1 server builds and reads its stripped Groth16 circuit only beside the circuit
+    // installed at Medium (`SP1_GROTH16_R1CS_CACHE` names the one place it looks). Without it the
+    // server's next place is `<temp>\sp1-groth16`, and a Low worker's temporary directory is the one
+    // every Low worker writes: a copy there, or a marker of the Medium copy held open so it does not
+    // read, would have every card prove with what a guest planted. An operator's own setting is kept.
+    #[cfg(windows)]
+    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        if let Some(root) = sp1_stripped_circuit_root(&env) {
+            env.push((SP1_R1CS_CACHE_ENV.into(), root.into()));
+        }
+    }
     // risc0's own default anyway (the workers call the local prover and executor directly); set so
     // anything that asks `default_prover` gets it too.
     env.push(("RISC0_PROVER".into(), "local".into()));
-    env.extend(witness_dirs_env(backend, RISC0_WITNESS_DIRS.get()));
+    env.extend(witness_dirs_env(
+        backend,
+        proves_jobs(overrides),
+        RISC0_WITNESS_DIRS.get(),
+    ));
     env
 }
 
-/// The witness directories a worker for `backend` is given: a risc0 worker the retention store (to
-/// read) and the segment root (to write); an SP1 worker the retention store alone, read-only (its
-/// witness proof reads `W` there, after it confined itself; it writes no segments). Nothing without
-/// `dirs` (no witness jobs).
+/// The variable that names where the SP1 server keeps its stripped Groth16 circuit, and the only
+/// place it then looks (hemilabs/sp1 `groth16_bn254.rs` `stripped_r1cs_dirs`).
+#[cfg(any(windows, test))]
+const SP1_R1CS_CACHE_ENV: &str = "SP1_GROTH16_R1CS_CACHE";
+
+/// Where an SP1 worker's server keeps its stripped circuit (see `worker_env`): the directory that
+/// holds the Groth16 circuit (`~/.sp1/circuits/groth16`, or `SP1_GROTH16_CIRCUIT_PATH`), which the
+/// Medium install writes and Low processes only read. `None` when `env` names one already (an
+/// operator's, in any case, as Windows reads names) or there is no home to find it in.
+#[cfg(any(windows, test))]
+fn sp1_stripped_circuit_root(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Option<PathBuf> {
+    if env
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(SP1_R1CS_CACHE_ENV))
+    {
+        return None;
+    }
+    zkminer_prover_protocol::sp1_circuit::groth16_dir()?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
+/// The witness directories a worker for `backend` is given, if it `proves` jobs: a risc0 worker the
+/// retention store (to read) and the segment directory (its own directory is made below it, and is
+/// all of it that it may write); an SP1 worker the retention store alone, read-only (its witness
+/// proof reads `W` there, after it confined itself; it writes no segments). Nothing without `dirs`
+/// (no witness jobs), and nothing to a worker that proves none ([`proves_jobs`]).
 fn witness_dirs_env(
     backend: &str,
+    proves: bool,
     dirs: Option<&(PathBuf, PathBuf)>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     use zkminer_prover_protocol::types::{WITNESS_READ_DIR_ENV, WITNESS_SEGMENT_DIR_ENV};
-    let Some((retention, segments)) = dirs else {
+    let Some((retention, segments)) = dirs.filter(|_| proves) else {
         return Vec::new();
     };
     if backend.starts_with("risc0") {
@@ -165,16 +503,36 @@ fn witness_dirs_env(
     }
 }
 
-/// Windows, before the warm-up of a worker at Low integrity: what the warm-up downloads or builds
-/// in the user's profile (`~/.risc0`, `~/.sp1`), installed by the worker binary at `path` run with
-/// `--install-artifacts` at the miner's own (Medium) integrity, as any worker would run, with the
-/// environment its slot's workers get but no Low directory. A Low process cannot write those
-/// directories, and must not be able to: every worker reads what is there. No GPU and no guest in
-/// it, and it reads nothing a Low process can write but the SP1 Groth16 queue's lock files.
-/// `progress` is told each step, as a warm-up's are; ended at `timeout`. Once it succeeded for a
-/// binary (and SP1 server build) it is not run again in this process. What it said it did, or why
-/// it failed, with its last output.
-#[cfg(windows)]
+/// Ends the install process `pid` started at `started` (its start time), if it is still that one.
+fn end_install(pid: u32, started: Option<u64>) -> bool {
+    #[cfg(windows)]
+    {
+        crate::memory::terminate_if_our_worker(pid, started)
+    }
+    #[cfg(unix)]
+    {
+        let ours = started.is_some() && crate::memory::pid_starttime(pid) == started;
+        // SAFETY: a signal to a process this one started and has not reaped (its start time
+        // matches), so the pid cannot have been reused.
+        ours && unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } == 0
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (pid, started);
+        false
+    }
+}
+
+/// Before a warm-up: what it downloads or builds in the user's profile (`~/.risc0`, `~/.sp1`),
+/// installed by the worker binary at `path` run with `--install-artifacts` at the miner's own
+/// integrity (Medium on Windows), with the environment its slot's workers get but no Low
+/// directory. Windows: a worker at Low integrity cannot write those directories, and must not be
+/// able to: every worker reads what is there. Every OS: a warm-up that proves on its card holds the
+/// card's guard, and must not hold it through a download and an unpack (`warm_up_slot`). No GPU and
+/// no guest in it, and it reads nothing a Low process can write but the SP1 Groth16 queue's lock
+/// files. `progress` is told each step, as a warm-up's are; ended at `timeout`. Once it succeeded
+/// for a binary (and SP1 server build) it is not run again in this process. What it said it did, or
+/// why it failed, with its last output.
 pub(crate) fn install_artifacts_at_medium(
     backend: &str,
     path: &Path,
@@ -183,8 +541,6 @@ pub(crate) fn install_artifacts_at_medium(
     progress: &mut dyn FnMut(zkminer_prover_protocol::SetupStep),
 ) -> Result<String> {
     use std::io::Read;
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     static DONE: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, Option<String>)>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let key = (
@@ -199,41 +555,81 @@ pub(crate) fn install_artifacts_at_medium(
         return Ok("installed already in this run".to_string());
     }
     let env = worker_env(backend, std::env::vars_os(), env_overrides);
-    let mut child = Command::new(path)
-        .arg(zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG)
-        .env_clear()
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .env_remove(zkminer_prover_protocol::types::LOW_INTEGRITY_WORKER_ENV)
+    // In its own directory, as a worker starts (`windows_sandbox::medium_command`).
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = crate::windows_sandbox::medium_command(path);
         // Its own hidden console: the miner's Ctrl+C is not for it.
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("cannot run {} to install its artifacts", path.display()))?;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = std::process::Command::new(path);
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            command.current_dir(dir);
+        }
+        command
+    };
+    // Through `proc::spawn`: on Windows no worker's pipe ends are inheritable meanwhile.
+    let mut child = zkminer_prover_protocol::proc::spawn(
+        command
+            .arg(zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env_remove(zkminer_prover_protocol::types::LOW_INTEGRITY_WORKER_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .with_context(|| format!("cannot run {} to install its artifacts", path.display()))?;
     let pid = child.id();
     let started = crate::memory::pid_starttime(pid);
+    // The threads that read its stderr and end it at `timeout`. One that cannot be started (out of
+    // memory to commit, where Windows refuses new threads) ends the installer: it is not left to
+    // run with nothing to read its output or bound its time.
+    let refused = |child: &mut std::process::Child, what: &str, e: std::io::Error| {
+        let _ = child.kill();
+        guard_thread_refused(
+            &format!(
+                "the {what} of {}'s install step, which was ended",
+                path.display()
+            ),
+            &e,
+        );
+        anyhow::anyhow!(
+            "{} {}: no thread for its {what} ({e})",
+            path.display(),
+            zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG
+        )
+    };
     // Its last lines, for a failure; read to the end, so it never blocks on a full pipe: the first
     // 16 MiB kept (as text, whatever its encoding), the rest drained.
-    let tail = child.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            let mut stderr = std::io::BufReader::new(stderr);
-            let mut bytes = Vec::new();
-            let _ = (&mut stderr).take(16 * 1024 * 1024).read_to_end(&mut bytes);
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            let text = String::from_utf8_lossy(&bytes);
-            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-            lines[lines.len().saturating_sub(4)..]
-                .iter()
-                .map(|l| sanitize_worker_line(l))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        })
-    });
+    let tail = match child.stderr.take() {
+        None => None,
+        Some(stderr) => Some(
+            guard_thread("install-artifacts-stderr".into(), move || {
+                let mut stderr = std::io::BufReader::new(stderr);
+                let mut bytes = Vec::new();
+                let _ = (&mut stderr).take(16 * 1024 * 1024).read_to_end(&mut bytes);
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                lines[lines.len().saturating_sub(4)..]
+                    .iter()
+                    .map(|l| sanitize_worker_line(l))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .map_err(|e| refused(&mut child, "output reader", e))?,
+        ),
+    };
     let done = Arc::new(AtomicBool::new(false));
     let watchdog = {
         let done = done.clone();
-        std::thread::spawn(move || {
+        guard_thread("install-artifacts-watchdog".into(), move || {
             let deadline = Instant::now() + timeout;
             while Instant::now() < deadline {
                 if done.load(Ordering::Acquire) {
@@ -241,8 +637,9 @@ pub(crate) fn install_artifacts_at_medium(
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            !done.load(Ordering::Acquire) && crate::memory::terminate_if_our_worker(pid, started)
+            !done.load(Ordering::Acquire) && end_install(pid, started)
         })
+        .map_err(|e| refused(&mut child, "time limit", e))?
     };
     let mut stdout = BufReader::new(child.stdout.take().context("no stdout")?);
     let answer = loop {
@@ -259,7 +656,7 @@ pub(crate) fn install_artifacts_at_medium(
             }),
             Ok(WorkerResponse::WarmupDone { summary, .. }) => break Ok(summary),
             Ok(WorkerResponse::Error { message, .. }) => break Err(message),
-            Ok(other) => break Err(format!("it answered {other:?}")),
+            Ok(other) => break Err(format!("it answered {}", other.describe())),
             Err(e) => break Err(format!("no answer ({e})")),
         }
     };
@@ -349,6 +746,29 @@ pub enum WorkerOutput {
 
 /// The current [`WorkerOutput`], as its index.
 static WORKER_OUTPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// Where a forwarded `[WITSUM]` / `[EVALCHECK_DIFF]` line goes on stderr: the miner's console queue
+/// ([`set_forward_line_writer`]), so that a stderr nobody reads (a paused console, a service
+/// wrapper's stalled pipe) holds no worker's drain thread, and through it the worker.
+static FORWARD_LINE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Send forwarded worker lines to `write` ([`FORWARD_LINE`]); the first call wins.
+pub fn set_forward_line_writer(write: fn(&str)) {
+    let _ = FORWARD_LINE.set(write);
+}
+
+/// A forwarded line, to [`FORWARD_LINE`]'s writer, or to stderr itself where none is set. Not
+/// `eprintln!`, which panics on a terminal gone away (a hung-up session the miner outlives),
+/// taking the drain thread with it.
+fn forward_line(line: &str) {
+    match FORWARD_LINE.get() {
+        Some(write) => write(line),
+        None => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+    }
+}
 
 /// Set what happens to the output of every worker from now on (see [`WorkerOutput`]).
 pub fn set_worker_output(mode: WorkerOutput) {
@@ -466,6 +886,199 @@ use zkminer_prover_protocol::proc::HANDSHAKE_TIMEOUT;
 /// How long a failed handshake waits for the worker's stderr to drain before reading its last line
 /// for the error (W10-BFIX). A worker that died closes it at once; a live one costs this wait.
 const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(300);
+
+/// How long a worker may take to say which GPUs it sees (`WorkerCommand::Devices`): its GPU
+/// runtime's start, which on a card in trouble can hang as `nvidia-smi` does. Past it the worker is
+/// ended and the spawn fails like any other, not as a card that is gone.
+const DEVICES_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a worker whose GPU runtime shows it `seen` is not on the card at `expected`, or `None` when
+/// it shows it that card and no other. Addresses are compared as discovery spells them
+/// (`normalize_pci_bus_id`); one a runtime could not give (empty) matches no card.
+pub(crate) fn device_mismatch(expected: &str, seen: &[String]) -> Option<String> {
+    let expected = crate::discovery::normalize_pci_bus_id(expected);
+    let seen: Vec<String> = seen
+        .iter()
+        .map(|s| crate::discovery::normalize_pci_bus_id(s))
+        .collect();
+    let named = |list: &[String]| {
+        list.iter()
+            .map(|s| {
+                if s.is_empty() {
+                    "one with no PCI address"
+                } else {
+                    s
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match seen.as_slice() {
+        [one] if *one == expected => None,
+        [] => Some(format!(
+            "its GPU runtime shows it no device, where the card at {expected} should be"
+        )),
+        list if list.contains(&expected) => Some(format!(
+            "its GPU runtime shows it {} devices ({}), not the card at {expected} alone",
+            list.len(),
+            named(list)
+        )),
+        list => Some(format!(
+            "its GPU runtime shows it {} instead of the card at {expected}",
+            named(list)
+        )),
+    }
+}
+
+#[cfg(test)]
+mod pinned_visibility_tests {
+    use super::{worker_env, HashMap};
+    use zkminer_prover_protocol::types::{CUDA_DEVICE_ID_ENV, GPU_PCI_BUS_ID_ENV};
+
+    /// W8 F1: the operator's own `CUDA_VISIBLE_DEVICES=1` (and HIP's and ROCr's variables) reached
+    /// an SP1 CUDA worker, which takes none of the miner's, so its CUDA driver showed it a
+    /// renumbered subset, and each SP1 slot of a healthy two-card host was declined as GPU-GONE. A
+    /// worker pinned to a card gets none of them, and keeps those its pin sets; one pinned to no
+    /// card keeps the operator's, as before.
+    #[test]
+    fn a_worker_pinned_to_a_card_sees_every_device() {
+        let inherited = || {
+            [
+                ("CUDA_VISIBLE_DEVICES", "1"),
+                ("HIP_VISIBLE_DEVICES", "1"),
+                ("ROCR_VISIBLE_DEVICES", "1"),
+                ("GPU_DEVICE_ORDINAL", "1"),
+                ("ZE_AFFINITY_MASK", "1"),
+                ("PATH", "/bin"),
+            ]
+            .map(|(k, v)| (k.into(), v.into()))
+        };
+        let get = |env: &[(std::ffi::OsString, std::ffi::OsString)], var: &str| {
+            env.iter()
+                .rev()
+                .find(|(k, _)| k == var)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        let sp1 = HashMap::from([
+            (GPU_PCI_BUS_ID_ENV.to_string(), "0000:01:00.0".to_string()),
+            (CUDA_DEVICE_ID_ENV.to_string(), "0".to_string()),
+            ("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()),
+        ]);
+        let env = worker_env("sp1", inherited(), &sp1);
+        for var in [
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "GPU_DEVICE_ORDINAL",
+            "ZE_AFFINITY_MASK",
+        ] {
+            assert_eq!(get(&env, var), None, "{var}");
+        }
+        assert_eq!(get(&env, "PATH").as_deref(), Some("/bin"));
+        // The pin's own value stands.
+        let mut risc0 = sp1.clone();
+        risc0.insert("CUDA_VISIBLE_DEVICES".into(), "0".into());
+        let env = worker_env("risc0", inherited(), &risc0);
+        assert_eq!(get(&env, "CUDA_VISIBLE_DEVICES").as_deref(), Some("0"));
+        assert_eq!(get(&env, "ROCR_VISIBLE_DEVICES"), None);
+        // Pinned to no card (an explicit binary, the card-less SP1 entry): the operator's.
+        let env = worker_env("sp1", inherited(), &HashMap::new());
+        assert_eq!(get(&env, "CUDA_VISIBLE_DEVICES").as_deref(), Some("1"));
+    }
+}
+
+#[cfg(test)]
+mod device_mismatch_tests {
+    use super::device_mismatch;
+
+    /// A worker sees its card alone in any of the runtimes' spellings; anything else says what it
+    /// saw instead.
+    #[test]
+    fn only_the_card_alone_matches() {
+        let seen = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            device_mismatch("00000000:01:00.0", &seen(&["0000:01:00.0"])),
+            None
+        );
+        assert_eq!(
+            device_mismatch("0000:0a:00.0", &seen(&["0000:0A:00.0"])),
+            None
+        );
+        let why = device_mismatch("0000:01:00.0", &seen(&["0000:02:00.0"])).unwrap();
+        assert!(
+            why.contains("0000:02:00.0 instead of the card at 0000:01:00.0"),
+            "{why}"
+        );
+        let why = device_mismatch("0000:01:00.0", &seen(&[])).unwrap();
+        assert!(why.contains("no device"), "{why}");
+        let why = device_mismatch("0000:01:00.0", &seen(&["0000:01:00.0", ""])).unwrap();
+        assert!(
+            why.contains("2 devices") && why.contains("no PCI address"),
+            "{why}"
+        );
+        assert!(device_mismatch("0000:01:00.0", &seen(&[""])).is_some());
+    }
+}
+
+/// What a worker is pinned by, as `gpu_env` set it in `env`: for the page.
+fn pin_of(env: &HashMap<String, String>) -> String {
+    [
+        "CUDA_VISIBLE_DEVICES",
+        zkminer_prover_protocol::types::CUDA_DEVICE_ID_ENV,
+        "HIP_VISIBLE_DEVICES",
+        "ZE_AFFINITY_MASK",
+    ]
+    .iter()
+    .find_map(|var| env.get(*var).map(|v| format!("{var}={v}")))
+    .unwrap_or_else(|| "its device index".to_string())
+}
+
+/// How long a card's first mismatch is remembered (`confirmed_mismatch`).
+const MISMATCH_CONFIRM_WINDOW: Duration = Duration::from_secs(600);
+
+/// Whether a mismatch of the card at `expected` (normalized) confirms an earlier one, from a worker
+/// started within [`MISMATCH_CONFIRM_WINDOW`] before; the first is only remembered. A card that its
+/// driver is resetting (a GPU timeout, which a guest can provoke) can read as gone, or as another
+/// card at its index, for a moment, and the driver caches what `cuInit` found for the life of the
+/// process, so asking the same worker again shows nothing new: the next start, a fresh process
+/// after the respawn's back-off (seconds), asks again, and only a second mismatch sets the slot
+/// aside for the decline's wait (10 to 60 minutes). `matched` forgets the card's mismatch.
+fn confirmed_mismatch(expected: &str, matched: bool) -> bool {
+    static FIRST: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    first.retain(|(_, at)| at.elapsed() < MISMATCH_CONFIRM_WINDOW);
+    let earlier = first.iter().position(|(pci, _)| pci == expected);
+    match (matched, earlier) {
+        (true, Some(i)) => {
+            first.remove(i);
+            false
+        }
+        (true, None) => false,
+        (false, Some(_)) => true,
+        (false, None) => {
+            first.push((expected.to_string(), Instant::now()));
+            false
+        }
+    }
+}
+
+/// `PAGE: GPU-GONE`, once a process for each card (`expected`); after that a warning.
+fn page_gpu_gone(expected: &str, message: &str) {
+    static PAGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let first = {
+        let mut paged = PAGED.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !paged.iter().any(|p| p == expected);
+        if first {
+            paged.push(expected.to_string());
+        }
+        first
+    };
+    if first {
+        tracing::error!("PAGE: GPU-GONE — {message}");
+    } else {
+        tracing::warn!("{message}");
+    }
+}
 
 /// Outcome of a NON-REAPING exit check. See `probe_exit_nowait`.
 #[cfg(unix)]
@@ -749,7 +1362,7 @@ fn probe_exit_nowait(pid: u32) -> ExitProbe {
 /// actual pgrp, but `setpgid` failing already aborts the spawn (`spawn_on_this_thread`), so the
 /// condition is unreachable rather than screened.
 #[cfg(unix)]
-fn may_signal_group(pid: u32) -> bool {
+pub(crate) fn may_signal_group(pid: u32) -> bool {
     pid != 0 && (pid as i32) != unsafe { libc::getpgrp() }
 }
 
@@ -1019,8 +1632,15 @@ pub struct WorkerHandle {
     pub sdk_version: Option<String>,
     pub worker_version: Option<String>,
     child: Child,
-    reader: BufReader<ChildStdout>,
-    writer: BufWriter<ChildStdin>,
+    /// The miner's ends of its pipes, which `stop` ends (`crate::stop`).
+    reader: BufReader<crate::stop::PipeReader>,
+    writer: BufWriter<crate::stop::PipeWriter>,
+    /// Ends every read and write on the pipes above, for whatever must end this worker while a
+    /// request holds this handle and waits on it (`crate::stop::end`, by pid).
+    stop: Arc<crate::stop::StopIo>,
+    /// When the worker started, as the system said while it was still fresh
+    /// (`memory::pid_starttime`'s unit): with the pid, what names it to `crate::stop`.
+    started: Option<u64>,
     stderr_task: Option<std::thread::JoinHandle<()>>,
     /// The last non-empty line the worker wrote on stderr (sanitized, capped), recorded even when
     /// forwarding is suppressed. A worker that dies before its handshake usually says why there
@@ -1043,6 +1663,231 @@ pub struct WorkerHandle {
     /// the same filter). A worker confines itself before it runs a guest, for good, with no network
     /// (see `zkminer_witness_sandbox::confine`), so a setup that downloads must run on a fresh worker.
     may_lack_network: bool,
+    /// Whether this worker has been sent anything a requester or another worker made: a guest to
+    /// run (`Prove`, `Execute`), a program to derive an id from (`ProgramId`), a receipt to re-prove
+    /// (`Rewrap`). A guest may take over the process that runs it, so from then on its exit status
+    /// is whatever that guest chose (see [`WorkerHandle::exited_declined`]).
+    sent_guest: bool,
+    /// Windows: the slot it proves jobs for ([`slot_of`]); `None` for one that proves none (a
+    /// measure worker, the Keccak unit). One that does not exit once ended keeps its slot from
+    /// starting another worker on the card while it lives ([`unexited`]).
+    #[cfg(windows)]
+    slot: Option<String>,
+}
+
+/// Windows: what a slot's workers are known by from one spawn to the next: the backend, the binary
+/// and the card it is pinned to (the variables `dispatcher::gpu_env` pins one with).
+#[cfg(windows)]
+fn slot_of(backend: &str, path: &Path, env: &HashMap<String, String>) -> String {
+    const PINS: [&str; 4] = [
+        "CUDA_VISIBLE_DEVICES",
+        zkminer_prover_protocol::types::CUDA_DEVICE_ID_ENV,
+        "HIP_VISIBLE_DEVICES",
+        "ZE_AFFINITY_MASK",
+    ];
+    let mut slot = format!("{backend} ({})", path.display());
+    for pin in PINS {
+        if let Some(value) = env.get(pin) {
+            slot.push_str(&format!(" {pin}={value}"));
+        }
+    }
+    slot
+}
+
+/// How long after a worker of a slot was ended a new one for that slot waits for its process to
+/// exit, before the slot is set aside ([`unexited::wait_for`]). A GPU context's teardown takes
+/// seconds; a process still there after this is held by a driver call that neither completes nor
+/// is cancelled.
+#[cfg(windows)]
+const UNEXITED_WAIT: Duration = Duration::from_secs(30);
+
+/// Windows: workers that were ended and whose process has not exited. `TerminateProcess` and
+/// `TerminateJobObject` only start the end, and a process cannot exit while a call of its into a
+/// driver neither completes nor is cancelled: a GPU driver that does not recover. Waiting for such
+/// a process blocked the thread that dropped its handle for good, and that thread is a request's
+/// (holding its slot and card, so its lock was never released) or the one that starts every
+/// worker. So a handle is never waited on past [`DROP_REAP_BUDGET`]; the process is kept here
+/// instead, and its slot starts no new worker on the card until it exits.
+#[cfg(windows)]
+mod unexited {
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct Unexited {
+        slot: String,
+        pid: u32,
+        process: Arc<OwnedHandle>,
+        since: Instant,
+        paged: bool,
+    }
+
+    static UNEXITED: Mutex<Vec<Unexited>> = Mutex::new(Vec::new());
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+    }
+
+    /// Whether `process` exited within `wait`.
+    fn exited(process: &OwnedHandle, wait: Duration) -> bool {
+        const WAIT_OBJECT_0: u32 = 0;
+        let ms = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: a valid process handle, kept open by the caller for the call.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), ms) == WAIT_OBJECT_0 }
+    }
+
+    /// Worker `pid` of `slot` was ended and has not exited: kept, with the handle it was created
+    /// with (its pid is not given to another process while that is open).
+    pub(super) fn keep(slot: &str, pid: u32, process: Arc<OwnedHandle>) {
+        UNEXITED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Unexited {
+                slot: slot.to_string(),
+                pid,
+                process,
+                since: Instant::now(),
+                paged: false,
+            });
+    }
+
+    /// Before a worker of `slot` starts: Ok once no earlier worker of it that was ended is still
+    /// there, waiting for one until `wait` after it was ended. One still there then is paged
+    /// (once) and the start refused, as a decline: the dispatcher claims nothing for the slot and
+    /// tries it again after the decline's wait.
+    pub(super) fn wait_for(slot: &str, wait: Duration) -> anyhow::Result<()> {
+        let still = {
+            let mut list = UNEXITED.lock().unwrap_or_else(|p| p.into_inner());
+            list.retain(|u| {
+                let gone = exited(&u.process, Duration::ZERO);
+                if gone {
+                    tracing::info!(
+                        "worker pid {} of {} exited {} s after it was ended",
+                        u.pid,
+                        u.slot,
+                        u.since.elapsed().as_secs()
+                    );
+                }
+                !gone
+            });
+            list.iter()
+                .find(|u| u.slot == slot)
+                .map(|u| (u.pid, u.process.clone(), u.since))
+        };
+        let Some((pid, process, since)) = still else {
+            return Ok(());
+        };
+        // Not under the lock: other slots' starts do not wait on this one.
+        if exited(&process, wait.saturating_sub(since.elapsed())) {
+            UNEXITED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|u| u.pid != pid || u.slot != slot);
+            tracing::info!(
+                "worker pid {pid} of {slot} exited {} s after it was ended",
+                since.elapsed().as_secs()
+            );
+            return Ok(());
+        }
+        let secs = since.elapsed().as_secs();
+        let first = UNEXITED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+            .find(|u| u.pid == pid && u.slot == slot)
+            .is_some_and(|u| !std::mem::replace(&mut u.paged, true));
+        if first {
+            tracing::error!(
+                "PAGE: WORKER-UNKILLABLE ({slot}) — worker pid {pid} has not exited {secs} s after \
+                 the miner ended it: a call of it into the GPU driver neither finishes nor is \
+                 cancelled. Its slot starts no worker on that card, and the miner claims nothing \
+                 for it, until the process is gone (looked at again with back-off); if it stays, \
+                 restart the PC"
+            );
+        }
+        anyhow::bail!(
+            "{} Worker {slot}: the worker before it (pid {pid}) has not exited {secs} s after it \
+             was ended, so no new one is started on its card",
+            zkminer_prover_protocol::types::WORKER_DECLINED
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(slot: &str) -> bool {
+        UNEXITED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|u| u.slot == slot)
+    }
+}
+
+/// Windows, in `Drop`: whether `child`, ended already, became reapable within
+/// [`DROP_REAP_BUDGET`]. One that did not is not waited for: it is kept with its `slot`, which then
+/// starts no new worker until it exits ([`unexited`]). A worker that proves no job (no slot) is
+/// only warned of.
+#[cfg(windows)]
+fn reap_or_keep(child: &mut Child, backend: &str, slot: Option<&str>) -> bool {
+    if reap_within(child, DROP_REAP_BUDGET) {
+        return true;
+    }
+    let pid = child.id();
+    tracing::warn!(
+        "worker {backend} (PID {pid}) has not exited {DROP_REAP_BUDGET:?} after it was ended; not \
+         waiting for it here{}",
+        if slot.is_some() {
+            ": its slot starts no new worker until it does"
+        } else {
+            ""
+        }
+    );
+    if let Some(slot) = slot {
+        unexited::keep(slot, pid, child.process_handle());
+    }
+    false
+}
+
+/// Starts a thread named `name` that guards something the miner does (a worker's handshake, a
+/// Keccak Rewrap, a proof's memory on its card) or does it for every caller (the spawner). Its
+/// callers do not go on without it: what it would have guarded is not done ([`guard_thread_refused`]).
+pub(crate) fn guard_thread<F, T>(name: String, f: F) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(test)]
+    if REFUSE_GUARD_THREADS.with(|refuse| refuse.get().is_some_and(|p| name.starts_with(p))) {
+        return Err(std::io::Error::other(
+            "refused by the test, as at the commit limit",
+        ));
+    }
+    std::thread::Builder::new().name(name).spawn(f)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`guard_thread`] fails on this thread for a thread whose name starts so, as
+    /// `CreateThread` does on Windows at the commit limit (error 1455).
+    pub(crate) static REFUSE_GUARD_THREADS: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A guard thread could not be started (`e`), so `what` (what was not done for want of it).
+/// Windows refuses a new thread when the PC is out of commit (RAM plus page file), while small
+/// allocations still succeed: nothing else may say so. Paged once a run, logged every time.
+pub(crate) fn guard_thread_refused(what: &str, e: &std::io::Error) {
+    static PAGED: AtomicBool = AtomicBool::new(false);
+    if PAGED.swap(true, Ordering::SeqCst) {
+        tracing::warn!("a thread could not be started ({e}): {what}");
+    } else {
+        tracing::error!(
+            "PAGE: THREAD-REFUSED — the miner could not start a thread ({e}): {what}. A thread is \
+             refused when the PC is out of memory to commit (RAM plus page file): close programs, \
+             or let Windows grow the page file (System properties, Advanced, Performance, Virtual \
+             memory). Later refusals are logged, not paged"
+        );
+    }
 }
 
 /// Request to the spawner thread: build a worker, hand back the handle.
@@ -1053,16 +1898,16 @@ struct SpawnRequest {
     reply: std::sync::mpsc::Sender<Result<WorkerHandle>>,
 }
 
-/// Channel to the single, long-lived thread that forks EVERY worker.
-static SPAWNER: std::sync::OnceLock<std::sync::mpsc::Sender<SpawnRequest>> =
-    std::sync::OnceLock::new();
+/// Channel to the single, long-lived thread that forks EVERY worker, once it is up.
+static SPAWNER: Mutex<Option<std::sync::mpsc::Sender<SpawnRequest>>> = Mutex::new(None);
 
 /// Get (or start) the spawner thread.
 ///
-/// A failed thread creation yields a live channel with no reader, so `spawn` fails cleanly with
-/// "worker-spawner thread is gone" rather than panicking out of whatever called it. Panicking here
-/// would unwind through `ensure_alive` into `prove_on_slot` WITH THE SLOT GUARD HELD, poisoning the
-/// mutex. `is_backend_healthy` then reads a poisoned slot as healthy forever while every `try_lock`
+/// A thread that cannot be started fails this spawn with an error rather than panicking out of
+/// whatever called it, and is tried again at the next spawn (it used to be kept as a channel with
+/// no reader, which failed every spawn for the life of the process). Panicking here would unwind
+/// through `ensure_alive` into `prove_on_slot` WITH THE SLOT GUARD HELD, poisoning the mutex.
+/// `is_backend_healthy` then reads a poisoned slot as healthy forever while every `try_lock`
 /// fails, so the miner keeps claiming for a backend it can never dispatch to.
 ///
 /// WHY THIS EXISTS: workers are forked with `PR_SET_PDEATHSIG, SIGKILL` so they can't
@@ -1081,38 +1926,46 @@ static SPAWNER: std::sync::OnceLock<std::sync::mpsc::Sender<SpawnRequest>> =
 /// Forking from one thread that lives for the whole process keeps the crash-cleanup
 /// guarantee (PDEATHSIG still fires if the miner dies, because this thread dies with it)
 /// while removing the spurious kills.
-fn spawner() -> &'static std::sync::mpsc::Sender<SpawnRequest> {
-    SPAWNER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
-        std::thread::Builder::new()
-            .name("worker-spawner".to_string())
-            .spawn(move || {
-                // Deliberately never returns: exiting would SIGKILL every worker this
-                // thread forked. It parks on the channel for the process lifetime.
-                for req in rx {
-                    // `catch_unwind`, because this thread exiting is unrecoverable: `rx` drops,
-                    // and every subsequent spawn in the process fails with "worker-spawner thread
-                    // is gone" — no restart, no backoff, nothing. A panic anywhere inside
-                    // `spawn_on_this_thread` (an allocation failure, a poisoned lock, a thread
-                    // the OS refuses) would otherwise take the whole pool down with it, and it is
-                    // reached under exactly the memory pressure this project documents. Report the
-                    // panic to the ONE caller waiting on it and keep serving the next request.
-                    let backend = req.backend.clone();
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        WorkerHandle::spawn_on_this_thread(&req.backend, &req.path, &req.env)
-                    }))
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "panic while spawning worker {backend}; the spawner thread \
-                             survived and later spawns will still be served"
-                        ))
-                    });
-                    let _ = req.reply.send(res);
-                }
-            })
-            .ok();
-        tx
+fn spawner() -> Result<std::sync::mpsc::Sender<SpawnRequest>> {
+    let mut spawner = SPAWNER.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(tx) = spawner.as_ref() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
+    guard_thread("worker-spawner".to_string(), move || {
+        // Deliberately never returns: exiting would SIGKILL every worker this
+        // thread forked. It parks on the channel for the process lifetime.
+        for req in rx {
+            // `catch_unwind`, because this thread exiting is unrecoverable: `rx` drops,
+            // and every subsequent spawn in the process fails with "worker-spawner thread
+            // is gone" — no restart, no backoff, nothing. A panic anywhere inside
+            // `spawn_on_this_thread` (an allocation failure, a poisoned lock, a thread
+            // the OS refuses) would otherwise take the whole pool down with it, and it is
+            // reached under exactly the memory pressure this project documents. Report the
+            // panic to the ONE caller waiting on it and keep serving the next request.
+            let backend = req.backend.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                WorkerHandle::spawn_on_this_thread(&req.backend, &req.path, &req.env)
+            }))
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "panic while spawning worker {backend}; the spawner thread \
+                     survived and later spawns will still be served"
+                ))
+            });
+            let _ = req.reply.send(res);
+        }
     })
+    .map_err(|e| {
+        guard_thread_refused(
+            "the thread that starts every worker, so this worker was not started (tried again \
+             at the next start)",
+            &e,
+        );
+        anyhow::anyhow!("no thread to start workers on ({e}); tried again at the next start")
+    })?;
+    *spawner = Some(tx.clone());
+    Ok(tx)
 }
 
 impl WorkerHandle {
@@ -1125,15 +1978,25 @@ impl WorkerHandle {
         path: &Path,
         env_overrides: &HashMap<String, String>,
     ) -> Result<Self> {
+        // Windows: not while this slot's last worker, ended, is still there (`unexited`). Waited
+        // for here, on the caller's thread, never on the spawner's.
+        #[cfg(windows)]
+        if proves_jobs(env_overrides) {
+            unexited::wait_for(&slot_of(backend, path, env_overrides), UNEXITED_WAIT)?;
+        }
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        spawner()
+        spawner()?
             .send(SpawnRequest {
                 backend: backend.to_string(),
                 path: path.to_path_buf(),
                 env: env_overrides.clone(),
                 reply: reply_tx,
             })
-            .map_err(|_| anyhow::anyhow!("worker-spawner thread is gone"))?;
+            .map_err(|_| {
+                // Started again at the next spawn.
+                *SPAWNER.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                anyhow::anyhow!("worker-spawner thread is gone")
+            })?;
         reply_rx
             .recv()
             .map_err(|_| anyhow::anyhow!("worker-spawner thread dropped the request"))?
@@ -1213,6 +2076,12 @@ impl WorkerHandle {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // No real-time scheduling and no priority above the miner's, whatever hard limit
+                // the miner was started with (a desktop session's `rtprio` for the audio group): a
+                // confined worker may set its own limits and scheduling, and SCHED_FIFO is
+                // governed by no cgroup weight (w7-q-procs L1). Lowering a hard limit needs no
+                // privilege.
+                no_priority_above_the_miner()?;
                 // Volunteer as the kernel's OOM victim.
                 //
                 // This is the cheapest protection the miner has and the one that decides whether a
@@ -1235,6 +2104,18 @@ impl WorkerHandle {
                 // written. It is about to exec the worker, which is dumpable again anyway.
                 libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0);
                 crate::memory::volunteer_as_oom_victim();
+                // Whatever else the miner has open stays the miner's: every descriptor from 3 up is
+                // closed at the exec (0 to 2 are the worker's pipes by now). The miner's own are
+                // close-on-exec already; this is for what it was started with, or a library left
+                // open (a wrapper's lock file, a secret handed over by descriptor), which a worker
+                // that runs a requester's guest must not inherit. Where the kernel has no such call
+                // (before 5.11) it fails and changes nothing.
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                );
                 Ok(())
             });
         }
@@ -1263,13 +2144,19 @@ impl WorkerHandle {
             cmd.process_group(0);
         }
 
+        // A measure worker's commit limit (Windows), checked before anything starts: a value that
+        // does not parse is the dispatcher's mistake, and such a worker must not start unlimited.
+        let commit_limit = job_commit_limit(env_overrides)?;
         #[cfg(not(windows))]
-        let child = cmd.spawn();
+        let child = {
+            let _ = commit_limit;
+            cmd.spawn()
+        };
         // `std::process::Command` can start neither suspended in a job nor at Low integrity.
         #[cfg(windows)]
         let child = {
             drop(cmd);
-            crate::windows_sandbox::spawn_worker(backend, path, env)
+            crate::windows_sandbox::spawn_worker_limited(backend, path, env, commit_limit)
         };
         let child = child
             .with_context(|| format!("Failed to spawn worker {backend} at {}", path.display()))?;
@@ -1312,11 +2199,27 @@ impl WorkerHandle {
                         }
                     }
                     let _ = child.kill();
+                    // Before the reap: the number is no longer this worker's after it.
+                    crate::stop::release(pid);
                     let _ = reap_within(child, DROP_REAP_BUDGET);
                 }
             }
         }
         let mut spawn_guard = SpawnGuard(Some(child), backend);
+
+        // What ends this worker from outside its handle goes by this from now on (`crate::stop`),
+        // never by asking the system about its pid later: recorded here, while the worker is the
+        // miner's own code and has been sent nothing. The guard above takes it back.
+        let stop = crate::stop::StopIo::new().context("Failed to make the worker's stop")?;
+        let pid = spawn_guard.get().id();
+        #[cfg(windows)]
+        let started = spawn_guard.get().created();
+        #[cfg(not(windows))]
+        let started = crate::memory::pid_starttime(pid);
+        #[cfg(windows)]
+        crate::stop::hold(pid, started, stop.clone(), spawn_guard.get().process());
+        #[cfg(not(windows))]
+        crate::stop::hold(pid, started, stop.clone());
 
         let child_stdout = spawn_guard
             .get()
@@ -1330,8 +2233,14 @@ impl WorkerHandle {
             .context("Failed to capture worker stdin")?;
         let child_stderr = spawn_guard.get().stderr.take();
 
-        let reader = BufReader::new(child_stdout);
-        let writer = BufWriter::new(child_stdin);
+        let reader = BufReader::new(
+            crate::stop::PipeReader::new(child_stdout, stop.clone())
+                .context("Failed to set up the worker's stdout")?,
+        );
+        let writer = BufWriter::new(
+            crate::stop::PipeWriter::new(child_stdin, stop.clone())
+                .context("Failed to set up the worker's stdin")?,
+        );
 
         // Spawn stderr reader thread: it drains the pipe, keeps the last lines, and forwards or
         // counts them (`WorkerOutput`).
@@ -1341,10 +2250,11 @@ impl WorkerHandle {
         let recent_output = RecentOutput::default();
         let recent_for_drain = recent_output.clone();
         let drain_pid = spawn_guard.get().id();
-        let stderr_task = child_stderr.and_then(|stderr| {
-            std::thread::Builder::new()
-                .name(format!("worker-stderr-{backend_name}"))
-                .spawn(move || {
+        // A worker whose output cannot be drained is not started: a pipe nobody reads fills, and a
+        // guest that prints (onto the worker's stderr) would then fail on every write.
+        let stderr_task = child_stderr
+            .map(|stderr| {
+                guard_thread(format!("worker-stderr-{backend_name}"), move || {
                     use std::io::Read;
                     // Read with a per-line BYTE CAP, not BufRead::lines(): because a guest's stdout
                     // is dup2'd onto worker stderr, a malicious guest can emit gigabytes with no
@@ -1417,10 +2327,7 @@ impl WorkerHandle {
                             );
                         }
                         if line.starts_with("[WITSUM]") || line.starts_with("[EVALCHECK_DIFF]") {
-                            // Not `eprintln!`, which panics on a terminal gone away (a hung-up
-                            // session the miner now outlives), taking this drain thread with it.
-                            use std::io::Write;
-                            let _ = writeln!(std::io::stderr(), "[worker:{backend_name}] {line}");
+                            forward_line(&format!("[worker:{backend_name}] {line}"));
                         }
                         tracing::warn!(target: "worker", "[worker:{backend_name}] {line}");
                     };
@@ -1472,8 +2379,18 @@ impl WorkerHandle {
                         }
                     }
                 })
-                .ok()
-        });
+            })
+            .transpose()
+            .map_err(|e| {
+                guard_thread_refused(
+                    &format!(
+                        "the reader of worker {backend}'s output, so the worker was ended before \
+                         its handshake"
+                    ),
+                    &e,
+                );
+                anyhow::anyhow!("no thread to read worker {backend}'s output ({e})")
+            })?;
 
         let pid_for_cap = spawn_guard.get().id();
         // macOS: no systemd, so no `busctl` to try (every spawn used to warn that the cap failed and
@@ -1526,12 +2443,21 @@ impl WorkerHandle {
                         );
                         Some(unit)
                     }
-                    // Windows has neither layer; the dispatcher's memory admission still applies.
+                    // Windows has neither layer; the dispatcher's memory admission still applies,
+                    // and a worker that only measures has its job's commit limit.
                     Err(why) if cfg!(windows) => {
-                        tracing::info!(
-                            "worker {backend} (PID {pid_for_cap}) runs without a memory ceiling \
-                             ({why})"
-                        );
+                        match commit_limit {
+                            Some(limit) => tracing::info!(
+                                "worker {backend} (PID {pid_for_cap}): its job limits what it \
+                                 commits to {:.1} GiB (a worker that only measures); no RAM \
+                                 ceiling besides ({why})",
+                                limit as f64 / (1024.0 * 1024.0 * 1024.0)
+                            ),
+                            None => tracing::info!(
+                                "worker {backend} (PID {pid_for_cap}) runs without a memory \
+                                 ceiling ({why})"
+                            ),
+                        }
                         None
                     }
                     // No cap is survivable: `oom_score_adj` still points the kernel at the prover.
@@ -1580,12 +2506,17 @@ impl WorkerHandle {
             child,
             reader,
             writer,
+            stop,
+            started,
             stderr_task,
             last_stderr,
             recent_output,
             reaped: false,
             oom_kills_at_spawn,
             may_lack_network: false,
+            sent_guest: false,
+            #[cfg(windows)]
+            slot: proves_jobs(env_overrides).then(|| slot_of(backend, path, env_overrides)),
         };
 
         // Perform Hello handshake.
@@ -1596,6 +2527,9 @@ impl WorkerHandle {
             // would be any Low process's to trigger. It fails like any spawn, paged, and the
             // dispatcher starts the next one at Low after its back-off. See `windows_sandbox`.
             if let Err(e) = handle.handshake() {
+                if let Some(refused) = handle.refused_by_app_control(backend, path) {
+                    return Err(refused);
+                }
                 // Its last words name what failed (a GPU runtime's call, a DLL that did not load).
                 let error = format!("{e:#}");
                 let note = handle.death_note_after(&error, Duration::from_millis(500));
@@ -1607,18 +2541,25 @@ impl WorkerHandle {
                 );
                 return Err(e);
             }
+            // After it, not inside: a worker on the wrong card is no Low-integrity failure.
+            handle.check_devices(env_overrides)?;
             return Ok(handle);
         }
         // A worker that fails it (died at exec, a missing dylib, a crash before the handshake) has
         // usually said why on stderr: carry its last line in the error, or the operator sees only
         // "process died (EOF)" (W10-BFIX).
         if let Err(e) = handle.handshake() {
+            #[cfg(windows)]
+            if let Some(refused) = handle.refused_by_app_control(backend, path) {
+                return Err(refused);
+            }
             let quoted = format!("{e:#}").contains(LAST_OUTPUT); // a `WorkerDied` already has it
             return Err(match handle.last_stderr_line(STDERR_DRAIN_WAIT) {
                 Some(said) if !quoted => anyhow::anyhow!("{e:#} ({LAST_OUTPUT}{said})"),
                 _ => e,
             });
         }
+        handle.check_devices(env_overrides)?;
 
         Ok(handle)
     }
@@ -1647,87 +2588,57 @@ impl WorkerHandle {
     }
 
     fn handshake(&mut self) -> Result<()> {
-        let cmd = WorkerCommand::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        };
-        self.send(&cmd)?;
-
-        // Spawn a watchdog thread that SIGKILLs the child if the handshake
-        // doesn't complete within HANDSHAKE_TIMEOUT. This is necessary because
-        // recv() calls read_exact() which blocks indefinitely on a pipe — there
-        // is no way to set a read timeout on a pipe fd. When the child is killed,
-        // read_exact() returns UnexpectedEof, unblocking this thread.
+        // A watchdog thread that ends the worker if the handshake doesn't complete within
+        // HANDSHAKE_TIMEOUT: `recv()` waits on the pipe for as long as nothing arrives. Ended by
+        // what the miner holds of it (`crate::stop::end`: its pipes, so the `recv()` below returns
+        // whatever becomes of the processes, then its cgroup or job and its process group, so a
+        // child it started goes with it). Started before Hello is sent, and no handshake is
+        // begun without it: a worker that never answered would hold this thread, the one that
+        // starts every worker, for good.
         let child_pid = self.child.id();
+        let started = self.started;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = cancel.clone();
         let backend = self.backend.clone();
 
-        #[cfg(unix)]
-        let watchdog = std::thread::Builder::new()
-            .name(format!("handshake-watchdog-{backend}"))
-            .spawn(move || {
-                let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-                while Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(100));
-                    if cancel_clone.load(Ordering::Relaxed) {
-                        return;
-                    }
+        let watchdog = guard_thread(format!("handshake-watchdog-{backend}"), move || {
+            let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                if cancel_clone.load(Ordering::Relaxed) {
+                    return;
                 }
-                if !cancel_clone.load(Ordering::Relaxed) {
-                    tracing::error!(
-                        "Handshake watchdog: worker {backend} (PID {child_pid}) did not respond \
-                         within {HANDSHAKE_TIMEOUT:?}, killing"
-                    );
-                    // Kill the worker's whole process group (see setpgid in spawn)
-                    // so any forked child dies too and releases the stdout pipe,
-                    // unblocking the recv() read below.
-                    unsafe {
-                        // Guarded like every other group kill in this file. It is safe here by
-                        // ownership — the `Child` is live and unreaped in `self.child` for the whole
-                        // of `handshake()`, and the caller joins this thread before the handle can
-                        // drop, so the pid cannot be recycled — but that argument is non-local, and
-                        // the asymmetry invites someone to "fix" the wrong site.
-                        if may_signal_group(child_pid) {
-                            libc::kill(-(child_pid as i32), libc::SIGKILL);
-                        }
-                        libc::kill(child_pid as i32, libc::SIGKILL);
-                    }
-                }
-            })
-            .ok();
-        // Windows: the same watchdog, terminating the worker by its pid and creation time. Its
-        // children (SP1's server) are in its kill-on-close job and end with it.
-        #[cfg(windows)]
-        let watchdog = crate::memory::pid_starttime(child_pid).and_then(|start| {
-            std::thread::Builder::new()
-                .name(format!("handshake-watchdog-{backend}"))
-                .spawn(move || {
-                    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-                    while Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(100));
-                        if cancel_clone.load(Ordering::Relaxed) {
-                            return;
-                        }
-                    }
-                    if !cancel_clone.load(Ordering::Relaxed) {
-                        tracing::error!(
-                            "Handshake watchdog: worker {backend} (PID {child_pid}) did not \
-                             respond within {HANDSHAKE_TIMEOUT:?}, killing"
-                        );
-                        crate::memory::terminate_if_our_worker(child_pid, Some(start));
-                    }
-                })
-                .ok()
-        });
+            }
+            if !cancel_clone.load(Ordering::Relaxed) {
+                tracing::error!(
+                    "Handshake watchdog: worker {backend} (PID {child_pid}) did not respond \
+                     within {HANDSHAKE_TIMEOUT:?}, killing"
+                );
+                crate::stop::end(&backend, child_pid, started);
+            }
+        })
+        .map_err(|e| {
+            guard_thread_refused(
+                &format!(
+                    "the watchdog of worker {}'s handshake, so the worker was ended before it",
+                    self.backend
+                ),
+                &e,
+            );
+            anyhow::anyhow!(
+                "Handshake with worker {} not begun: no thread to watch it ({e})",
+                self.backend
+            )
+        })?;
 
-        let result = self.recv();
+        let cmd = WorkerCommand::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let result = self.send(&cmd).and_then(|()| self.recv());
 
         // Cancel the watchdog regardless of outcome
         cancel.store(true, Ordering::Relaxed);
-        #[cfg(any(unix, windows))]
-        if let Some(handle) = watchdog {
-            let _ = handle.join();
-        }
+        let _ = watchdog.join();
 
         let resp = result.map_err(|e| {
             anyhow::anyhow!(
@@ -1760,10 +2671,13 @@ impl WorkerHandle {
                     );
                 }
                 // The host's seal selector is its own risc0's (3.2); a worker on another risc0
-                // makes proofs no such seal verifies.
+                // makes proofs no such seal verifies. A decline too: such a worker fails this
+                // handshake at every start, so a slot left "dead but eligible" would keep its
+                // backend advertised and burn the attempts of every job claimed for it.
                 if let Some(why) = zkminer_prover_protocol::risc0_sdk_mismatch(&sdk_version) {
                     bail!(
-                        "Worker {} ({}): {why}. {}",
+                        "{} Worker {} ({}): {why}. {}",
+                        zkminer_prover_protocol::types::WORKER_DECLINED,
                         self.backend,
                         self.path.display(),
                         stale_worker_hint()
@@ -1800,13 +2714,114 @@ impl WorkerHandle {
                     self.backend
                 );
             }
+            // Any other first answer (a worker of another build, whose decline uses a variant this
+            // one cannot read, decodes to nothing it expects) is the same every start: a decline.
             other => {
                 bail!(
-                    "Expected HelloAck from worker {}, got: {other:?}",
-                    self.backend
+                    "{} Expected HelloAck from worker {}, got: {}",
+                    zkminer_prover_protocol::types::WORKER_DECLINED,
+                    self.backend,
+                    other.describe()
                 );
             }
         }
+    }
+
+    /// After a good handshake, for a worker pinned to a card (`GPU_PCI_BUS_ID_ENV` in `env`, its
+    /// spawn's overrides): that its GPU runtime shows it that card and no other
+    /// (`device_mismatch`). A pin is a vendor index set at discovery, so once a card has left the
+    /// device list (disabled, removed, switched off, stopped by its driver) the others are
+    /// renumbered and the pin names another slot's card, or none. Such a worker is ended; its
+    /// spawn fails, and at a second start in a row that finds the same (`confirmed_mismatch`) is
+    /// declined, which sets the slot aside (`WORKER_DECLINED`) instead of running a second
+    /// proof on another card, with `PAGE: GPU-GONE`. A worker that cannot say (its runtime would not
+    /// answer) is let through with a warning: no opinion. One that does not answer at all within
+    /// `DEVICES_TIMEOUT` is ended, and its spawn fails as any other.
+    fn check_devices(&mut self, env: &HashMap<String, String>) -> Result<()> {
+        let Some(expected) = env.get(zkminer_prover_protocol::types::GPU_PCI_BUS_ID_ENV) else {
+            return Ok(());
+        };
+        self.send(&WorkerCommand::Devices)?;
+        let child_pid = self.child.id();
+        let started = self.started;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_clone = cancel.clone();
+        let backend = self.backend.clone();
+        let watchdog = std::thread::Builder::new()
+            .name(format!("devices-watchdog-{backend}"))
+            .spawn(move || {
+                let deadline = Instant::now() + DEVICES_TIMEOUT;
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if cancel_clone.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                if !cancel_clone.load(Ordering::Relaxed) {
+                    tracing::error!(
+                        "worker {backend} (PID {child_pid}) did not say which GPU it sees within \
+                         {DEVICES_TIMEOUT:?}, killing"
+                    );
+                    crate::stop::end(&backend, child_pid, started);
+                }
+            })
+            .ok();
+        let result = self.recv();
+        cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = watchdog {
+            let _ = handle.join();
+        }
+        let seen = match result.map_err(|e| {
+            anyhow::anyhow!("Worker {} did not say which GPU it sees: {e}", self.backend)
+        })? {
+            WorkerResponse::Devices { seen } => seen,
+            other => bail!(
+                "Expected Devices from worker {}, got: {}",
+                self.backend,
+                other.describe()
+            ),
+        };
+        let seen = match seen {
+            Ok(seen) => seen,
+            Err(why) => {
+                tracing::warn!(
+                    "worker {} could not say which GPU it sees ({why}), so it is not checked to be \
+                     on the card at {expected}",
+                    self.backend
+                );
+                return Ok(());
+            }
+        };
+        let card = crate::discovery::normalize_pci_bus_id(expected);
+        let Some(why) = device_mismatch(expected, &seen) else {
+            confirmed_mismatch(&card, true);
+            return Ok(());
+        };
+        let pin = pin_of(env);
+        if !confirmed_mismatch(&card, false) {
+            bail!(
+                "Worker {} is not on its card ({pin}, the card at {expected}): {why}. Asked again \
+                 at its next start before the slot is set aside: a card its driver is resetting can \
+                 read so for a moment",
+                self.backend
+            );
+        }
+        page_gpu_gone(
+            &card,
+            &format!(
+                "the {} worker for the card at {expected} ({pin}) is not on that card: {why}. The \
+                 cards were renumbered since the miner started (one disabled, removed, switched off \
+                 or stopped by its driver), so the slot is set aside rather than run a proof on \
+                 another slot's card. Put the card back and restart the miner, or leave it out with \
+                 [prover] exclude_devices and restart",
+                self.backend
+            ),
+        );
+        bail!(
+            "{} Worker {} is not on its card ({pin}, the card at {expected}): {why}",
+            zkminer_prover_protocol::types::WORKER_DECLINED,
+            self.backend
+        )
     }
 
     /// Send a command to the worker.
@@ -1815,13 +2830,44 @@ impl WorkerHandle {
             cmd,
             WorkerCommand::Hello { .. }
                 | WorkerCommand::Capabilities
+                | WorkerCommand::Devices
                 | WorkerCommand::Warmup { .. }
                 | WorkerCommand::Cancel { .. }
                 | WorkerCommand::Shutdown
         ) {
             self.may_lack_network = true;
         }
+        // Set before the write: a worker may act on a command it has only begun to receive.
+        if matches!(
+            cmd,
+            WorkerCommand::Prove { .. }
+                | WorkerCommand::Execute { .. }
+                | WorkerCommand::ProgramId { .. }
+                | WorkerCommand::Rewrap { .. }
+        ) {
+            self.sent_guest = true;
+        }
+        // The commands sent outside any request's watchdog must not wait for ever on a worker that
+        // does not read (its pipe full of what it left unread); one that takes no `Shutdown` is
+        // killed next anyway. Every other command is sent under its request's watchdog, which
+        // stops the pipes (`crate::stop::end`).
+        let unwatched = matches!(cmd, WorkerCommand::Shutdown | WorkerCommand::Cancel { .. });
+        self.writer
+            .get_mut()
+            .give_up_at(unwatched.then(|| Instant::now() + UNWATCHED_SEND_BUDGET));
         write_message(&mut self.writer, cmd).map_err(|e| anyhow::anyhow!("Send error: {e}"))
+    }
+
+    /// When the worker started, as recorded when it was spawned (`memory::pid_starttime`'s unit):
+    /// with its pid, what names it to whatever ends it from outside this handle.
+    pub fn start_time(&self) -> Option<u64> {
+        self.started
+    }
+
+    /// Whether this worker has been sent anything a requester or another worker made (see the
+    /// field): its exit status then says nothing the miner can rely on.
+    pub fn was_sent_a_guest(&self) -> bool {
+        self.sent_guest
     }
 
     /// Whether this worker may have denied itself the network: it has been sent a command other
@@ -1846,6 +2892,12 @@ impl WorkerHandle {
     /// Receive proof responses, forwarding Progress updates via callback.
     /// Returns on ProofResult, Error, or Cancelled matching `expected_request_id`.
     /// Stale responses from previous requests are discarded with a warning.
+    ///
+    /// What the worker sends meanwhile is bounded, since a worker that a guest took over chooses
+    /// it: its progress and stage reports by [`ProgressGate`], and a frame that answers no
+    /// request of this kind counts toward the same limit as a stale answer. Past a limit the
+    /// read fails ("protocol desync") and the caller ends the worker. Such a frame is logged by
+    /// its kind and size, never whole: one may be as large as a frame may be.
     pub fn recv_proof(
         &mut self,
         expected_request_id: u64,
@@ -1853,27 +2905,39 @@ impl WorkerHandle {
     ) -> Result<WorkerResponse> {
         const MAX_STALE_DISCARDS: u32 = 16;
         let mut stale_count: u32 = 0;
+        let mut gate = ProgressGate::new(Instant::now());
 
         loop {
             let resp = self.recv()?;
-            match &resp {
-                // The start of an attempt (`Progress`; its fraction is no longer read) and each
-                // stage report after it.
+            // The start of an attempt (`Progress`; its fraction is no longer read) and each
+            // stage report after it.
+            let event = match &resp {
                 WorkerResponse::Progress { request_id, .. } => {
-                    if *request_id == expected_request_id {
+                    Some((*request_id, zkminer_prover_protocol::ProveEvent::Started))
+                }
+                WorkerResponse::ProveStage { request_id, report } => Some((
+                    *request_id,
+                    zkminer_prover_protocol::ProveEvent::Stage(*report),
+                )),
+                _ => None,
+            };
+            if let Some((request_id, event)) = event {
+                match gate.admit(event, request_id == expected_request_id, Instant::now()) {
+                    Ok(true) => {
                         if let Some(cb) = on_progress {
-                            cb(zkminer_prover_protocol::ProveEvent::Started);
+                            cb(event);
                         }
                     }
-                    // Continue reading (don't count progress toward stale limit)
+                    Ok(false) => {}
+                    Err(why) => bail!(
+                        "Worker {} protocol desync: {why} while waiting for request \
+                         {expected_request_id}",
+                        self.backend
+                    ),
                 }
-                WorkerResponse::ProveStage { request_id, report } => {
-                    if *request_id == expected_request_id {
-                        if let Some(cb) = on_progress {
-                            cb(zkminer_prover_protocol::ProveEvent::Stage(*report));
-                        }
-                    }
-                }
+                continue;
+            }
+            match &resp {
                 WorkerResponse::ProofResult { request_id, .. }
                 | WorkerResponse::JournalDiverged { request_id, .. }
                 | WorkerResponse::ExecuteResult { request_id, .. }
@@ -1889,30 +2953,44 @@ impl WorkerHandle {
                         "Discarding stale response for request {request_id} \
                          (expected {expected_request_id}) [{stale_count}/{MAX_STALE_DISCARDS}]"
                     );
-                    if stale_count >= MAX_STALE_DISCARDS {
-                        bail!(
-                            "Worker {} protocol desync: discarded {MAX_STALE_DISCARDS} stale \
-                             responses while waiting for request {expected_request_id}",
-                            self.backend,
-                        );
-                    }
                 }
+                // No answer to a proof, an execution or a derivation at all: counted like a
+                // stale one, so their number is bounded too.
                 other => {
+                    stale_count += 1;
                     tracing::warn!(
-                        "Unexpected response from worker {} during proving: {other:?}",
-                        self.backend
+                        "Discarding an unexpected response from worker {} during proving: {} \
+                         [{stale_count}/{MAX_STALE_DISCARDS}]",
+                        self.backend,
+                        other.describe()
                     );
                 }
+            }
+            if stale_count >= MAX_STALE_DISCARDS {
+                bail!(
+                    "Worker {} protocol desync: discarded {MAX_STALE_DISCARDS} stale or \
+                     unexpected responses while waiting for request {expected_request_id}",
+                    self.backend,
+                );
             }
         }
     }
 
     /// Receive benchmark responses, forwarding BenchmarkProgress updates via callback.
-    /// Returns the final BenchmarkResult response.
+    /// Returns the final BenchmarkResult response. A frame that is neither is logged by its kind
+    /// and size, and the read fails at the sixteenth, as [`Self::recv_proof`]'s does.
+    ///
+    /// `max_progress`: the programs the request asked for. A worker sends one progress row for
+    /// each program it proved, so one more than that fails the read too: each row may re-arm the
+    /// benchmark's watchdog, which rows without end would keep from ever firing.
     pub fn recv_benchmark(
         &mut self,
+        max_progress: usize,
         on_progress: &dyn Fn(&zkminer_prover_protocol::BenchmarkEntry, u32, u32),
     ) -> Result<WorkerResponse> {
+        const MAX_UNEXPECTED: u32 = 16;
+        let mut unexpected: u32 = 0;
+        let mut progress: usize = 0;
         loop {
             let resp = self.recv()?;
             match &resp {
@@ -1921,16 +2999,34 @@ impl WorkerHandle {
                     program_index,
                     total_programs,
                 } => {
+                    progress += 1;
+                    if progress > max_progress {
+                        bail!(
+                            "Worker {} protocol desync: more progress rows than the \
+                             {max_progress} program(s) its benchmark request asked for",
+                            self.backend,
+                        );
+                    }
                     on_progress(entry, *program_index, *total_programs);
                 }
                 WorkerResponse::BenchmarkResult { .. } | WorkerResponse::Error { .. } => {
                     return Ok(resp);
                 }
                 other => {
+                    unexpected += 1;
                     tracing::warn!(
-                        "Unexpected response from worker {} during benchmarking: {other:?}",
-                        self.backend
+                        "Discarding an unexpected response from worker {} during benchmarking: \
+                         {} [{unexpected}/{MAX_UNEXPECTED}]",
+                        self.backend,
+                        other.describe()
                     );
+                    if unexpected >= MAX_UNEXPECTED {
+                        bail!(
+                            "Worker {} protocol desync: discarded {MAX_UNEXPECTED} unexpected \
+                             responses during a benchmark",
+                            self.backend,
+                        );
+                    }
                 }
             }
         }
@@ -2000,6 +3096,39 @@ impl WorkerHandle {
         }
     }
 
+    /// Windows, after a failed handshake: if the worker exited with a status by which the loader
+    /// refused one of its DLLs to application control or Defender, that refusal, paged and as a
+    /// decline (`windows_sandbox::is_app_control_status`): every start of it would end the same.
+    #[cfg(windows)]
+    fn refused_by_app_control(&mut self, backend: &str, path: &Path) -> Option<anyhow::Error> {
+        let code = self.exit_code(Duration::from_millis(500))?;
+        if !crate::windows_sandbox::is_app_control_status(code) {
+            return None;
+        }
+        crate::windows_sandbox::app_control_blocked(backend, path, code);
+        Some(anyhow::anyhow!(
+            "{} Worker {backend} at {} was refused by Windows application control or Defender \
+             as it loaded (status 0x{:08X})",
+            zkminer_prover_protocol::types::WORKER_DECLINED,
+            path.display(),
+            code as u32
+        ))
+    }
+
+    /// The commit limit on this worker's job (Windows, a measure worker: [`JOB_COMMIT_LIMIT`]), if
+    /// it has one and one of its processes has asked for memory past it, as Windows told the
+    /// miner. `None` elsewhere, and for a worker without one.
+    pub fn memory_limit_hit(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.child.memory_limit_hit()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Windows: the worker's exit code, waiting up to `budget` for it to exit; `None` if it has
     /// not, or cannot be asked. An NTSTATUS such as `0xC000012D` reads as a negative number.
     #[cfg(not(unix))]
@@ -2062,12 +3191,22 @@ impl WorkerHandle {
         }
     }
 
-    /// Whether the worker exited [`WORKER_EXIT_DECLINED`]: it found, after its handshake, that its
-    /// backend cannot run on this host. Only meaningful once it is dead; read without reaping, as
-    /// `exit_reason` does. `false` once reaped, when the pid no longer identifies it.
+    /// Whether the worker exited [`WORKER_EXIT_DECLINED`] before it was sent anything of a
+    /// requester's: it found, after its handshake, that its backend cannot run on this host. Only
+    /// meaningful once it is dead; read without reaping, as `exit_reason` does. `false` once reaped,
+    /// when the pid no longer identifies it.
+    ///
+    /// Never for a worker that was sent a guest ([`Self::was_sent_a_guest`]), whatever its exit
+    /// status: a guest that took the process over exits with any status it likes, and a decline
+    /// keeps the slot out of use for ten minutes or more and blames no job. Such an exit is an
+    /// ordinary death. A worker's own check therefore has to run on a command of the miner's own
+    /// (the SP1 measure worker's set-up, a benchmark) for its exit to count.
     ///
     /// [`WORKER_EXIT_DECLINED`]: zkminer_prover_protocol::types::WORKER_EXIT_DECLINED
     pub fn exited_declined(&mut self) -> bool {
+        if self.sent_guest {
+            return false;
+        }
         #[cfg(unix)]
         {
             !self.reaped && exit_is_a_decline(&probe_exit_nowait(self.child.id()))
@@ -2158,6 +3297,9 @@ impl WorkerHandle {
     /// timeout-watchdog kill path in the dispatcher.
     fn force_kill_group(&mut self) {
         let pid = self.child.id();
+        // Nothing more is read from or written to it: a later write (the `Shutdown` its drop
+        // sends) fails at once, whoever still holds the other end of its pipe.
+        self.stop.set();
         #[cfg(unix)]
         {
             // pid is a live spawned child's id, hence non-zero; guard anyway so
@@ -2208,9 +3350,11 @@ impl WorkerHandle {
         // The cost of giving up is one zombie, which is bounded by the slot count and which
         // `Drop` tries again to collect. `reaped` records what actually happened: claiming a reap
         // that did not occur would let the group-kill guards believe the pid is free to recycle.
-        #[cfg(target_os = "linux")]
         if !self.reaped {
+            #[cfg(target_os = "linux")]
             crate::containment::end(pid);
+            // Before the reap: the number is no longer this worker's after it.
+            crate::stop::release(pid);
         }
         self.reaped = reap_within(&mut self.child, DROP_REAP_BUDGET);
         if !self.reaped {
@@ -2228,6 +3372,13 @@ impl WorkerHandle {
     /// graceful shutdown. Used for stream corruption recovery and OOM recovery.
     pub fn kill(&mut self) {
         tracing::warn!("Killing worker {} (PID {})", self.backend, self.child.id());
+        self.force_kill_group();
+    }
+
+    /// [`Self::kill`] for a worker the miner ends as a matter of course (a measure worker that has
+    /// answered for its guest): the same end, not a warning.
+    pub fn retire(&mut self) {
+        tracing::debug!("Ending worker {} (PID {})", self.backend, self.child.id());
         self.force_kill_group();
     }
 
@@ -2264,6 +3415,7 @@ impl WorkerHandle {
                 ExitProbe::Gone => {
                     #[cfg(target_os = "linux")]
                     crate::containment::end(pid);
+                    crate::stop::release(pid);
                     self.reaped = true;
                     return;
                 }
@@ -2280,6 +3432,7 @@ impl WorkerHandle {
                 let _ = sweep_process_group(pid, &self.backend);
                 #[cfg(target_os = "linux")]
                 crate::containment::end(pid);
+                crate::stop::release(pid);
                 let _ = self.child.wait();
                 self.reaped = true;
                 return;
@@ -2410,9 +3563,18 @@ impl Drop for WorkerHandle {
         // land on a process in uninterruptible sleep (a GPU helper inside a driver ioctl, or
         // paging a 236MB image in from a stalled mount). This reap is bounded for that reason,
         // like `proc::reap_briefly`.
-        // Its cgroup, whatever is left in it, and its registration with the reaper.
-        #[cfg(target_os = "linux")]
-        crate::containment::end(pid);
+        // Its cgroup, whatever is left in it, and its registration with the reaper and with what
+        // ends workers by pid (`crate::stop`): before the reap, after which the number is no longer
+        // this worker's. Not for a handle that reaped already (`kill`, `shutdown`), which let go
+        // of both then: the number may by now be a later worker's.
+        if !self.reaped {
+            #[cfg(target_os = "linux")]
+            crate::containment::end(pid);
+            crate::stop::release(pid);
+        }
+        // Its pipes are done with, whoever still holds their other ends: the buffered writer's own
+        // drop, which flushes, must not wait on one.
+        self.stop.set();
         #[cfg(unix)]
         {
             // Record what actually happened, not what we attempted. `reaped` is the flag every
@@ -2429,7 +3591,14 @@ impl Drop for WorkerHandle {
                 );
             }
         }
-        #[cfg(not(unix))]
+        // Bounded too, on the same grounds: a process does not exit while a call of its into a
+        // driver neither completes nor is cancelled, and whoever drops this handle (a request
+        // holding its slot and card, the spawner thread) must not wait on it for good.
+        #[cfg(windows)]
+        {
+            self.reaped = reap_or_keep(&mut self.child, &self.backend, self.slot.as_deref());
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = self.child.wait();
             self.reaped = true;
@@ -2471,6 +3640,245 @@ impl Drop for WorkerHandle {
 /// Bound on becoming reapable in `Drop`. A zombie is reaped instantly; this budget only matters
 /// when the kernel has not finished tearing the process down.
 const DROP_REAP_BUDGET: Duration = Duration::from_millis(300);
+
+/// How long a command sent outside any request's watchdog (`Shutdown`, `Cancel`) may wait for room
+/// in the worker's pipe (`WorkerHandle::send`). A few bytes go into an empty pipe at once whether or
+/// not the worker is reading; only a worker that left its pipe full of what it never read makes
+/// them wait, and such a worker is not waited for.
+const UNWATCHED_SEND_BUDGET: Duration = Duration::from_secs(1);
+
+/// Progress and stage reports one request may carry at all ([`ProgressGate`]). A RISC Zero proof
+/// sends one per segment and a handful per attempt (2^20 segments are 2^36 cycles at the smallest
+/// segment size), an SP1 proof at most two a second.
+const MAX_PROGRESS_FRAMES: u32 = 1 << 20;
+/// Of those, the starts of an attempt and the changes of stage one request may report: a proof
+/// has four stages and is started over a few times at most.
+const MAX_STAGE_CHANGES: u32 = 4096;
+/// Reports within one stage that are passed on at once after a quiet spell.
+const PROGRESS_BURST: u32 = 64;
+/// Reports within one stage that are passed on per second after that.
+const PROGRESS_PER_SEC: u32 = 20;
+
+/// Bounds what a worker's progress costs the miner while it waits for an answer
+/// (`WorkerHandle::recv_proof`).
+///
+/// Every report is the worker's own word, and a worker that a guest took over may send them as
+/// fast as a pipe carries them for as long as its proof may run. Each one passed on is an event
+/// its consumer queues and takes a lock for. So:
+/// - a start, or a report of another stage than the last one's, is passed on, up to
+///   [`MAX_STAGE_CHANGES`] of them;
+/// - a report that only moves the count within its stage is passed on while they come no faster
+///   than [`PROGRESS_PER_SEC`] (after [`PROGRESS_BURST`] at once): a faster one is dropped, as the
+///   next says all it said, and so is one that repeats the last word for word;
+/// - past [`MAX_PROGRESS_FRAMES`] reports, or the starts and changes above, the read fails.
+///
+/// An honest worker meets none of the limits, and a count of its that is dropped (segments
+/// proven faster than twenty a second) is followed by the next count or the next stage's first
+/// report, which is always passed on.
+struct ProgressGate {
+    /// Every `Progress` and `ProveStage` frame seen, whatever request it names.
+    frames: u32,
+    /// The starts and changes of stage passed on.
+    changes: u32,
+    /// The stage of the last report seen since the last start.
+    stage: Option<zkminer_prover_protocol::ProveStage>,
+    /// The last report passed on since the last start.
+    last: Option<zkminer_prover_protocol::StageReport>,
+    /// Reports within a stage that may be passed on now.
+    tokens: u32,
+    /// Up to when `tokens` has been topped up.
+    refilled: Instant,
+}
+
+impl ProgressGate {
+    fn new(now: Instant) -> Self {
+        Self {
+            frames: 0,
+            changes: 0,
+            stage: None,
+            last: None,
+            tokens: PROGRESS_BURST,
+            refilled: now,
+        }
+    }
+
+    /// Whether `event`, received at `now`, is passed on (`ours`: it names the request waited
+    /// for), or why the request's read fails.
+    fn admit(
+        &mut self,
+        event: zkminer_prover_protocol::ProveEvent,
+        ours: bool,
+        now: Instant,
+    ) -> std::result::Result<bool, String> {
+        use zkminer_prover_protocol::ProveEvent;
+        self.frames += 1;
+        if self.frames > MAX_PROGRESS_FRAMES {
+            return Err(format!("more than {MAX_PROGRESS_FRAMES} progress reports"));
+        }
+        if !ours {
+            // Another request's: not passed on (as ever), but counted above.
+            return Ok(false);
+        }
+        let report = match event {
+            ProveEvent::Started => {
+                self.stage = None;
+                self.last = None;
+                return self.change();
+            }
+            ProveEvent::Stage(report) => report,
+        };
+        if self.last == Some(report) {
+            return Ok(false);
+        }
+        if self.stage != Some(report.stage) {
+            self.stage = Some(report.stage);
+            self.last = Some(report);
+            return self.change();
+        }
+        // Top up: one more for each `1 / PROGRESS_PER_SEC` since the last top-up.
+        let per_token = Duration::from_secs(1) / PROGRESS_PER_SEC;
+        let earned =
+            now.saturating_duration_since(self.refilled).as_millis() / per_token.as_millis().max(1);
+        if earned > 0 {
+            let earned = u32::try_from(earned).unwrap_or(u32::MAX);
+            self.tokens = self.tokens.saturating_add(earned).min(PROGRESS_BURST);
+            // Below the cap, keep the part of the next one already waited for.
+            self.refilled = if self.tokens == PROGRESS_BURST {
+                now
+            } else {
+                self.refilled + per_token * earned
+            };
+        }
+        if self.tokens == 0 {
+            return Ok(false);
+        }
+        self.tokens -= 1;
+        self.last = Some(report);
+        Ok(true)
+    }
+
+    /// Counts a start or a change of stage, which is passed on.
+    fn change(&mut self) -> std::result::Result<bool, String> {
+        self.changes += 1;
+        if self.changes > MAX_STAGE_CHANGES {
+            return Err(format!(
+                "more than {MAX_STAGE_CHANGES} starts and changes of stage"
+            ));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod progress_gate_tests {
+    use super::*;
+    use zkminer_prover_protocol::{ProveEvent, ProveStage, StageReport};
+
+    fn stage(stage: ProveStage, done: u32, total: u32) -> ProveEvent {
+        ProveEvent::Stage(StageReport {
+            stage,
+            done,
+            total,
+            total_final: true,
+        })
+    }
+
+    fn pass(gate: &mut ProgressGate, e: ProveEvent, at: Instant) {
+        assert_eq!(gate.admit(e, true, at), Ok(true), "{e:?}");
+    }
+
+    /// What a RISC Zero worker sends for a proof of 500 segments, ten a second, started over
+    /// once, and what an SP1 worker sends: every report is passed on.
+    #[test]
+    fn an_honest_workers_reports_are_all_passed_on() {
+        let t0 = Instant::now();
+        let mut gate = ProgressGate::new(t0);
+        let mut at = t0;
+        for _attempt in 0..2 {
+            pass(&mut gate, ProveEvent::Started, at);
+            pass(&mut gate, stage(ProveStage::Execute, 0, 0), at);
+            pass(&mut gate, stage(ProveStage::Prove, 0, 500), at);
+            for done in 1..=500 {
+                at += Duration::from_millis(100);
+                pass(&mut gate, stage(ProveStage::Prove, done, 500), at);
+            }
+            // The last segment's report and the next stage's first come together.
+            pass(&mut gate, stage(ProveStage::Finish, 0, 0), at);
+        }
+        // SP1: a report when the count moved, looked at twice a second.
+        let mut gate = ProgressGate::new(at);
+        pass(&mut gate, ProveEvent::Started, at);
+        pass(&mut gate, stage(ProveStage::Setup, 0, 0), at);
+        for done in 0..200 {
+            at += Duration::from_millis(500);
+            pass(&mut gate, stage(ProveStage::Prove, done, done + 3), at);
+        }
+        pass(&mut gate, stage(ProveStage::Finish, 0, 0), at);
+    }
+
+    /// Counts that come faster than they are of use are thinned: a burst, then a steady rate,
+    /// and the next stage's first report is passed on whatever came before it.
+    #[test]
+    fn a_flood_within_a_stage_is_thinned() {
+        let t0 = Instant::now();
+        let mut gate = ProgressGate::new(t0);
+        let mut passed = 0;
+        for done in 0..100_000 {
+            let e = stage(ProveStage::Prove, done, 100_000);
+            passed += u32::from(gate.admit(e, true, t0).unwrap());
+        }
+        // The first report of the stage, then the burst.
+        assert_eq!(passed, 1 + PROGRESS_BURST);
+        let later = t0 + Duration::from_secs(1);
+        let mut passed = 0;
+        for done in 0..100_000 {
+            let e = stage(ProveStage::Prove, done, 200_000);
+            passed += u32::from(gate.admit(e, true, later).unwrap());
+        }
+        assert_eq!(passed, PROGRESS_PER_SEC);
+        let finish = stage(ProveStage::Finish, 0, 0);
+        assert_eq!(gate.admit(finish, true, later), Ok(true));
+        // Said again word for word, it tells nothing.
+        assert_eq!(gate.admit(finish, true, later), Ok(false));
+        // Another request's reports are not passed on.
+        assert_eq!(gate.admit(ProveEvent::Started, false, later), Ok(false));
+    }
+
+    /// The two limits that fail the read: starts and changes of stage, and reports in all.
+    #[test]
+    fn a_request_carries_a_bounded_number_of_reports() {
+        let t0 = Instant::now();
+        let mut gate = ProgressGate::new(t0);
+        let mut failed_at = None;
+        for i in 0..2 * MAX_STAGE_CHANGES {
+            let s = if i % 2 == 0 {
+                ProveStage::Prove
+            } else {
+                ProveStage::Finish
+            };
+            if gate.admit(stage(s, i, i), true, t0).is_err() {
+                failed_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(failed_at, Some(MAX_STAGE_CHANGES));
+        let mut gate = ProgressGate::new(t0);
+        for _ in 0..MAX_STAGE_CHANGES {
+            assert_eq!(gate.admit(ProveEvent::Started, true, t0), Ok(true));
+        }
+        assert!(gate.admit(ProveEvent::Started, true, t0).is_err());
+
+        let mut gate = ProgressGate::new(t0);
+        for done in 0..MAX_PROGRESS_FRAMES {
+            let e = stage(ProveStage::Prove, done, u32::MAX);
+            assert!(gate.admit(e, false, t0).is_ok());
+        }
+        let err = gate
+            .admit(stage(ProveStage::Prove, 0, 0), true, t0)
+            .unwrap_err();
+        assert!(err.contains("progress reports"), "{err}");
+    }
+}
 
 /// Bound on waiting for the stderr forwarder. Normally instant: the pipe is at EOF the moment the
 /// last holder dies.
@@ -2783,6 +4191,439 @@ mod exit_classification_tests {
 
 // Unix-only, as the `/proc` helpers it tests are.
 /// Review 7 LD-2: what a worker prints is counted, not shown, by default.
+/// A worker's environment without the host's secrets, on every platform.
+#[cfg(test)]
+mod stripped_circuit_env_tests {
+    use super::{sp1_stripped_circuit_root, SP1_R1CS_CACHE_ENV};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    /// An SP1 worker's server keeps its stripped circuit beside the Groth16 circuit the Medium
+    /// install wrote, never in the temporary directory every Low worker shares; an operator's own
+    /// setting (in any case) is kept; on Windows only SP1 workers are told.
+    #[test]
+    fn an_sp1_worker_keeps_its_stripped_circuit_beside_the_installed_one() {
+        // The name hemilabs/sp1's `stripped_r1cs_dirs` reads.
+        assert_eq!(SP1_R1CS_CACHE_ENV, "SP1_GROTH16_R1CS_CACHE");
+        let installed: PathBuf = zkminer_prover_protocol::sp1_circuit::groth16_dir()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(sp1_stripped_circuit_root(&[]), Some(installed.clone()));
+        let own: Vec<(OsString, OsString)> =
+            vec![("sp1_groth16_r1cs_cache".into(), r"D:\own".into())];
+        assert_eq!(sp1_stripped_circuit_root(&own), None);
+        #[cfg(windows)]
+        {
+            let told = |backend: &str, inherited: Vec<(OsString, OsString)>| -> Vec<OsString> {
+                super::worker_env(backend, inherited, &Default::default())
+                    .into_iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(SP1_R1CS_CACHE_ENV))
+                    .map(|(_, v)| v)
+                    .collect()
+            };
+            assert_eq!(told("sp1", Vec::new()), [OsString::from(&installed)]);
+            assert_eq!(told("sp1", own), [OsString::from(r"D:\own")]);
+            assert!(told("risc0", Vec::new()).is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod secret_env_tests {
+    use super::is_secret_env_name;
+
+    /// A worker is given only the inherited names it needs ([`WORKER_ENV_NAMES`],
+    /// [`WORKER_ENV_PREFIXES`]): a variable of any other name never reaches it (a secret under a
+    /// name of its own included), nor do the switches that fake or weaken proofs or write files
+    /// where they say ([`NOT_FOR_WORKERS_ENV`]), in any case on Windows, whose lookups ignore case.
+    /// What the system, the GPU runtimes, the SDKs and the miner read passes.
+    #[test]
+    fn a_worker_gets_only_the_names_it_needs() {
+        let dropped = [
+            ("ALCHEMY_KEY", "k"),
+            ("INFURA_PROJECT_ID", "p"),
+            ("WEB3_PROVIDER_URI", "https://rpc.example/k"),
+            ("HEMI_RPC", "https://rpc.example/k"),
+            ("DATABASE_URL", "postgres://u:p@db.example/db"),
+            ("SENTRY_DSN", "https://k@sentry.example/1"),
+            ("DEPLOYER_KEY", "0xdead"),
+            ("PK", "0xdead"),
+            ("KEYSTORE_PASS", "p"),
+            ("PINATA_JWT", "j"),
+            ("SP1_WRAP_VERIFY_FAIL_INJECT", "4"),
+            ("RISC0_EVAL_CHECK_SKIP_SYNC", "1"),
+            ("RISC0_PPROF_OUT", "/tmp/r0.pb"),
+            ("RISC0_DUMP_PATH", "/tmp/dump"),
+            ("RISC0_WORK_DIR", "/tmp/work"),
+            ("CUDA_INJECTION64_PATH", "/tmp/x.dll"),
+            ("cuda_injection64_path", "/tmp/x.dll"),
+            ("WITHOUT_VK_VERIFICATION", "1"),
+            ("FRI_QUERIES", "1"),
+            ("LD_PRELOAD", "/tmp/x.so"),
+            ("risc0_skip_verify", "1"),
+            ("Risc0_Dev_Mode", "1"),
+            ("sp1_wrap_verify_fail_inject", "4"),
+        ];
+        let kept = [
+            ("PATH", "/usr/bin"),
+            ("SystemRoot", r"C:\Windows"),
+            ("TEMP", "/tmp"),
+            ("CUDA_CACHE_PATH", "/tmp/cuda"),
+            ("HSA_ENABLE_SDMA", "0"),
+            ("ZE_FLAT_DEVICE_HIERARCHY", "COMPOSITE"),
+            ("SYCL_CACHE_PERSISTENT", "1"),
+            ("RISC0_KECCAK_PO2", "18"),
+            ("RISC0_HOME", "/home/miner/.risc0"),
+            ("SP1_WORKER_NUM_CORE_WORKERS", "2"),
+            ("ZKMINER_SP1_PREWARM", "1"),
+            ("RUST_LOG", "info"),
+            ("RAYON_NUM_THREADS", "8"),
+            ("GOMAXPROCS", "8"),
+            ("no_proxy", "localhost"),
+        ];
+        let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = dropped
+            .iter()
+            .chain(&kept)
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        for backend in ["risc0", "sp1"] {
+            let env = super::worker_env(
+                backend,
+                inherited.clone(),
+                &std::collections::HashMap::new(),
+            );
+            let names: Vec<_> = env.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+            for (k, _) in &dropped {
+                assert!(!names.contains(k), "{backend}: {k} reached the worker");
+            }
+            for (k, _) in &kept {
+                assert!(names.contains(k), "{backend}: {k} was dropped: {names:?}");
+            }
+        }
+        // On Windows a name in another case is the same variable to every lookup.
+        assert_eq!(super::is_worker_env_name("path"), cfg!(windows));
+        assert_eq!(super::is_worker_env_name("cuda_cache_path"), cfg!(windows));
+    }
+
+    /// The workers' test hooks do not reach a worker through a miner, from its environment or an
+    /// override, whatever case they are written in: only through one built for the tests.
+    #[test]
+    fn a_miner_does_not_pass_the_workers_test_hooks_on() {
+        let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            ("RISC0_TEST_INJECT_INVALID".into(), "1000000".into()),
+            ("zkminer_test_force_fail".into(), "warmup".into()),
+            ("PATH".into(), "/usr/bin".into()),
+        ];
+        let overrides = std::collections::HashMap::from([(
+            "ZKMINER_TEST_FORCE_FAIL".to_string(),
+            "warmup".to_string(),
+        )]);
+        let env = super::worker_env("risc0", inherited, &overrides);
+        let hooks = env
+            .iter()
+            .filter(|(k, _)| super::is_test_hook(&k.to_string_lossy()))
+            .count();
+        assert_eq!(hooks, if super::PASS_TEST_HOOKS { 3 } else { 0 }, "{env:?}");
+        assert!(env.iter().any(|(k, _)| k == "PATH"), "{env:?}");
+        assert!(super::is_test_hook("Risc0_Test_Inject_Invalid"));
+        assert!(!super::is_test_hook("RISC0_PROVER"));
+    }
+
+    /// The mock worker's settings a test puts in the miner's environment reach the workers (the
+    /// localnet replay tests' backend, journal and seal: without them the mock reported backend
+    /// `mock` and a 0-byte seal), in any build; a secret-like name in the family does not, and the
+    /// test hooks still do not.
+    #[test]
+    fn the_mock_workers_settings_reach_the_workers() {
+        let mock = |rest: &str| format!("{}{rest}", super::MOCK_WORKER_ENV_PREFIX);
+        let kept = [mock("BACKEND"), mock("JOURNAL_HEX"), mock("SEAL_HEX")];
+        let dropped = [mock("API_KEY"), mock("RPC_URL")];
+        let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = kept
+            .iter()
+            .chain(&dropped)
+            .map(|k| (k.into(), "v".into()))
+            .chain([("RISC0_TEST_INJECT_INVALID".into(), "1".into())])
+            .collect();
+        for backend in ["risc0", "sp1"] {
+            let env = super::worker_env(
+                backend,
+                inherited.clone(),
+                &std::collections::HashMap::new(),
+            );
+            let names: Vec<_> = env.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+            for k in &kept {
+                assert!(names.contains(&k.as_str()), "{backend}: {k} was dropped");
+            }
+            for k in &dropped {
+                assert!(!names.contains(&k.as_str()), "{backend}: {k} reached it");
+            }
+            assert_eq!(
+                names.contains(&"RISC0_TEST_INJECT_INVALID"),
+                super::PASS_TEST_HOOKS,
+                "{backend}: {names:?}"
+            );
+        }
+    }
+
+    /// Passing `MOCK_*` to every worker is safe only while nothing a worker the miner ships runs
+    /// reads one: only the `testing`-only mock worker may.
+    #[test]
+    fn no_shipped_code_reads_a_mock_setting() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !path.ends_with("bin/mock_worker.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let needle = format!("\"{}", super::MOCK_WORKER_ENV_PREFIX);
+                    let reads = text.match_indices(&needle).any(|(at, _)| {
+                        text[at + needle.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_uppercase())
+                    });
+                    if reads {
+                        found.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        for krate in std::fs::read_dir(&crates).unwrap().flatten() {
+            let src = krate.path().join("src");
+            if src.is_dir() {
+                walk(&src, &mut found);
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "MOCK_* named outside the mock worker: {found:?}"
+        );
+    }
+
+    /// A proxy setting with a user name or password in it is not a worker's to see; one without is
+    /// kept, as its setup downloads may need it, and so is everything else about proxies.
+    #[test]
+    fn a_proxy_setting_with_credentials_stays_out_of_a_workers_environment() {
+        let inherited = |pairs: &[(&str, &str)]| -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect()
+        };
+        let env = super::worker_env(
+            "risc0",
+            inherited(&[
+                ("HTTPS_PROXY", "http://user:secret@proxy.example:3128"),
+                ("http_proxy", "http://user@proxy.example:3128"),
+                ("ALL_PROXY", "socks5://user:secret@proxy.example:1080"),
+                ("https_proxy", "http://proxy.example:3128"),
+                ("HTTP_PROXY", "http://10.0.0.1:3128"),
+                ("NO_PROXY", "localhost,127.0.0.1"),
+            ]),
+            &std::collections::HashMap::new(),
+        );
+        let kept = |name: &str| env.iter().any(|(k, _)| k == name);
+        for dropped in ["HTTPS_PROXY", "http_proxy", "ALL_PROXY"] {
+            assert!(!kept(dropped), "{dropped} reached the worker: {env:?}");
+        }
+        for name in ["https_proxy", "HTTP_PROXY", "NO_PROXY"] {
+            assert!(kept(name), "{name} was dropped: {env:?}");
+        }
+        // The proxy values only: the test's own home may be named anything (a run labelled
+        // `w-secrets` put "secret" in HOME and failed here).
+        assert!(
+            env.iter()
+                .filter(|(k, _)| k.to_string_lossy().to_ascii_lowercase().contains("proxy"))
+                .all(|(_, v)| !v.to_string_lossy().contains("secret")),
+            "{env:?}"
+        );
+    }
+
+    /// A worker that proves no job (a measure worker, which runs every requester's guest before any
+    /// claim; the Keccak unit) is told of neither directory, and the dispatcher's marker for it
+    /// stays out of its environment.
+    #[test]
+    fn a_worker_that_proves_no_job_gets_no_witness_directory() {
+        let dirs = (
+            std::path::PathBuf::from("/ret"),
+            std::path::PathBuf::from("/seg"),
+        );
+        for backend in ["risc0", "sp1", "openvm"] {
+            assert!(
+                super::witness_dirs_env(backend, false, Some(&dirs)).is_empty(),
+                "{backend}"
+            );
+        }
+        let marked =
+            |name: &str| std::collections::HashMap::from([(name.to_string(), "1".to_string())]);
+        assert!(super::proves_jobs(&std::collections::HashMap::new()));
+        assert!(super::proves_jobs(&marked("CUDA_VISIBLE_DEVICES")));
+        assert!(!super::proves_jobs(&marked(super::NO_WITNESS_DIRS)));
+        assert!(!super::proves_jobs(&marked(
+            zkminer_prover_protocol::types::SP1_MEASURE_ONLY_ENV
+        )));
+        let env = super::worker_env("risc0", Vec::new(), &marked(super::NO_WITNESS_DIRS));
+        assert!(
+            env.iter().all(|(k, _)| k != super::NO_WITNESS_DIRS),
+            "{env:?}"
+        );
+    }
+
+    /// A measure worker's job commit limit is the spawn's alone: read from the overrides, never in
+    /// the worker's environment, and a value that is not a positive number of bytes stops the spawn
+    /// rather than starting it without a limit.
+    #[test]
+    fn a_job_commit_limit_is_read_for_the_spawn_and_kept_from_the_worker() {
+        let with = |v: &str| {
+            std::collections::HashMap::from([(super::JOB_COMMIT_LIMIT.to_string(), v.to_string())])
+        };
+        assert_eq!(
+            super::job_commit_limit(&std::collections::HashMap::new()).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::job_commit_limit(&with("1073741824")).unwrap(),
+            Some(1 << 30)
+        );
+        for bad in ["", "0", "-1", "8 GiB", "18446744073709551616"] {
+            assert!(super::job_commit_limit(&with(bad)).is_err(), "{bad:?}");
+        }
+        let env = super::worker_env("sp1", Vec::new(), &with("1073741824"));
+        assert!(
+            env.iter().all(|(k, _)| k != super::JOB_COMMIT_LIMIT),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn secret_env_names_are_filtered_but_operational_ones_pass() {
+        // Must be stripped from a worker's environment.
+        for s in [
+            "ZKMINER_PRIVATE_KEY",
+            "zkminer_private_key",
+            "PRIVATE_KEY",
+            "ETH_PRIVATE_KEY",
+            "SOME_SECRET_KEY",
+            "MNEMONIC",
+            "WALLET_MNEMONIC",
+            "ZKMINER_KEYSTORE_PASSWORD",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SESSION_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "CLIENT_SECRET",
+            "ALCHEMY_API_KEY",
+            "ETHERSCAN_APIKEY",
+            "PGPASSWORD",
+            "SMTP_PASSWD",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AZURE_CREDENTIAL_FILE",
+            "RPC_URL",
+            "ETH_RPC_URL",
+            "zkminer_rpc_url",
+        ] {
+            assert!(is_secret_env_name(s), "{s} should be treated as secret");
+        }
+        // Must be preserved — the worker, its SDKs or a GPU runtime reads these.
+        for s in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "LD_LIBRARY_PATH",
+            "CUDA_VISIBLE_DEVICES",
+            "CUDA_DEVICE_ORDER",
+            "CUDA_CACHE_PATH",
+            "ZKMINER_CUDA_VRAM_BYTES",
+            "NVCC",
+            "TMPDIR",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "ZE_AFFINITY_MASK",
+            "ONEAPI_DEVICE_SELECTOR",
+            "SYCL_CACHE_DIR",
+            "SP1_GPU_SERVER_NAME",
+            "SP1_GROTH16_QUEUE_DIR",
+            "SP1_WORKER_NUM_CORE_WORKERS",
+            "RISC0_HOME",
+            "RISC0_PROVER",
+            "RUST_LOG",
+            "SystemRoot",
+            "HTTPS_PROXY",
+            "ZKMINER_STAKING_URL",
+        ] {
+            assert!(!is_secret_env_name(s), "{s} must be preserved");
+        }
+    }
+}
+
+/// Linux, in a worker's `pre_exec`: its real-time priority and nice limits, soft and hard, to 0, so
+/// it can take no real-time scheduling and no priority above the miner's (see the call).
+/// Async-signal-safe: two syscalls on stack memory.
+#[cfg(target_os = "linux")]
+fn no_priority_above_the_miner() -> std::io::Result<()> {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    for limit in [libc::RLIMIT_RTPRIO, libc::RLIMIT_NICE] {
+        // SAFETY: a plain syscall on a stack value.
+        if unsafe { libc::setrlimit(limit, &none) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod priority_limit_tests {
+    /// A process started with the worker's limits holds no real-time priority or nice room, hard
+    /// limits included, whatever the test runs with.
+    #[test]
+    fn a_worker_may_not_raise_its_priority() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "ulimit -Hr; ulimit -He"]);
+        // SAFETY: the closure makes two syscalls only.
+        unsafe { cmd.pre_exec(super::no_priority_above_the_miner) };
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n0\n", "{out:?}");
+    }
+}
+
+/// Windows: a worker's home is the miner's, whatever `HOME` it inherits.
+#[cfg(all(test, windows))]
+mod home_tests {
+    #[test]
+    fn a_worker_gets_the_miners_home() {
+        let home = dirs::home_dir().unwrap();
+        let inherited = [
+            ("HOME", r"D:\elsewhere"),
+            ("UserProfile", r"D:\elsewhere"),
+            ("PATH", r"C:\Windows"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        for backend in ["risc0", "sp1"] {
+            let env = super::worker_env(backend, inherited.clone(), &Default::default());
+            for var in ["HOME", "USERPROFILE"] {
+                let last = env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(var))
+                    .map(|(_, v)| std::path::PathBuf::from(v));
+                assert_eq!(last.as_ref(), Some(&home), "{backend}: {var}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod output_tests {
     use super::*;
@@ -2866,8 +4707,8 @@ mod tests {
         assert_eq!(sanitize_worker_line("café-π"), "café-π");
     }
     use super::{
-        comm_from_stat, is_secret_env_name, live_group_members, parse_stat_state_pgrp,
-        sanitize_worker_line, witness_dirs_env, worker_env,
+        comm_from_stat, live_group_members, parse_stat_state_pgrp, sanitize_worker_line,
+        witness_dirs_env, worker_env,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -2916,8 +4757,6 @@ mod tests {
             ("RISC0_GROTH16_DIR", "/opt/groth16"),
             ("SP1_GPU_SERVER_NAME", "sp1-gpu-server-hip"),
             ("SP1_WORKER_NUM_CORE_WORKERS", "2"),
-            // Not the SDK's spelling: kept (the names are case-sensitive to the SDKs).
-            ("risc0_dev_mode", "1"),
         ];
         let inherited = || {
             knobs
@@ -2967,39 +4806,9 @@ mod tests {
         assert_eq!(knobs.len(), super::REMOTE_PROVER_AND_DEV_ENV.len());
     }
 
-    #[test]
-    fn secret_env_names_are_filtered_but_operational_ones_pass() {
-        // Must be stripped from a worker's environment.
-        for s in [
-            "ZKMINER_PRIVATE_KEY",
-            "zkminer_private_key",
-            "PRIVATE_KEY",
-            "ETH_PRIVATE_KEY",
-            "SOME_SECRET_KEY",
-            "MNEMONIC",
-            "WALLET_MNEMONIC",
-            "ZKMINER_KEYSTORE_PASSWORD",
-        ] {
-            assert!(is_secret_env_name(s), "{s} should be treated as secret");
-        }
-        // Must be preserved — the worker needs these.
-        for s in [
-            "PATH",
-            "HOME",
-            "LD_LIBRARY_PATH",
-            "CUDA_VISIBLE_DEVICES",
-            "CUDA_DEVICE_ORDER",
-            "ZKMINER_CUDA_VRAM_BYTES",
-            "NVCC",
-            "TMPDIR",
-        ] {
-            assert!(!is_secret_env_name(s), "{s} must be preserved");
-        }
-    }
-
     /// A worker inherits neither a secret nor `DUMP_ELF_OUTPUT` (SP1's native executor aborts on a
-    /// guest's `DUMP_ELF` call when it is set), keeps everything else, and the dispatcher's own
-    /// values win over an inherited one.
+    /// guest's `DUMP_ELF` call when it is set), and the dispatcher's own values win over an
+    /// inherited one.
     #[test]
     fn worker_env_drops_secrets_and_guest_visible_variables() {
         let inherited = [
@@ -3034,7 +4843,7 @@ mod tests {
         use zkminer_prover_protocol::types::{WITNESS_READ_DIR_ENV, WITNESS_SEGMENT_DIR_ENV};
         let dirs = (PathBuf::from("/ret"), PathBuf::from("/seg"));
         let names = |backend| {
-            witness_dirs_env(backend, Some(&dirs))
+            witness_dirs_env(backend, true, Some(&dirs))
                 .into_iter()
                 .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
                 .collect::<Vec<_>>()
@@ -3050,8 +4859,8 @@ mod tests {
             names("sp1"),
             vec![(WITNESS_READ_DIR_ENV.to_string(), "/ret".to_string())]
         );
-        assert!(witness_dirs_env("sp1", None).is_empty());
-        assert!(witness_dirs_env("risc0", None).is_empty());
+        assert!(witness_dirs_env("sp1", true, None).is_empty());
+        assert!(witness_dirs_env("risc0", true, None).is_empty());
     }
 
     /// A throwaway `/proc`-shaped tree. Removed on drop.
@@ -3580,6 +5389,55 @@ pub(crate) fn isolate_from_console(cmd: &mut Command) {
 }
 
 #[cfg(all(test, windows))]
+mod unexited_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+    }
+
+    /// A worker that does not exit once it is ended (here one whose own handles carry no right to
+    /// end it, standing for a process a GPU driver call holds): the drop's reap gives up within its
+    /// budget rather than waiting for it, its slot starts no new worker (refused as a decline once
+    /// the wait is over) while another slot does, and its slot starts again once it is gone.
+    #[test]
+    fn a_worker_that_does_not_exit_is_not_waited_for_and_holds_its_slot() {
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let (mut child, process, job) = crate::windows_sandbox::unkillable_for_test(
+            &cmd,
+            &["/c", "ping -n 30 127.0.0.1 > nul"].map(OsStr::new),
+        );
+        assert!(child.kill().is_err(), "the stand-in could be ended");
+        let slot = format!("test-slot-{}", std::process::id());
+        let started = Instant::now();
+        assert!(!reap_or_keep(&mut child, "test", Some(&slot)));
+        let waited = started.elapsed();
+        drop(child);
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        assert!(unexited::held(&slot));
+        let refused = format!(
+            "{:#}",
+            unexited::wait_for(&slot, Duration::from_millis(500)).unwrap_err()
+        );
+        assert!(
+            refused.contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+            "{refused}"
+        );
+        assert!(unexited::wait_for(&format!("{slot}-other"), Duration::from_millis(500)).is_ok());
+        // SAFETY: a valid process handle with every right.
+        assert!(unsafe { TerminateProcess(process.as_raw_handle(), 1) } != 0);
+        unexited::wait_for(&slot, Duration::from_secs(10)).unwrap();
+        assert!(!unexited::held(&slot));
+        drop(job);
+    }
+}
+
+#[cfg(all(test, windows))]
 mod low_integrity_tests {
     use super::*;
     use crate::windows_sandbox::{TEST_LOW_ROOT, TEST_SPAWNS};
@@ -3615,5 +5473,62 @@ mod low_integrity_tests {
         let unprepared = format!("{:#}", unprepared.err().expect("started without its dirs"));
         assert!(unprepared.contains("could not be prepared"), "{unprepared}");
         assert!(spawned_after.is_empty(), "{spawned_after:?}");
+    }
+
+    /// A worker whose handshake watchdog cannot be started (as at the commit limit, where Windows
+    /// refuses new threads) is not sent its handshake at all: the spawn fails, rather than waiting
+    /// with nothing to end a worker that never answers, on the thread that starts every worker.
+    #[test]
+    fn a_handshake_without_its_watchdog_is_not_begun() {
+        let root = std::env::temp_dir().join(format!("zkminer-low-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        TEST_LOW_ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
+        let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("where.exe");
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(Some("handshake-watchdog")));
+        let refused = WorkerHandle::spawn_on_this_thread("mock", &program, &HashMap::new());
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(Some("worker-stderr")));
+        let undrained = WorkerHandle::spawn_on_this_thread("mock", &program, &HashMap::new());
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(None));
+        TEST_LOW_ROOT.with(|r| *r.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&root);
+        let refused = format!(
+            "{:#}",
+            refused.err().expect("a handshake without its watchdog")
+        );
+        assert!(refused.contains("not begun"), "{refused}");
+        // Nor one whose output nothing would read.
+        let undrained = format!(
+            "{:#}",
+            undrained
+                .err()
+                .expect("a worker without its output's reader")
+        );
+        assert!(undrained.contains("no thread to read"), "{undrained}");
+    }
+
+    /// The Medium install step is not left running when the threads that read its output and
+    /// bound its time cannot be started: it is ended, and the step fails with why (it used to panic
+    /// there, which left the installer running with no time limit).
+    #[test]
+    fn an_install_step_without_its_threads_is_ended() {
+        let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("where.exe");
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(Some("install-artifacts")));
+        let ran = install_artifacts_at_medium(
+            "mock",
+            &program,
+            &HashMap::new(),
+            Duration::from_secs(60),
+            &mut |_| {},
+        );
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(None));
+        let e = format!(
+            "{:#}",
+            ran.expect_err("an install step without its threads")
+        );
+        assert!(e.contains("no thread for its output reader"), "{e}");
     }
 }

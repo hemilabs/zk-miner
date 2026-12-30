@@ -200,6 +200,14 @@ mod execute {
             );
             std::process::exit(Failure::Sandbox.code());
         }
+        // And in the job the launcher made for it: a memory cap, and no process beside it.
+        if let Err(why) = zkminer_witness_winsandbox::in_confining_job() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "witness execute: not confined by the execute worker's job ({why}); refusing to run"
+            );
+            std::process::exit(Failure::Sandbox.code());
+        }
         // 2. The channels: `[--build] --handles LIST` after the mode argument.
         let args: Vec<String> = std::env::args_os()
             .skip(2)
@@ -637,11 +645,28 @@ mod execute {
                 return Err(Failure::Internal);
             }
         }
-        let bytes = public_values.to_vec();
-        let public_values_len = u32::try_from(bytes.len()).map_err(|_| Failure::Internal)?;
-        let public_values_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        // A run that halts cleanly may still be one no proof can carry (a raw ecall or access the
+        // AIR rejects: a commit past the digest or repeated, an address below 2^16, a jump between
+        // instructions, a hint over memory in use, a precompile input out of its field, ...). The
+        // portable executor (the only one this mode runs) notes the first such thing it saw.
+        match &report.provability {
+            sp1_sdk::Provability::Provable => {}
+            sp1_sdk::Provability::Unprovable(reason) => {
+                tracing::error!("no proof of this run can be made: {reason}");
+                return Err(Failure::Unprovable);
+            }
+            sp1_sdk::Provability::NotTracked => {
+                tracing::error!("this executor does not report whether a run can be proven");
+                return Err(Failure::Internal);
+            }
+        }
+        // Hashed where they are, and copied only when small enough to be a journal: the guest
+        // writes as many as it likes (untouched memory reads as zeros, a few gigabytes in seconds).
+        let bytes = public_values.as_slice();
+        let public_values_len = public_values_len(bytes.len());
+        let public_values_sha256: [u8; 32] = Sha256::digest(bytes).into();
         let public_values = if bytes.len() <= EXECUTE_JOURNAL_MAX_BYTES {
-            bytes
+            bytes.to_vec()
         } else {
             Vec::new()
         };
@@ -659,6 +684,14 @@ mod execute {
             sdk_version,
             worker_version,
         })
+    }
+
+    /// The length the response reports for `len` bytes of public values: past `u32::MAX` (4 GiB,
+    /// which a guest can write) it saturates there, so the miner reads the guest's outcome (a
+    /// journal over its limit, or its non-zero exit), as it would of any long journal. Answered as
+    /// this worker's own failure, it was retried eight times and never held against the guest.
+    pub(super) fn public_values_len(len: usize) -> u32 {
+        u32::try_from(len).unwrap_or(u32::MAX)
     }
 
     /// Whether an execution stopped at its instruction cap: SP1's typed error, or a wording the
@@ -798,6 +831,21 @@ mod tests {
     fn the_instruction_cap_stops_a_runaway_above_the_cost_cap() {
         assert_eq!(instruction_cap(1_000), 2_000);
         assert_eq!(instruction_cap(u64::MAX), u64::MAX);
+    }
+
+    /// 4 GiB of public values or more (a guest's choice) is reported at `u32::MAX`, a length the
+    /// miner holds against the guest (`JournalTooLarge`, or `GuestFailed` with a non-zero exit),
+    /// not as this worker's failure.
+    #[test]
+    fn public_values_past_4_gib_are_reported_at_the_most_a_length_says() {
+        assert_eq!(public_values_len(0), 0);
+        assert_eq!(public_values_len(32_768), 32_768);
+        assert_eq!(public_values_len(u32::MAX as usize), u32::MAX);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(public_values_len(u32::MAX as usize + 1), u32::MAX);
+            assert_eq!(public_values_len(usize::MAX), u32::MAX);
+        }
     }
 
     #[cfg(windows)]

@@ -293,7 +293,8 @@ pub const DEPLOYED_CHAIN_IDS: &[u64] = &[43111, 743111];
 
 /// Whether `url`'s host is a loopback address written as one (`127.0.0.0/8`, `::1`, an
 /// IPv4-mapped loopback) or `localhost`: the address every connection to it is pinned to is this
-/// host's own. A name that merely resolves to loopback today is not enough.
+/// host's own (the miner's RPC clients connect to `localhost` as `127.0.0.1`, see
+/// [`rpc_localhost_name`]). A name that merely resolves to loopback today is not enough.
 pub fn rpc_on_loopback(url: &str) -> bool {
     let Ok(u) = zkminer_netguard::Url::parse(url) else {
         return false;
@@ -310,8 +311,35 @@ pub fn rpc_on_loopback(url: &str) -> bool {
         Ok(std::net::IpAddr::V6(a)) => {
             a.is_loopback() || a.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
-        Err(_) => bare.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        Err(_) => is_localhost_name(bare),
     }
+}
+
+/// `localhost`, in any case, with or without trailing dots.
+fn is_localhost_name(host: &str) -> bool {
+    host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+}
+
+/// `url`'s host as the URL parser leaves it, when that is the name `localhost` ([`rpc_on_loopback`]
+/// takes it for this host's own). The system resolver answers it with `::1` first on Windows and on
+/// most Linux hosts, and an HTTP client tries that first: a node listening on `127.0.0.1` alone
+/// leaves `[::1]` at its port to whoever listens there. So the miner's RPC clients never resolve
+/// it: they connect to `127.0.0.1`.
+pub fn rpc_localhost_name(url: &str) -> Option<String> {
+    let u = zkminer_netguard::Url::parse(url).ok()?;
+    let host = u.host_str()?;
+    is_localhost_name(host).then(|| host.to_string())
+}
+
+/// The host of `url` when it is plain `http://` to a host other than this machine
+/// ([`rpc_on_loopback`]): anyone on the network path can read what is sent there (the URL's own
+/// key included) and answer in the endpoint's place. `None` for `https://`, for a loopback host,
+/// and for what is not an http URL at all. The host only: the rest of the URL may be a secret.
+pub fn rpc_plain_http_host(url: &str) -> Option<String> {
+    let parsed = zkminer_netguard::Url::parse(url).ok()?;
+    (parsed.scheme() == "http" && !rpc_on_loopback(url))
+        .then(|| url_host(url))
+        .flatten()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,6 +353,11 @@ pub struct ChainConfig {
     /// Legacy gas price in gwei applied to all miner txs. Some chains have a tiny
     /// base fee where the default EIP-1559 filler under-prices txs and they stall;
     /// set e.g. 1.0 to force 1 gwei. None = use the provider's automatic pricing.
+    /// It is every transaction's first tip; from about 0.7 x `fee_ceiling_gwei` up it leaves a
+    /// fulfil (which bids at most 0.79 x the ceiling) no step, from about 0.89 x it claims and
+    /// releases have none either (an unmined claim is given up after its first rung), and at or
+    /// above the ceiling it raises the ceiling to itself, so a fulfil goes at 0.79 x the price
+    /// (said at start and by `doctor`).
     #[serde(default)]
     pub gas_price_gwei: Option<f64>,
     /// How many blocks back to scan on startup for jobs this miner locked but
@@ -347,17 +380,26 @@ pub struct ChainConfig {
     /// (`4.6M + callbackGasLimit + 250k + 16 x calldata + 8 x journal + 500k`, ~5.6M for a 1 KB
     /// adapter job): the router refuses to start verifying below `4.6M + callbackGasLimit` and
     /// reverts `InsufficientGasForFullSettlement()`. 5,000,000 is TOO LOW. None = built-in default
-    /// (10,000,000, above every valid job's formula).
+    /// (10,000,000, above every valid job's formula). At most 30,000,000 (the chain's block gas
+    /// limit): a larger value is refused at start, since no block could hold a fulfil sent with it.
     #[serde(default)]
     pub fulfill_gas_limit: Option<u64>,
-    /// Key-wide ceiling (gwei) for the fulfil and release fee ladders (handoff §10): an unmined
-    /// fulfil is re-published at the same nonce with both fees raised >= 12.5%, its tip up to this
-    /// ceiling or to 8 x the nonce's first max fee where that is higher (its max fee only to what
-    /// the node admits).
+    /// Key-wide fee ceiling (gwei, handoff §10): the most priority fee (tip) per gas any
+    /// transaction this key signs carries: claims, fulfils, releases, the nonce-recovery
+    /// self-transfers, staking and exits. Nothing the RPC endpoint reports (a base fee, a suggested
+    /// tip, a balance) raises it. An unmined transaction is re-sent at the same nonce with both
+    /// fees raised >= 12.5%, its tip up to this ceiling and no further; a fulfil stops two such
+    /// steps below it (about 79% of it), so the release that replaces a stuck fulfil can always
+    /// out-bid it. The max fee still follows the chain's base fee (`2 x base fee + tip`), up to
+    /// what the node admits for the key's balance.
     /// Size it from what the cheapest lock this key takes is worth: `(price + lockedCollateral) x
     /// ETH-per-HEMI / ~643k gas` (about 3.6-4.7 gwei for 15-50 HEMI jobs at 50,000 HEMI/ETH). A low
-    /// ceiling makes holding our fulfil out of blocks cheap; fund the key for `fulfil gas limit x
-    /// ceiling` per pending fulfil. None = built-in default (4 gwei).
+    /// ceiling makes holding our fulfil out of blocks cheap, and while the going tip is above it (a
+    /// fee spike) this key's transactions wait: a lock whose fulfil and release both wait past its
+    /// deadline is slashed. To have the miner bid higher in a spike, raise it, and fund the key
+    /// for `fulfil gas limit x ceiling` per pending fulfil. At least 0.02 (twice the 0.01-gwei tip
+    /// every transaction carries). None = built-in default (4 gwei). A fixed `gas_price_gwei`
+    /// above it raises it to that price.
     #[serde(default)]
     pub fee_ceiling_gwei: Option<f64>,
     /// First block of every HemiProve log scan (job discovery, lock recovery, descriptor
@@ -370,9 +412,17 @@ pub struct ChainConfig {
     /// reverts `JournalMismatch` after the lock, so such a job is claimed only when the journal its
     /// (program, input) measured satisfies the binding, and the proof's journal is checked again
     /// before the fulfil. None = built-in default (TRUE). `false` claims only NONE jobs assigned to
-    /// this prover.
+    /// this prover, and of those only the ones from `assigned_job_callers`.
     #[serde(default)]
     pub claim_predicate_jobs: Option<bool>,
+    /// The submitters whose unbound (NONE) jobs assigned to this prover are claimed while
+    /// `claim_predicate_jobs` is `false`. A NONE job names its one prover, anyone can name any
+    /// prover, and only the prover named can ever lock the job: without a list, a prover that
+    /// turned journal-bound jobs off would still work for whoever names it. Empty (the default):
+    /// none of them is claimed. Not read while `claim_predicate_jobs` is on, where a job assigned
+    /// to this prover is claimed on its merits like any other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assigned_job_callers: Vec<alloy_primitives::Address>,
     /// Ceiling on JSON-RPC requests per second to `rpc_url`, so a burst cannot trip the endpoint's
     /// per-IP rate limit. None = built-in default: 4, or 1 for `run --watch-only`, which shares the
     /// limit with any miner on the same host and IP.
@@ -381,6 +431,20 @@ pub struct ChainConfig {
     /// Share of the chain limiter that pre-claim reads may use (witness plan §17.6). None = 0.25.
     #[serde(default)]
     pub preclaim_read_share: Option<f64>,
+    /// Windows, for an `rpc_url` (or `[artifacts] rpc_url`) on this machine: the accounts, besides
+    /// the miner's own and SYSTEM, LOCAL SERVICE and NETWORK SERVICE, whose process may be the one
+    /// listening there. Before each request the miner looks up the process listening at the
+    /// endpoint and sends nothing to one of another account, at Low integrity, or of its own
+    /// workers (`PAGE: RPC-LISTENER-UNTRUSTED`). Account names as Windows writes them
+    /// (`NT SERVICE\geth`, `MYPC\node`; in TOML `'NT SERVICE\geth'`) or SIDs; `"*"` for any
+    /// account. A listener that is a running service's process is judged as the account the
+    /// service manager starts it as (a LocalSystem, LocalService or NetworkService service needs no
+    /// entry). Windows does not show a standard account another account's processes: naming any
+    /// account here also trusts any other listener whose account the miner cannot read, which may
+    /// then be any account's. Empty (the default): only the four above, and such a listener is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rpc_listener_accounts: Vec<String>,
     /// Keys of `[chain]` no field reads: see [`ZkMinerConfig::key_issues`].
     #[serde(flatten, skip_serializing)]
     pub unknown: BTreeMap<String, toml::Value>,
@@ -408,8 +472,10 @@ impl Default for ChainConfig {
             fee_ceiling_gwei: None,
             scan_from_block: None,
             claim_predicate_jobs: None,
+            assigned_job_callers: Vec::new(),
             max_requests_per_sec: None,
             preclaim_read_share: None,
+            rpc_listener_accounts: Vec::new(),
             unknown: BTreeMap::new(),
         }
     }
@@ -506,6 +572,14 @@ pub struct WalletConfig {
     /// Path to plaintext key file (when key_source = "file")
     #[serde(default)]
     pub key_file_path: Option<String>,
+    /// The variable `zkminer init --import-env-key` copied the key from into the key file. Copies
+    /// of it outlive the move (a `setx` copy in the registry, a service's environment), so the
+    /// miner keeps looking for them by this name, as by `key_env_var`'s, whatever the key source:
+    /// on Windows a copy Low-integrity workers could read keeps them from starting until it is
+    /// deleted. Unset in a config `init` did not import into (`key_env_var` and the default name
+    /// are looked for all the same).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_key_env_var: Option<String>,
     /// Keys of `[wallet]` no field reads: see [`ZkMinerConfig::key_issues`].
     #[serde(flatten, skip_serializing)]
     pub unknown: BTreeMap<String, toml::Value>,
@@ -526,6 +600,7 @@ impl Default for WalletConfig {
             key_env_var: default_key_env_var(),
             keystore_path: None,
             key_file_path: None,
+            imported_key_env_var: None,
             unknown: BTreeMap::new(),
         }
     }
@@ -542,21 +617,31 @@ pub struct ProverConfig {
     /// exactly: one job per GPU, claimed only when that GPU is idle.
     ///
     /// This does NOT override deadline safety. A queued job is admitted only if it can finish
-    /// from the start time it would actually get — `max_concurrent_proofs` still caps how many
-    /// proofs run at once, and collateral still gates every claim. Raising it past a few
-    /// minutes mostly locks more collateral for little gain, since the idle window it removes
-    /// is bounded by the claim round-trip.
+    /// from the start time it would actually get, with `deadline_safety_margin` over the whole
+    /// of it: the work queued ahead of it on its GPU as well as its own proof (both are
+    /// estimates, and a GPU that runs slow is slow on both). A GPU still proving a job that has
+    /// run past even that margin takes no more queued work until that proof ends; a job waiting
+    /// for its turn or a retry holds no GPU. `max_concurrent_proofs` still caps how many proofs
+    /// run at once, and collateral still gates every claim. Raising it past a few minutes mostly
+    /// locks more collateral for little gain, since the idle window it removes is bounded by the
+    /// claim round-trip.
     #[serde(default)]
     pub queue_horizon_secs: u64,
     /// Minimum acceptable profit rate in HEMI/day.
     /// A proof taking T hours must net at least (threshold × T/24) HEMI after electricity costs.
+    /// A finite number (`nan` and `inf` are refused when the miner starts); a negative one claims
+    /// whatever covers its costs.
     #[serde(default = "default_min_profit")]
     pub min_profit_threshold: f64,
     /// Multiplier for estimated proving time to set safety margin before deadline: at least 1 (no
-    /// margin) and at most 100.
+    /// margin) and at most 100. A job that would first wait for other work (look-ahead's queue,
+    /// `queue_horizon_secs`, or a backend that proves fewer jobs at once here than there are
+    /// GPUs) is claimed only if this multiple of the wait and its own proof together fits its
+    /// window.
     #[serde(default = "default_deadline_safety")]
     pub deadline_safety_margin: f64,
-    /// Electricity cost in USD/kWh for cost modeling.
+    /// Electricity cost in USD/kWh for cost modeling. Zero or more, and finite: anything else
+    /// (`nan` and `inf` included) is refused when the miner starts.
     #[serde(default = "default_electricity_cost")]
     pub electricity_cost_kwh: f64,
     /// Base system power overhead in watts (motherboard, fans, drives, PSU losses) —
@@ -567,13 +652,15 @@ pub struct ProverConfig {
     /// until then: the production path passed this value into `CostParams` as the whole
     /// machine's draw, so a two-GPU box costed its electricity at 75 W against ~872 W
     /// measured at the wall. Raise it if your board/drives/PSU losses exceed ~75 W; do NOT
-    /// raise it to cover the GPUs.
+    /// raise it to cover the GPUs. Zero or more, and finite: anything else is refused when the
+    /// miner starts.
     #[serde(default = "default_system_watts")]
     pub system_power_watts: f64,
     /// Token price in USD for profitability calculation.
     #[serde(default = "default_token_price")]
     pub token_price_usd: f64,
-    /// Estimated gas cost in USD for claim + fulfill transactions.
+    /// Estimated gas cost in USD for claim + fulfill transactions. Zero or more, and finite:
+    /// anything else is refused when the miner starts.
     #[serde(default = "default_gas_cost")]
     pub gas_cost_usd: f64,
     /// Maximum time (seconds) for a single proof. Worker is killed after this.
@@ -640,6 +727,22 @@ pub struct ProverConfig {
     /// locked. Never under the deployment's per-job minimum, so a small stake still holds one job.
     #[serde(default = "default_max_locked_stake_fraction")]
     pub max_locked_stake_fraction: f64,
+    /// The most of the total stake that this miner's own release penalties may come to in any 24
+    /// hours, from 0 up to 1 (default 0.1: a tenth). Every penalised release counts (a proof that
+    /// failed after the claim, a lack of GPU or host memory, a stage after the proof, a crash loop,
+    /// a stop that releases); at the budget no new job is claimed until the penalties of the last
+    /// 24 hours fall under it again, or until `zkminer resume-claims`. Locks already held are still
+    /// proven, fulfilled or released. A requester can make proofs fail after the claim, each such
+    /// release costing up to 2.5% of the stake at the default collateral caps; this bounds what that
+    /// costs in a day. `0` stops claiming at the first penalised release; `1` sets no bound.
+    #[serde(default = "default_daily_penalty_budget_fraction")]
+    pub daily_penalty_budget_fraction: f64,
+    /// After the daily penalty budget was reached on this many days in a row (UTC days), claiming
+    /// stops until `zkminer resume-claims` instead of lifting by itself (default 3; 0: never, the
+    /// budget then only bounds each day). A requester that forces releases every day otherwise takes
+    /// the budget every day from an unattended miner.
+    #[serde(default = "default_penalty_budget_days_before_stop")]
+    pub penalty_budget_days_before_stop: u32,
     /// Decline jobs whose program the ProgramRegistry marks other than Active (Deprecated or
     /// Revoked: its author pulled it). Default false: such jobs are proven, with a WARN, since the
     /// registry's status numbering is not in its ABI and a wrong reading would refuse Active
@@ -680,6 +783,14 @@ pub struct ProverConfig {
 
 fn default_max_locked_stake_fraction() -> f64 {
     0.5
+}
+
+fn default_daily_penalty_budget_fraction() -> f64 {
+    0.1
+}
+
+fn default_penalty_budget_days_before_stop() -> u32 {
+    3
 }
 
 fn default_status_line_secs() -> u64 {
@@ -795,6 +906,8 @@ impl Default for ProverConfig {
             skip_benchmark_gate: default_skip_benchmark_gate(),
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
+            daily_penalty_budget_fraction: default_daily_penalty_budget_fraction(),
+            penalty_budget_days_before_stop: default_penalty_budget_days_before_stop(),
             refuse_nonactive_programs: false,
             status_line_secs: default_status_line_secs(),
             devices: Vec::new(),
@@ -804,6 +917,68 @@ impl Default for ProverConfig {
             unknown: BTreeMap::new(),
         }
     }
+}
+
+/// A config file that could not be read just now (not there when named with `--config`, or an
+/// error reading it other than its bytes not being text): unlike a file that reads and is refused,
+/// it may read well a moment later. Found with `downcast_ref` on the error
+/// [`ZkMinerConfig::read_text`] and [`ZkMinerConfig::load_for`] return.
+#[derive(Debug)]
+pub struct ConfigUnreadable(pub String);
+
+impl std::fmt::Display for ConfigUnreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigUnreadable {}
+
+/// The text of the config file at `path`: a read error is [`ConfigUnreadable`], bytes that are not
+/// UTF-8 (a file saved as UTF-16) a plain error.
+fn read_config_text(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        let msg = format!("Failed to read config from {}: {e}", path.display());
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            anyhow::anyhow!(msg)
+        } else {
+            anyhow::Error::new(ConfigUnreadable(msg))
+        }
+    })
+}
+
+/// The tables serde refuses unknown keys in (`deny_unknown_fields`), by their path from the top
+/// level, with the keys each reads.
+fn closed_tables() -> Vec<(Vec<&'static str>, Vec<&'static str>)> {
+    vec![
+        (vec!["artifacts"], struct_fields::<ArtifactsConfig>()),
+        (vec!["dev"], struct_fields::<DevConfig>()),
+        (vec!["egress"], struct_fields::<EgressConfig>()),
+        (
+            vec!["witness"],
+            struct_fields::<crate::witness::WitnessConfig>(),
+        ),
+        (
+            vec!["witness", "builder_clamps"],
+            struct_fields::<crate::witness::BuilderClamps>(),
+        ),
+        (
+            vec!["witness", "probation_clamps"],
+            struct_fields::<crate::witness::ProbationClamps>(),
+        ),
+        (
+            vec!["witness", "unit_prices"],
+            struct_fields::<crate::witness::UnitPrices>(),
+        ),
+        (
+            vec!["retention"],
+            struct_fields::<crate::witness::RetentionConfig>(),
+        ),
+        (
+            vec!["broker"],
+            struct_fields::<crate::witness::BrokerSection>(),
+        ),
+    ]
 }
 
 /// How strictly a command reads the config: see [`ZkMinerConfig::load_for`].
@@ -863,8 +1038,10 @@ const CHAIN_KEYS: &[&str] = &[
     "fee_ceiling_gwei",
     "scan_from_block",
     "claim_predicate_jobs",
+    "assigned_job_callers",
     "max_requests_per_sec",
     "preclaim_read_share",
+    "rpc_listener_accounts",
 ];
 
 /// `[contracts]`'s keys.
@@ -882,6 +1059,7 @@ const WALLET_KEYS: &[&str] = &[
     "key_env_var",
     "keystore_path",
     "key_file_path",
+    "imported_key_env_var",
 ];
 
 /// `[prover]`'s own keys (the `pq_*` ones come from [`crate::pq::PqConfig`]).
@@ -903,6 +1081,8 @@ const PROVER_KEYS: &[&str] = &[
     "skip_benchmark_gate",
     "sp1_metal",
     "max_locked_stake_fraction",
+    "daily_penalty_budget_fraction",
+    "penalty_budget_days_before_stop",
     "refuse_nonactive_programs",
     "status_line_secs",
     "devices",
@@ -1060,6 +1240,117 @@ impl std::fmt::Display for KeyIssue {
     }
 }
 
+/// A TOML parser's message (`toml::de::Error::message`) with what it quotes of the file left out
+/// where that could be a secret: a quoted run (`"…"`, `` `…` ``) longer than 16 characters
+/// or with a blank in it, any run of 32 or more hex digits, and everything past 300 characters. The
+/// parser quotes values (`invalid type: string "…", expected …`), and a value may be a pasted key
+/// or a mnemonic; what it quotes of its grammar (`` `=` ``) and short names stays.
+pub fn redacted_parse_message(message: &str) -> String {
+    let mut out = String::new();
+    let mut rest = message;
+    while let Some(at) = rest.find(['"', '`']) {
+        out.push_str(&rest[..at]);
+        let quote = rest[at..].chars().next().unwrap_or('"');
+        let inner_start = at + quote.len_utf8();
+        let Some(len) = rest[inner_start..].find(quote) else {
+            // An unclosed quote: nothing after it is kept.
+            out.push(quote);
+            out.push_str("(not shown)");
+            rest = "";
+            break;
+        };
+        let inner = &rest[inner_start..inner_start + len];
+        out.push(quote);
+        if inner.chars().count() > 16 || inner.chars().any(char::is_whitespace) {
+            out.push_str("(not shown)");
+        } else {
+            out.push_str(inner);
+        }
+        out.push(quote);
+        rest = &rest[inner_start + len + quote.len_utf8()..];
+    }
+    out.push_str(rest);
+    let mut redacted = String::new();
+    let mut hex = String::new();
+    for c in out.chars().chain(['\0']) {
+        if c.is_ascii_hexdigit() {
+            hex.push(c);
+            continue;
+        }
+        if hex.len() >= 32 {
+            redacted.push_str("(hex not shown)");
+        } else {
+            redacted.push_str(&hex);
+        }
+        hex.clear();
+        if c != '\0' {
+            redacted.push(c);
+        }
+    }
+    if redacted.chars().count() > 300 {
+        redacted = redacted.chars().take(300).collect::<String>() + "…";
+    }
+    redacted
+}
+
+/// Whether `text` reads as a TOML table or key name (what [`parse_error`] may name of a line):
+/// short, of the characters names are written with, and no run of hex digits a key would be.
+fn reads_as_name(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '"' | ' '))
+        && redacted_parse_message(text) == text
+}
+
+/// The error of the config file `path` (its text `content`) that does not parse (`error`), without
+/// any of its text: the file, the line and column, the table and the key the line sets when those
+/// read as names, and the parser's message with what it quotes left out
+/// ([`redacted_parse_message`]). The parser's own report quotes the line under a caret, and a
+/// private key pasted into the config (unquoted, or on a line of its own) was printed by every
+/// command that loads it and kept in a service's log.
+fn parse_error(path: &Path, content: &str, error: &toml::de::Error) -> anyhow::Error {
+    let at = error.span().map_or(0, |s| s.start).min(content.len());
+    let at = (0..=at)
+        .rev()
+        .find(|&i| content.is_char_boundary(i))
+        .unwrap_or(0);
+    let before = &content[..at];
+    let line_no = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(1, |l| l.chars().count() + 1);
+    let line = content.lines().nth(line_no - 1).unwrap_or("");
+    let table = content
+        .lines()
+        .take(line_no)
+        .filter_map(|l| {
+            let l = l.trim();
+            l.strip_prefix('[')
+                .and_then(|l| l.strip_suffix(']'))
+                .map(|t| t.trim_matches(['[', ']']).trim())
+        })
+        .last()
+        .filter(|t| reads_as_name(t));
+    let key = line
+        .split_once('=')
+        .map(|(k, _)| k.trim())
+        .filter(|k| !k.starts_with('[') && reads_as_name(k));
+    let place = match (table, key) {
+        (Some(t), Some(k)) => format!(" (in [{t}], the value of {k})"),
+        (Some(t), None) => format!(" (in [{t}])"),
+        (None, Some(k)) => format!(" (the value of {k})"),
+        (None, None) => String::new(),
+    };
+    anyhow::anyhow!(
+        "Failed to parse config from {}: line {line_no}, column {column}{place}: {}. The line is \
+         not shown, as it may hold a secret: open the file to see it",
+        path.display(),
+        redacted_parse_message(error.message()).trim_end_matches('\n')
+    )
+}
+
 impl ZkMinerConfig {
     /// Returns the default config directory: `~/.zkminer/`
     pub fn default_dir() -> PathBuf {
@@ -1093,12 +1384,12 @@ impl ZkMinerConfig {
 
         if !path.exists() {
             if explicit {
-                anyhow::bail!(
+                return Err(anyhow::Error::new(ConfigUnreadable(format!(
                     "no config at {} (given with --config); check the path, or create one there \
                      with `zkminer -c {} init`",
                     path.display(),
                     path.display()
-                );
+                ))));
             }
             if usage == ConfigUse::Chain {
                 anyhow::bail!("no config at {}; run `zkminer init`", path.display());
@@ -1112,11 +1403,39 @@ impl ZkMinerConfig {
             return Ok(Self::default());
         }
 
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read config from {}", path.display()))?;
+        let content = read_config_text(&path)?;
+        Self::from_text(&content, path, usage)
+    }
 
-        let mut config: Self = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config from {}", path.display()))?;
+    /// The config file `path` (`None`: the default) as text, read once, for a caller that keeps
+    /// the bytes it checked ([`Self::from_text`]). `Ok(None)`: no default file, where `usage`
+    /// takes the defaults. A file that is not there when named with `--config`, or that cannot be
+    /// read just now, is a [`ConfigUnreadable`] error: it may be there and readable a moment later
+    /// (a drive or share not mounted yet at boot, a file held without read sharing).
+    pub fn read_text(path: Option<&Path>, usage: ConfigUse) -> Result<Option<(PathBuf, String)>> {
+        let explicit = path.is_some();
+        let path = path.map(PathBuf::from).unwrap_or_else(Self::default_path);
+        if !path.exists() {
+            if explicit {
+                return Err(anyhow::Error::new(ConfigUnreadable(format!(
+                    "no config at {} (given with --config); check the path, or create one there \
+                     with `zkminer -c {} init`",
+                    path.display(),
+                    path.display()
+                ))));
+            }
+            if usage == ConfigUse::Chain {
+                anyhow::bail!("no config at {}; run `zkminer init`", path.display());
+            }
+            return Ok(None);
+        }
+        Ok(Some((path.clone(), read_config_text(&path)?)))
+    }
+
+    /// The config in `content`, read from `path`, as [`Self::load_for`] takes it.
+    pub fn from_text(content: &str, path: PathBuf, usage: ConfigUse) -> Result<Self> {
+        let mut config: Self =
+            toml::from_str(content).map_err(|e| parse_error(&path, content, &e))?;
         config.source = Some(path);
         config.fill_builtin_contracts();
         if usage != ConfigUse::Quiet {
@@ -1126,6 +1445,54 @@ impl ZkMinerConfig {
             ))?;
         }
         Ok(config)
+    }
+
+    /// The config in `content` as [`ConfigUse::Chain`] reads it, but with the keys this build
+    /// does not read left out instead of refused, and their dotted names (`prover.some_key`,
+    /// `egress.other`). For a start that holds locks: a key a later release added (a rollback)
+    /// must not leave them undriven. A value this build cannot read in a key it knows is still
+    /// an error. Retired keys WARN as always and are not listed.
+    pub fn from_text_ignoring_unknown(content: &str, path: PathBuf) -> Result<(Self, Vec<String>)> {
+        let mut table: toml::Table = toml::from_str(content)
+            .with_context(|| format!("Failed to parse config from {}", path.display()))?;
+        let mut ignored = Vec::new();
+        for (at, fields) in closed_tables() {
+            let mut node = Some(&mut table);
+            for part in &at {
+                node = node
+                    .and_then(|t| t.get_mut(*part))
+                    .and_then(|v| v.as_table_mut());
+            }
+            let Some(t) = node else { continue };
+            let unknown: Vec<String> = t
+                .keys()
+                .filter(|k| !fields.contains(&k.as_str()))
+                .cloned()
+                .collect();
+            for k in unknown {
+                t.remove(&k);
+                ignored.push(format!("{}.{k}", at.join(".")));
+            }
+        }
+        let mut config: Self = toml::Value::Table(table)
+            .try_into()
+            .with_context(|| format!("Failed to parse config from {}", path.display()))?;
+        config.source = Some(path);
+        config.fill_builtin_contracts();
+        let src = config.source_display();
+        for i in config.key_issues() {
+            if i.retired.is_some() {
+                tracing::warn!("{src}: {i}");
+            } else {
+                ignored.push(i.path.clone());
+            }
+        }
+        config.unknown.clear();
+        config.chain.unknown.clear();
+        config.contracts.unknown.clear();
+        config.wallet.unknown.clear();
+        config.prover.unknown.clear();
+        Ok((config, ignored))
     }
 
     /// Fill an empty `[contracts]` from the chain's built-in deployment ([`builtin_contracts`]), so
@@ -1296,7 +1663,8 @@ impl ZkMinerConfig {
 
     /// `zkminer init --force`: carry the tuning `old` had onto this config, freshly written for a
     /// network. Kept: `[prover]`, `[chain]`'s tuning keys, the witness, retention, broker, egress
-    /// and artifacts tables, and — when the chain id is unchanged — `[chain]` rpc_url and ws_url.
+    /// and artifacts tables, and — when the chain id is unchanged — `[chain]` rpc_url, ws_url and
+    /// rpc_listener_accounts (who may answer at that url).
     /// Not kept: `[contracts]` and `scan_from_block` (the network's), `[dev]`, and an old release's
     /// default that `init` used to write (the 600 s timeouts). Returns the keys kept that differ
     /// from this config's, as `[table] key`, for the operator.
@@ -1315,6 +1683,7 @@ impl ZkMinerConfig {
         if c.chain_id == o.chain_id {
             c.rpc_url = o.rpc_url.clone();
             c.ws_url = o.ws_url.clone();
+            c.rpc_listener_accounts = o.rpc_listener_accounts.clone();
         }
         c.gas_price_gwei = o.gas_price_gwei;
         c.recovery_lookback_blocks = o.recovery_lookback_blocks;
@@ -1323,6 +1692,7 @@ impl ZkMinerConfig {
         c.fulfill_gas_limit = o.fulfill_gas_limit;
         c.fee_ceiling_gwei = o.fee_ceiling_gwei;
         c.claim_predicate_jobs = o.claim_predicate_jobs;
+        c.assigned_job_callers = o.assigned_job_callers.clone();
         c.max_requests_per_sec = o.max_requests_per_sec;
         c.preclaim_read_share = o.preclaim_read_share;
         self.witness = old.witness.clone();
@@ -1357,12 +1727,35 @@ impl ZkMinerConfig {
     fn write_file(&self, path: Option<&Path>, content: &str) -> Result<()> {
         let path = path.map(PathBuf::from).unwrap_or_else(Self::default_path);
 
+        // Made private from birth on Windows, where a folder made below a volume's root would let
+        // every authenticated user rename it away and put a config of their own in its place.
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
+            crate::wallet::create_private_dirs(parent).with_context(|| {
                 format!("Failed to create config directory {}", parent.display())
             })?;
         }
 
+        // Windows: written private and labelled unreadable to Low-integrity processes from its
+        // creation (`wallet::create_private`, as the key file is): its RPC URLs may carry a
+        // provider's key, and the miner's workers run at Low. A new file renamed over the old one,
+        // so a write that fails leaves the old config as it was.
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            let mut tmp = path.as_os_str().to_owned();
+            tmp.push(format!(".{}.tmp", std::process::id()));
+            let tmp = PathBuf::from(tmp);
+            let _ = std::fs::remove_file(&tmp);
+            let written = crate::wallet::create_private(&tmp)
+                .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|()| f.sync_all()))
+                .and_then(|()| std::fs::rename(&tmp, &path));
+            if let Err(e) = written {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e)
+                    .with_context(|| format!("Failed to write config to {}", path.display()));
+            }
+        }
+        #[cfg(not(windows))]
         std::fs::write(&path, content)
             .with_context(|| format!("Failed to write config to {}", path.display()))?;
 
@@ -1606,10 +1999,28 @@ impl ZkMinerConfig {
         })
     }
 
+    /// The most `[chain] fulfill_gas_limit` may be: Hemi's block gas limit. A fulfil sent with
+    /// more could be in no block.
+    pub const MAX_FULFILL_GAS_LIMIT: u64 = 30_000_000;
+
     /// Validate that required fields are set for production use.
     pub fn validate_for_chain(&self) -> Result<()> {
         // First, so no other error can hide it.
         self.validate_network()?;
+        // A floor for the fulfil's gas limit (every fulfil is sent with at least what its job
+        // needs), so only a value too HIGH can hurt: above the block gas limit no block can hold
+        // the fulfil, and every job claimed would end in a release at its penalty.
+        if let Some(g) = self.chain.fulfill_gas_limit {
+            let max = Self::MAX_FULFILL_GAS_LIMIT;
+            if g > max {
+                anyhow::bail!(
+                    "chain.fulfill_gas_limit is {g}, above {max} (the chain's block gas limit): no \
+                     block could hold a fulfil sent with it, so every job claimed would be \
+                     released at its penalty. It is only a floor (every fulfil is sent with at \
+                     least what its job needs): omit it to use the default (10,000,000)"
+                );
+            }
+        }
         // `gas_price_gwei` reaches the client as `(g * 1e9).round() as u128`, which saturates
         // a negative or NaN to 0 — and `base_fees` short-circuits `Some(0)` to `(0, 0)` BEFORE
         // the floor. Every escalation path is gated on `base_max_fee > 0`, so a zero
@@ -1632,10 +2043,13 @@ impl ZkMinerConfig {
             }
         }
         if let Some(c) = self.chain.fee_ceiling_gwei {
-            if !c.is_finite() || !(0.01..=10_000.0).contains(&c) {
+            // A hard limit on every tip: it needs room above the 0.01-gwei tip every transaction
+            // carries, for a fulfil's release to out-bid it inside the ceiling.
+            if !c.is_finite() || !(0.02..=10_000.0).contains(&c) {
                 anyhow::bail!(
-                    "chain.fee_ceiling_gwei must be between 0.01 and 10000 gwei (got {c}); omit it \
-                     for the built-in default"
+                    "chain.fee_ceiling_gwei must be between 0.02 and 10000 gwei (got {c}): it is \
+                     the most tip any transaction of the key carries, and each carries at least \
+                     0.01 gwei; omit it for the built-in default (4)"
                 );
             }
         }
@@ -1644,6 +2058,14 @@ impl ZkMinerConfig {
             anyhow::bail!(
                 "prover.max_locked_stake_fraction must be more than 0 and at most 1 (got {f}): the \
                  share of the stake every lock held at once may come to; omit it for the default 0.5"
+            );
+        }
+        let b = self.prover.daily_penalty_budget_fraction;
+        if !(b.is_finite() && (0.0..=1.0).contains(&b)) {
+            anyhow::bail!(
+                "prover.daily_penalty_budget_fraction must be from 0 to 1 (got {b}): the share of the \
+                 stake this miner's release penalties may come to in 24 hours before it stops \
+                 claiming; omit it for the default 0.1"
             );
         }
         self.prover.pq.validate()?;
@@ -1656,6 +2078,36 @@ impl ZkMinerConfig {
                 "prover.deadline_safety_margin must be from 1 to 100 (got {m}): the factor a proof's \
                  estimated time is multiplied by against its deadline; omit it for the default 1.5"
             );
+        }
+        // What the profit check is made of. TOML reads `nan` and `inf` as floats, and a cost or a
+        // threshold that is not a number makes every comparison with it false: the check then
+        // passed every job whose reward covered its on-chain cost, whatever power it burned. A
+        // negative cost would count as income. (A negative threshold is a choice: claim whatever
+        // covers its costs.)
+        for (key, value, is_cost) in [
+            (
+                "min_profit_threshold",
+                self.prover.min_profit_threshold,
+                false,
+            ),
+            (
+                "electricity_cost_kwh",
+                self.prover.electricity_cost_kwh,
+                true,
+            ),
+            ("system_power_watts", self.prover.system_power_watts, true),
+            ("gas_cost_usd", self.prover.gas_cost_usd, true),
+        ] {
+            if !value.is_finite() {
+                anyhow::bail!(
+                    "prover.{key} must be a finite number (got {value}): the miner cannot weigh a                      job's profit with it. Set a number, or omit the key for the default"
+                );
+            }
+            if is_cost && value < 0.0 {
+                anyhow::bail!(
+                    "prover.{key} must not be negative (got {value}): a negative cost would count                      as income when a job's profit is weighed. Set 0 or more, or omit the key for                      the default"
+                );
+            }
         }
         if self.contracts.hemi_prove.is_empty() {
             anyhow::bail!(
@@ -1678,11 +2130,157 @@ impl ZkMinerConfig {
         // to the detected proving-GPU count); any positive value pins it explicitly.
         Ok(())
     }
+
+    /// For a run that drives the locks it holds and claims nothing (`zkminer run` with locks on
+    /// record and a config this build refuses): the refusals of [`Self::validate_for_chain`] this
+    /// release added that only bound what is sent or price new claims, set to what this build
+    /// accepts. `fulfill_gas_limit` above the cap is the cap (it is only a floor), a fee ceiling
+    /// outside its range is its nearest bound (or, not a number, the default), and a profit
+    /// threshold or cost that is not a number, or a negative cost, is its default (they only weigh
+    /// new claims). One line per value changed, for the page; nothing else is touched, so a config
+    /// refused for anything else is still refused.
+    pub fn clamp_for_held_locks(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        if let Some(g) = self.chain.fulfill_gas_limit {
+            let max = Self::MAX_FULFILL_GAS_LIMIT;
+            if g > max {
+                self.chain.fulfill_gas_limit = Some(max);
+                changed.push(format!("chain.fulfill_gas_limit {g} -> {max}"));
+            }
+        }
+        if let Some(c) = self.chain.fee_ceiling_gwei {
+            if !c.is_finite() || !(0.02..=10_000.0).contains(&c) {
+                let to = c.is_finite().then(|| c.clamp(0.02, 10_000.0));
+                self.chain.fee_ceiling_gwei = to;
+                changed.push(match to {
+                    Some(to) => format!("chain.fee_ceiling_gwei {c} -> {to}"),
+                    None => format!("chain.fee_ceiling_gwei {c} -> the default"),
+                });
+            }
+        }
+        let defaults = ProverConfig::default();
+        for (key, value, default, is_cost) in [
+            (
+                "min_profit_threshold",
+                &mut self.prover.min_profit_threshold,
+                defaults.min_profit_threshold,
+                false,
+            ),
+            (
+                "electricity_cost_kwh",
+                &mut self.prover.electricity_cost_kwh,
+                defaults.electricity_cost_kwh,
+                true,
+            ),
+            (
+                "system_power_watts",
+                &mut self.prover.system_power_watts,
+                defaults.system_power_watts,
+                true,
+            ),
+            (
+                "gas_cost_usd",
+                &mut self.prover.gas_cost_usd,
+                defaults.gas_cost_usd,
+                true,
+            ),
+        ] {
+            if !value.is_finite() || (is_cost && *value < 0.0) {
+                changed.push(format!("prover.{key} {value} -> {default}"));
+                *value = default;
+            }
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+
+    /// A plain-http chain endpoint on another host is named, by its host alone (the URL may carry
+    /// a key); https, this machine and what is no http URL are not.
+    #[test]
+    fn a_plain_http_rpc_url_to_another_host_is_named() {
+        assert_eq!(
+            rpc_plain_http_host("http://rpc.example.com/v1/SECRETKEY").as_deref(),
+            Some("rpc.example.com")
+        );
+        assert_eq!(
+            rpc_plain_http_host("HTTP://10.0.0.5:8545").as_deref(),
+            Some("10.0.0.5")
+        );
+        for fine in [
+            "https://rpc.example.com/v1/KEY",
+            "http://127.0.0.1:8545",
+            "http://localhost:8545",
+            "http://[::1]:8545",
+            "ws://rpc.example.com",
+            "not a url",
+        ] {
+            assert_eq!(rpc_plain_http_host(fine), None, "{fine}");
+        }
+    }
+
+    /// The fee ceiling is a hard limit on every tip, so it must leave room above the 0.01-gwei
+    /// tip every transaction carries.
+    #[test]
+    fn a_fee_ceiling_under_twice_the_minimum_tip_is_refused() {
+        let refusal = |c: f64| {
+            let mut cfg = ZkMinerConfig::default();
+            cfg.chain.fee_ceiling_gwei = Some(c);
+            cfg.validate_for_chain()
+                .err()
+                .map(|e| e.to_string())
+                .filter(|e| e.contains("fee_ceiling_gwei"))
+        };
+        for bad in [0.0, 0.01, 0.019, -1.0, f64::NAN, 10_001.0] {
+            assert!(refusal(bad).is_some(), "{bad}");
+        }
+        for good in [0.02, 4.0, 10_000.0] {
+            assert_eq!(refusal(good), None, "{good}");
+        }
+    }
+
+    /// A run that only drives the locks it holds sets this release's claim-only refusals to what is
+    /// accepted (each named), so none of them is left in the way, and touches nothing else: a
+    /// config refused for another reason stays refused.
+    #[test]
+    fn a_held_locks_run_clamps_the_claim_only_refusals_and_nothing_else() {
+        let refused_for = |c: &ZkMinerConfig, key: &str| {
+            c.validate_for_chain()
+                .err()
+                .is_some_and(|e| e.to_string().contains(key))
+        };
+        let mut c = ZkMinerConfig::default();
+        c.chain.fulfill_gas_limit = Some(40_000_000);
+        c.chain.fee_ceiling_gwei = Some(0.01);
+        c.prover.electricity_cost_kwh = -1.0;
+        c.prover.min_profit_threshold = f64::NAN;
+        assert!(refused_for(&c, "fulfill_gas_limit"));
+        let changed = c.clamp_for_held_locks();
+        assert_eq!(changed.len(), 4, "{changed:?}");
+        assert!(changed[0].contains("-> 30000000") && changed[1].contains("-> 0.02"));
+        for key in [
+            "fulfill_gas_limit",
+            "fee_ceiling_gwei",
+            "electricity_cost_kwh",
+            "min_profit_threshold",
+        ] {
+            assert!(!refused_for(&c, key), "{key} still refused");
+        }
+        let defaults = ProverConfig::default();
+        assert_eq!(c.prover.electricity_cost_kwh, defaults.electricity_cost_kwh);
+        let mut nan = ZkMinerConfig::default();
+        nan.chain.fee_ceiling_gwei = Some(f64::NAN);
+        assert_eq!(nan.clamp_for_held_locks().len(), 1);
+        assert_eq!(nan.chain.fee_ceiling_gwei, None, "the default");
+        // Refused for something else: nothing to clamp, still refused.
+        let mut other = ZkMinerConfig::default();
+        other.prover.max_locked_stake_fraction = 50.0;
+        assert!(other.clamp_for_held_locks().is_empty());
+        assert!(refused_for(&other, "max_locked_stake_fraction"));
+    }
 
     /// A positive, finite gwei value can still round to ZERO wei.
     ///
@@ -1711,6 +2309,73 @@ mod validation_tests {
 
     fn parse(toml_text: &str) -> Result<ZkMinerConfig> {
         Ok(toml::from_str(toml_text)?)
+    }
+
+    /// A config that does not parse is reported by file, line, column, table and key, never by
+    /// its text: a private key pasted into it (unquoted, quoted where a number goes, on a line of
+    /// its own, after a valid key) or a mnemonic is in no error, whatever the parser quotes.
+    #[test]
+    fn a_config_that_does_not_parse_is_reported_without_its_text() {
+        const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let mnemonic = "test test test test test test test test test test test junk";
+        let dir = std::env::temp_dir().join(format!("zkminer-parse-error-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases = [
+            (format!("[chain]\nrpc_url = 0x{KEY}\n"), 2, Some("rpc_url")),
+            (format!("[wallet]\n0x{KEY}\n"), 2, None),
+            (
+                format!("[prover]\nmax_concurrent_proofs = \"0x{KEY}\"\n"),
+                2,
+                Some("max_concurrent_proofs"),
+            ),
+            (
+                format!("[chain]\nchain_id = 743111\nrpc_url = \"x\" 0x{KEY}\n"),
+                3,
+                Some("rpc_url"),
+            ),
+            (
+                format!("[wallet]\nkey_source = \"file\"\nkey_file_path = {mnemonic}\n"),
+                3,
+                Some("key_file_path"),
+            ),
+            (
+                format!("[prover]\nmax_concurrent_proofs = \"{mnemonic}\"\n"),
+                2,
+                Some("max_concurrent_proofs"),
+            ),
+        ];
+        for (n, (text, line, key)) in cases.iter().enumerate() {
+            let path = dir.join(format!("c{n}.toml"));
+            std::fs::write(&path, text).unwrap();
+            let err = format!("{:#}", ZkMinerConfig::load(Some(&path)).unwrap_err());
+            assert!(!err.contains(&KEY[..32]), "{err}");
+            assert!(!err.contains("test test"), "{err}");
+            assert!(err.contains(&format!("line {line}")), "{err}");
+            assert!(err.contains("not shown"), "{err}");
+            if let Some(key) = key {
+                assert!(err.contains(&format!("the value of {key}")), "{err}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // What the parser quotes of its grammar or a short name stays; a long or spaced quote,
+        // a run of hex digits and a long message do not.
+        assert_eq!(
+            redacted_parse_message("expected `=`, found `x`"),
+            "expected `=`, found `x`"
+        );
+        assert_eq!(
+            redacted_parse_message("invalid type: string \"a b\", expected u64"),
+            "invalid type: string \"(not shown)\", expected u64"
+        );
+        assert_eq!(
+            redacted_parse_message(&format!("invalid number 0x{KEY}")),
+            "invalid number 0x(hex not shown)"
+        );
+        assert!(redacted_parse_message(&"x".repeat(400)).chars().count() <= 301);
+        assert_eq!(
+            redacted_parse_message("unclosed `abc"),
+            "unclosed `(not shown)"
+        );
     }
 
     /// SP1 on Metal's kill switch (SP1 Metal port KS1): unset by default and not written, so the
@@ -1858,6 +2523,79 @@ mod validation_tests {
         assert!(!e.contains("strategy"), "{e}");
         let path = dir.write("[chain]\nchain_id = 743111\n[prover]\nstrategy = \"auto\"\n");
         ZkMinerConfig::load_for(Some(&path), ConfigUse::Chain).unwrap();
+    }
+
+    /// Keys this build does not read, in the tables that catch them and in the tables serde closes
+    /// (nested ones too), are left out and named; a retired key is not named; a value this build
+    /// cannot read in a key it knows is still refused.
+    #[test]
+    fn unknown_keys_can_be_ignored_for_a_start_that_holds_locks() {
+        let text = "[chain]\nchain_id = 743111\nmin_staking_age_secs = 60\n\
+                    [prover]\nsome_future_key = 1\n\
+                    [egress]\nanother = 1\n\
+                    [witness]\nnewer_switch = true\n\
+                    [witness.builder_clamps]\nfuel = 5\nnewest = 2\n";
+        assert!(ZkMinerConfig::from_text(text, "c.toml".into(), ConfigUse::Chain).is_err());
+        let (c, ignored) =
+            ZkMinerConfig::from_text_ignoring_unknown(text, "c.toml".into()).unwrap();
+        assert_eq!(c.chain.chain_id, 743111);
+        assert_eq!(c.witness.builder_clamps.fuel, 5);
+        let mut ignored = ignored;
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            vec![
+                "egress.another",
+                "prover.some_future_key",
+                "witness.builder_clamps.newest",
+                "witness.newer_switch",
+            ]
+        );
+        assert!(c.key_issues().is_empty());
+        // A known key with a value this build does not know.
+        let bad = "[chain]\nchain_id = 743111\n[witness]\nsandbox_mode = \"future\"\n";
+        assert!(ZkMinerConfig::from_text_ignoring_unknown(bad, "c.toml".into()).is_err());
+        // Nothing unknown: nothing named.
+        let (_, none) = ZkMinerConfig::from_text_ignoring_unknown(
+            "[chain]\nchain_id = 743111\n",
+            "c.toml".into(),
+        )
+        .unwrap();
+        assert!(none.is_empty());
+    }
+
+    /// A `--config` path that is not there, or a file that cannot be read, is "unreadable" (it may
+    /// be there a moment later); a missing default file and bytes that are not text are not.
+    #[test]
+    fn a_config_that_cannot_be_read_now_is_told_from_one_refused() {
+        let dir = TempDir::new("unreadable");
+        let gone = dir.0.join("nope.toml");
+        let e = ZkMinerConfig::read_text(Some(&gone), ConfigUse::Chain).unwrap_err();
+        assert!(e.downcast_ref::<ConfigUnreadable>().is_some(), "{e:#}");
+        let e = ZkMinerConfig::load_for(Some(&gone), ConfigUse::Chain).unwrap_err();
+        assert!(e.downcast_ref::<ConfigUnreadable>().is_some(), "{e:#}");
+        // A directory where the file should be: a read error.
+        std::fs::create_dir_all(dir.0.join("dir.toml")).unwrap();
+        let e =
+            ZkMinerConfig::read_text(Some(&dir.0.join("dir.toml")), ConfigUse::Chain).unwrap_err();
+        assert!(e.downcast_ref::<ConfigUnreadable>().is_some(), "{e:#}");
+        let utf16 = dir.0.join("utf16.toml");
+        std::fs::write(&utf16, [0xff, 0xfe, b'[', 0]).unwrap();
+        let e = ZkMinerConfig::read_text(Some(&utf16), ConfigUse::Chain).unwrap_err();
+        assert!(e.downcast_ref::<ConfigUnreadable>().is_none(), "{e:#}");
+        let path = dir.write("[chain]\nchain_id = 743111\n");
+        let (at, text) = ZkMinerConfig::read_text(Some(&path), ConfigUse::Chain)
+            .unwrap()
+            .unwrap();
+        assert_eq!(at, path);
+        assert_eq!(text, "[chain]\nchain_id = 743111\n");
+        if !ZkMinerConfig::default_path().exists() {
+            let e = ZkMinerConfig::read_text(None, ConfigUse::Chain).unwrap_err();
+            assert!(e.downcast_ref::<ConfigUnreadable>().is_none(), "{e:#}");
+            assert!(ZkMinerConfig::read_text(None, ConfigUse::Local)
+                .unwrap()
+                .is_none());
+        }
     }
 
     /// A `--config` path that does not exist is an error for every command; a missing default
@@ -2091,6 +2829,36 @@ mod validation_tests {
         ));
     }
 
+    /// The share of the stake a day's release penalties may come to: a tenth unless set, and only
+    /// from 0 up to 1.
+    #[test]
+    fn daily_penalty_budget_fraction_defaults_to_a_tenth_and_is_held_to_its_range() {
+        let default = |c: ZkMinerConfig| c.prover.daily_penalty_budget_fraction;
+        assert_eq!(default(ZkMinerConfig::default()), 0.1);
+        assert_eq!(default(parse("[prover]\n").unwrap()), 0.1);
+        assert_eq!(
+            ZkMinerConfig::default()
+                .prover
+                .penalty_budget_days_before_stop,
+            3
+        );
+        let c = parse("[prover]\ndaily_penalty_budget_fraction = 0.05\n").unwrap();
+        assert_eq!(c.prover.daily_penalty_budget_fraction, 0.05);
+        let refused = |f: f64| {
+            let mut c = ZkMinerConfig::default();
+            c.prover.daily_penalty_budget_fraction = f;
+            c.validate_for_chain()
+                .err()
+                .is_some_and(|e| e.to_string().contains("daily_penalty_budget_fraction"))
+        };
+        for f in [-0.1, 1.01, f64::NAN, f64::INFINITY] {
+            assert!(refused(f), "{f}");
+        }
+        for f in [0.0, 0.1, 1.0] {
+            assert!(!refused(f), "{f}");
+        }
+    }
+
     /// The share of the stake every held lock may come to together: half unless set, and only from
     /// more than 0 up to 1.
     #[test]
@@ -2139,6 +2907,46 @@ mod validation_tests {
         c.prover.token_price_usd = f64::NAN;
         let err = c.validate_for_chain().unwrap_err().to_string();
         assert!(err.contains("token_price_usd"), "{err}");
+    }
+
+    /// TOML reads `nan`, `inf` and negative numbers as floats. A cost or a threshold that is not
+    /// a number makes every profit comparison false (which claimed every job), so each of the
+    /// four is refused unless finite, and a cost unless zero or more.
+    #[test]
+    fn cost_settings_must_be_finite_and_costs_not_negative() {
+        let with = |key: &str, value: &str| {
+            let mut c = ZkMinerConfig::default();
+            c.contracts.hemi_prove = "0x00000000000000000000000000000000000000CC".into();
+            c.contracts.hemi_token = "0x00000000000000000000000000000000000000AA".into();
+            c.prover = parse(&format!("[prover]\n{key} = {value}\n"))
+                .unwrap()
+                .prover;
+            c.validate_for_chain()
+        };
+        let costs = ["electricity_cost_kwh", "system_power_watts", "gas_cost_usd"];
+        for key in costs.into_iter().chain(["min_profit_threshold"]) {
+            for value in ["nan", "-nan", "inf", "-inf"] {
+                let err = with(key, value)
+                    .expect_err(&format!("{key} = {value}"))
+                    .to_string();
+                assert!(
+                    err.contains(&format!("prover.{key}")) && err.contains("finite number"),
+                    "{key} = {value}: {err}"
+                );
+            }
+            for value in ["0.0", "0", "12.5"] {
+                assert!(with(key, value).is_ok(), "{key} = {value}");
+            }
+        }
+        for key in costs {
+            let err = with(key, "-0.01").expect_err(key).to_string();
+            assert!(
+                err.contains(&format!("prover.{key}")) && err.contains("negative"),
+                "{err}"
+            );
+        }
+        // A negative threshold is a choice (claim whatever covers its on-chain cost).
+        assert!(with("min_profit_threshold", "-5.0").is_ok());
     }
 
     #[test]
@@ -2330,6 +3138,29 @@ mod validation_tests {
             "",
         ] {
             assert!(!rpc_on_loopback(url), "{url}");
+        }
+    }
+
+    /// The name `localhost` is recognised as the URL parser leaves it (the RPC clients pin that
+    /// exact host to 127.0.0.1); loopback literals and other names are not it.
+    #[test]
+    fn localhost_is_recognised_by_name_only() {
+        assert_eq!(
+            rpc_localhost_name("http://localhost:8545").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            rpc_localhost_name("http://LocalHost.:8545/rpc").as_deref(),
+            Some("localhost.")
+        );
+        for url in [
+            "http://127.0.0.1:8545",
+            "http://[::1]:8545",
+            "http://localhost.example.com",
+            "http://foo.localhost:8545",
+            "not a url",
+        ] {
+            assert_eq!(rpc_localhost_name(url), None, "{url}");
         }
     }
 
@@ -2543,6 +3374,69 @@ mod validation_tests {
         assert!(text.contains("refuse_nonactive_programs = true"), "{text}");
     }
 
+    /// `[chain] assigned_job_callers`: empty unless set, not written while empty, read back as
+    /// addresses, and anything that is not a list of addresses is refused.
+    #[test]
+    fn assigned_job_callers_default_to_none_and_are_written_only_when_set() {
+        let c = ZkMinerConfig::default();
+        assert!(c.chain.assigned_job_callers.is_empty());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("assigned_job_callers"), "{text}");
+        let a = "0x00000000000000000000000000000000000000a1";
+        let c = parse(&format!(
+            "[chain]\nclaim_predicate_jobs = false\nassigned_job_callers = [\"{a}\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            c.chain.assigned_job_callers,
+            vec![a.parse::<alloy_primitives::Address>().unwrap()]
+        );
+        assert!(c.key_issues().is_empty());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("assigned_job_callers"), "{text}");
+        assert!(parse("[chain]\nassigned_job_callers = [\"not an address\"]\n").is_err());
+        assert!(parse(&format!("[chain]\nassigned_job_callers = \"{a}\"\n")).is_err());
+        // A re-run of `init` keeps the list.
+        let mut fresh = ZkMinerConfig::default();
+        fresh.carry_tuning_from(&c);
+        assert_eq!(
+            fresh.chain.assigned_job_callers,
+            c.chain.assigned_job_callers
+        );
+    }
+
+    /// `fulfill_gas_limit` is a floor, so only a value no block can hold is refused: one zero too
+    /// many made every fulfil unsendable after its claim.
+    #[test]
+    fn a_fulfil_gas_limit_above_the_block_gas_limit_is_refused() {
+        for g in [30_000_001_u64, 100_000_000, u64::MAX] {
+            let mut c = ZkMinerConfig::default();
+            c.chain.fulfill_gas_limit = Some(g);
+            let err = c
+                .validate_for_chain()
+                .expect_err("above the block gas limit")
+                .to_string();
+            assert!(err.contains("chain.fulfill_gas_limit"), "{g}: {err}");
+            assert!(err.contains("omit it"), "{err}");
+        }
+        for g in [
+            None,
+            Some(0),
+            Some(5_000_000),
+            Some(10_000_000),
+            Some(30_000_000),
+        ] {
+            let mut c = ZkMinerConfig::default();
+            c.chain.fulfill_gas_limit = g;
+            if let Err(e) = c.validate_for_chain() {
+                assert!(
+                    !e.to_string().contains("fulfill_gas_limit"),
+                    "refused a valid {g:?}: {e}"
+                );
+            }
+        }
+    }
+
     /// The guard must not reject a genuine value — it is easy to write one that rejects all.
     #[test]
     fn a_normal_gas_price_passes_the_wei_guard() {
@@ -2704,6 +3598,7 @@ mod validation_tests {
     fn force_carries_the_old_tuning_over() {
         let mut old = testnet(|c| {
             c.chain.rpc_url = "https://my-node.example/rpc".into();
+            c.chain.rpc_listener_accounts = vec![r"NT SERVICE\geth".into()];
             c.chain.fee_ceiling_gwei = Some(7.0);
             c.chain.scan_from_block = Some(1);
             c.prover.max_concurrent_proofs = 2;
@@ -2717,6 +3612,7 @@ mod validation_tests {
         let mut fresh = testnet(|_| {});
         let kept = fresh.carry_tuning_from(&old);
         assert_eq!(fresh.chain.rpc_url, "https://my-node.example/rpc");
+        assert_eq!(fresh.chain.rpc_listener_accounts, [r"NT SERVICE\geth"]);
         assert_eq!(fresh.chain.fee_ceiling_gwei, Some(7.0));
         assert_eq!(fresh.chain.scan_from_block, None);
         assert_eq!(fresh.prover.max_concurrent_proofs, 2);
@@ -2741,6 +3637,24 @@ mod validation_tests {
         let mut mainnet = ZkMinerConfig::default();
         mainnet.carry_tuning_from(&old);
         assert_eq!(mainnet.chain.rpc_url, "https://rpc.hemi.network");
+        assert!(mainnet.chain.rpc_listener_accounts.is_empty());
         assert_eq!(mainnet.prover.max_concurrent_proofs, 2);
+    }
+
+    /// `[chain] rpc_listener_accounts`: a list of strings, empty unless set and written only then.
+    #[test]
+    fn rpc_listener_accounts_are_a_list_written_only_when_set() {
+        let c = parse("[chain]\n").unwrap();
+        assert!(c.chain.rpc_listener_accounts.is_empty());
+        assert!(!c.to_template().unwrap().contains("rpc_listener_accounts"));
+        let c =
+            parse("[chain]\nrpc_listener_accounts = ['NT SERVICE\\geth', 'S-1-5-18']\n").unwrap();
+        assert_eq!(
+            c.chain.rpc_listener_accounts,
+            [r"NT SERVICE\geth", "S-1-5-18"]
+        );
+        assert!(c.key_issues().is_empty());
+        assert!(c.to_template().unwrap().contains("rpc_listener_accounts"));
+        assert!(parse("[chain]\nrpc_listener_accounts = 'S-1-5-18'\n").is_err());
     }
 }

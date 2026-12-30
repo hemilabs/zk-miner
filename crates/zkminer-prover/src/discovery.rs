@@ -120,14 +120,15 @@ fn detect_all_gpus_with(
             .map(|g| format!("[{}] {} ({})", g.device_index, g.name, g.pci_bus_id))
             .collect();
         tracing::info!("Detected {} AMD GPU(s): {}", amd.len(), names.join(", "));
+        #[cfg(unix)]
         warn_if_inaccessible(&[Path::new("/dev/kfd")], "AMD");
         gpus.extend(amd);
     }
 
     report("Looking for Intel GPUs");
-    let mut intel = detect_intel_gpus();
+    let (mut intel, other_intel) = detect_intel_gpus();
     if !intel.is_empty() {
-        number_intel_gpus_by_level_zero(&mut intel, explicit_binaries, search_dirs);
+        number_intel_gpus_by_level_zero(&mut intel, other_intel, explicit_binaries, search_dirs);
         // After the numbering: a card keeps the Level Zero index its pin selects it by.
         apply_gpu_name_filter(&mut intel, "Intel");
     }
@@ -141,6 +142,8 @@ fn detect_all_gpus_with(
             intel.len(),
             names.join(", ")
         );
+        // Unix's device nodes (on Windows `/dev/dri` would be a folder at the current drive's root).
+        #[cfg(unix)]
         let render_nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
             .into_iter()
             .flatten()
@@ -148,7 +151,9 @@ fn detect_all_gpus_with(
             .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
             .map(|e| e.path())
             .collect();
+        #[cfg(unix)]
         let render_nodes: Vec<&Path> = render_nodes.iter().map(PathBuf::as_path).collect();
+        #[cfg(unix)]
         warn_if_inaccessible(&render_nodes, "Intel");
         gpus.extend(intel);
     }
@@ -259,7 +264,11 @@ pub fn host_power_state() -> zkminer_prover_protocol::BenchPowerState {
             thermal: mac_owner::thermal_state(),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        zkminer_prover_protocol::types::windows_power_state().unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         zkminer_prover_protocol::BenchPowerState::default()
     }
@@ -587,9 +596,6 @@ fn warn_if_inaccessible(nodes: &[&Path], vendor: &str) {
     }
 }
 
-#[cfg(not(unix))]
-fn warn_if_inaccessible(_nodes: &[&Path], _vendor: &str) {}
-
 /// Detect NVIDIA GPUs via nvidia-smi, falling back to /proc/driver/nvidia/gpus/.
 fn detect_nvidia_gpus() -> Vec<DetectedGpu> {
     // Primary: nvidia-smi
@@ -622,13 +628,24 @@ pub(crate) fn detect_nvidia_via_smi_for_test() -> Option<Vec<DetectedGpu>> {
 /// Parse nvidia-smi CSV output.
 fn detect_nvidia_via_smi() -> Option<Vec<DetectedGpu>> {
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("nvidia-smi").args([
+        zkminer_prover_protocol::trust::nvidia_smi().args([
             "--query-gpu=index,name,pci.bus_id,compute_cap",
             "--format=csv,noheader,nounits",
         ]),
         GPU_TOOL_TIMEOUT,
         256 * 1024,
     );
+    nvidia_gpus_from_smi(&outcome, &stdout)
+}
+
+/// The NVIDIA GPUs in `nvidia-smi --query-gpu=index,name,pci.bus_id,compute_cap`'s answer
+/// (`outcome`, `stdout`), or `None` when it gave none to read (the caller falls back). Only a
+/// whole answer (`Ran`) is read: one whose output did not all arrive (`Incomplete`) is no answer,
+/// never an empty listing.
+fn nvidia_gpus_from_smi(
+    outcome: &zkminer_prover_protocol::proc::Outcome,
+    stdout: &str,
+) -> Option<Vec<DetectedGpu>> {
     if !matches!(
         outcome,
         zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
@@ -636,6 +653,7 @@ fn detect_nvidia_via_smi() -> Option<Vec<DetectedGpu>> {
         // The caller falls back to /proc, which is the whole reason that fallback exists: a
         // missing answer is not evidence that there is no GPU.
         tracing::warn!("nvidia-smi did not answer ({})", outcome.describe());
+        warn_of_refused_nvidia_smi();
         return None;
     }
     let mut gpus = Vec::new();
@@ -700,6 +718,29 @@ fn detect_nvidia_via_smi() -> Option<Vec<DetectedGpu>> {
     Some(gpus)
 }
 
+/// Windows: says, once per file, which `nvidia-smi` on `PATH` was not run because someone else
+/// could replace it (`zkminer_prover_protocol::trust::nvidia_smi`), so a host whose only copy is
+/// such a one is told why its NVIDIA cards are not seen. Nothing elsewhere.
+fn warn_of_refused_nvidia_smi() {
+    #[cfg(windows)]
+    for (path, why) in zkminer_prover_protocol::trust::nvidia_smi_refused() {
+        static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        if WARNED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path.clone())
+        {
+            tracing::warn!(
+                "not running {} from PATH: {why}. The NVIDIA driver installs nvidia-smi in the \
+                 Windows system directory, where the miner looks first; one from PATH is run only \
+                 from a directory only administrators can write",
+                path.display()
+            );
+        }
+    }
+}
+
 /// `ZKMINER_GPU_NAME_FILTER` (a case-insensitive substring of the GPU name; unset or empty keeps every
 /// card): whether an NVIDIA card named `name` is kept.
 fn passes_gpu_name_filter(name: &str) -> bool {
@@ -750,6 +791,7 @@ fn apply_gpu_name_filter(gpus: &mut Vec<DetectedGpu>, vendor: &str) {
 }
 
 /// Enumerate /proc/driver/nvidia/gpus/*/information as fallback.
+#[cfg(not(windows))]
 fn detect_nvidia_via_proc() -> Vec<DetectedGpu> {
     let base = Path::new("/proc/driver/nvidia/gpus");
     if !base.is_dir() {
@@ -810,6 +852,15 @@ fn detect_nvidia_via_proc() -> Vec<DetectedGpu> {
     gpus
 }
 
+/// Windows has no `/proc`: no card from it, as on every Windows host before (nvidia-smi is the
+/// only source there, and a card it did not list has no index or bus id to pin a worker to). Not
+/// read: there a path rooted at `/` is relative to the current drive, whose root any local
+/// account may create folders in, and its entries would be taken for the driver's cards.
+#[cfg(windows)]
+fn detect_nvidia_via_proc() -> Vec<DetectedGpu> {
+    Vec::new()
+}
+
 /// One device of an Intel worker's `--list-ze-devices`.
 #[derive(Debug, Clone, PartialEq)]
 struct ZeListedDevice {
@@ -842,42 +893,283 @@ fn parse_ze_device_list(output: &str) -> Vec<ZeListedDevice> {
         .collect()
 }
 
-/// Give each Intel card the index Level Zero knows it by, from `listing` (`--list-ze-devices`),
-/// matched by PCI address. Discovery numbers only the discrete cards, but `ZE_AFFINITY_MASK`
+/// Give each Intel card the index Level Zero knows it by, from `listing` (`--list-ze-devices`, or
+/// why it could not be had), matched by PCI address, and take out every card that cannot be given
+/// one, returning why for each. Discovery numbers only the discrete cards, but `ZE_AFFINITY_MASK`
 /// counts every device of the card's driver, an integrated GPU included, and the integrated GPU
-/// comes first in PCI order: without this the first card's worker was pinned to it.
+/// comes first in PCI order: a worker pinned by discovery's numbering drove it, not its card.
 ///
-/// All or nothing: if a card is not in the listing, or two cards would share an index (cards on
-/// two drivers), the cards keep discovery's numbering and the reason is returned.
-fn apply_level_zero_indices(
-    gpus: &mut [DetectedGpu],
-    listing: &[ZeListedDevice],
-) -> Result<(), String> {
-    let mut found: Vec<&ZeListedDevice> = Vec::with_capacity(gpus.len());
-    for gpu in gpus.iter() {
-        let pci = normalize_pci_bus_id(&gpu.pci_bus_id);
-        let Some(dev) = listing
-            .iter()
-            .find(|d| !d.integrated && !d.pci_bus_id.is_empty() && d.pci_bus_id == pci)
-        else {
-            return Err(format!(
-                "Level Zero does not list the Intel GPU at {pci} ({})",
-                gpu.name
-            ));
-        };
-        if let Some(other) = found.iter().find(|o| o.index == dev.index) {
-            return Err(format!(
-                "two Intel GPUs have Level Zero index {} (on drivers {} and {}), which \
-                 ZE_AFFINITY_MASK cannot tell apart",
-                dev.index, other.driver, dev.driver
-            ));
+/// * A card the listing does not show, or shows at an index a device of another driver has too,
+///   has no index to pin it by: `ZE_AFFINITY_MASK` selects that index on every driver, so the
+///   worker would have both, whether the other is a card or an integrated GPU on a driver of its
+///   own (a legacy one, say).
+/// * Without a listing, the cards keep discovery's numbering only where it is Level Zero's: on a
+///   host with no Intel GPU discovery leaves out (`others`: an integrated one, or a card whose
+///   address could not be read), Level Zero lists the same cards in the same PCI order. Beside
+///   one, every card is taken out.
+fn number_by_level_zero(
+    gpus: &mut Vec<DetectedGpu>,
+    listing: Result<&[ZeListedDevice], &str>,
+    others: usize,
+) -> Vec<String> {
+    let listing = match listing {
+        Ok(listing) => listing,
+        Err(_) if others == 0 => return Vec::new(),
+        Err(why) => {
+            return std::mem::take(gpus)
+                .into_iter()
+                .map(|gpu| {
+                    format!(
+                        "{} at {}: Level Zero's numbering could not be read ({why}), and this host \
+                         has {others} other Intel GPU(s), which Level Zero numbers too",
+                        gpu.name, gpu.pci_bus_id
+                    )
+                })
+                .collect();
         }
-        found.push(dev);
+    };
+    let found: Vec<Option<&ZeListedDevice>> = gpus
+        .iter()
+        .map(|gpu| {
+            let pci = normalize_pci_bus_id(&gpu.pci_bus_id);
+            listing
+                .iter()
+                .find(|d| !d.integrated && !d.pci_bus_id.is_empty() && d.pci_bus_id == pci)
+        })
+        .collect();
+    let mut left_out = Vec::new();
+    let mut kept = Vec::new();
+    for (mut gpu, dev) in std::mem::take(gpus).into_iter().zip(&found) {
+        match dev {
+            None => left_out.push(format!(
+                "{} at {}: Level Zero does not list it",
+                gpu.name, gpu.pci_bus_id
+            )),
+            // Every listed device, not only the cards: an integrated GPU is selected as well.
+            Some(dev)
+                if listing
+                    .iter()
+                    .any(|o| o.index == dev.index && o.driver != dev.driver) =>
+            {
+                left_out.push(format!(
+                    "{} at {}: another Intel GPU has its Level Zero index {} on another driver, \
+                     and ZE_AFFINITY_MASK would give the worker both",
+                    gpu.name, gpu.pci_bus_id, dev.index
+                ))
+            }
+            Some(dev) => {
+                gpu.device_index = dev.index;
+                kept.push(gpu);
+            }
+        }
     }
-    for (gpu, dev) in gpus.iter_mut().zip(found) {
-        gpu.device_index = dev.index;
+    *gpus = kept;
+    left_out
+}
+
+/// Why the Level Zero devices were not listed (`list_level_zero_devices`).
+struct ZeUnlisted {
+    why: String,
+    /// Whether there was a risc0 Intel worker to list them with: one that failed, not one missing.
+    probe_found: bool,
+}
+
+/// The Level Zero devices the risc0 Intel worker lists (`--list-ze-devices`), or why it could not.
+/// A listing that ran out of time (a large binary's first start, a loaded host) is tried once more
+/// with twice the time; any other failure would fail again.
+fn list_level_zero_devices(
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+) -> Result<Vec<ZeListedDevice>, ZeUnlisted> {
+    let Some(probe) = find_ze_probe(explicit_binaries, search_dirs) else {
+        return Err(ZeUnlisted {
+            why: format!(
+                "no {} to list them with",
+                worker_binary_name(BACKEND_RISC0, "intel")
+            ),
+            probe_found: false,
+        });
+    };
+    let mut budget = GPU_TOOL_TIMEOUT * 4;
+    loop {
+        // The probe must see every device, as a worker does before the host pins it.
+        let mut cmd = probe_command(&probe);
+        cmd.arg("--list-ze-devices")
+            .env_remove("ZE_AFFINITY_MASK")
+            .env_remove("ONEAPI_DEVICE_SELECTOR")
+            .env("RUST_LOG", "error");
+        // The order the mask counts in, as the dispatcher sets it for each worker (`gpu_env`).
+        if std::env::var_os("ZE_ENABLE_PCI_ID_DEVICE_ORDER").is_none() {
+            cmd.env("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1");
+        }
+        // A worker's start-up (a large binary, the SYCL runtime) takes longer than a GPU tool's.
+        let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
+            &mut cmd,
+            budget,
+            256 * 1024,
+        );
+        use zkminer_prover_protocol::proc::Outcome;
+        let listing = parse_ze_device_list(&stdout);
+        let why = match outcome {
+            Outcome::Ran { success: true, .. } if !listing.is_empty() => return Ok(listing),
+            Outcome::Ran { success: true, .. } => "it listed no device".to_string(),
+            Outcome::TimedOut { .. } | Outcome::Incomplete { .. }
+                if budget == GPU_TOOL_TIMEOUT * 4 =>
+            {
+                tracing::warn!(
+                    "listing the Level Zero devices with {} did not finish in {budget:?}; trying \
+                     once more with twice the time",
+                    probe.display()
+                );
+                budget *= 2;
+                continue;
+            }
+            other => other.describe(),
+        };
+        return Err(ZeUnlisted {
+            why: format!("{} --list-ze-devices: {why}", probe.display()),
+            probe_found: true,
+        });
     }
-    Ok(())
+}
+
+/// Whether some worker would start on an Intel card, as `survey_workers` decides: a backend's
+/// Intel build (`zkminer-prove-<backend>-intel`), or the SP1 worker with the server it runs an
+/// Intel card with (`sp1_serves_card`). A backend's configured binary is the only one looked at
+/// for it, as there.
+fn intel_worker_found(
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+) -> bool {
+    let dirs = worker_search_dirs(search_dirs);
+    let find = |name: &str| search_in_dirs(name, &dirs).or_else(|| search_in_path(name));
+    ALL_BACKENDS.iter().any(|backend| {
+        let serves = |path: &Path, tag: &str| {
+            tag == "intel"
+                || (tag == "generic"
+                    && drives_cuda_without_visibility_pin(backend)
+                    && sp1_serves_card("intel", path))
+        };
+        match explicit_binaries.get(*backend).filter(|p| p.is_file()) {
+            Some(path) => serves(path, &infer_gpu_tag(path)),
+            None => {
+                find(&worker_binary_name(backend, "intel")).is_some()
+                    || find(&worker_binary_name(backend, "generic"))
+                        .is_some_and(|path| serves(&path, "generic"))
+            }
+        }
+    })
+}
+
+/// What is said of the Intel cards `left_out` (`number_by_level_zero`'s reasons, one a card), and
+/// whether as a page: a page where a worker would have started on them (`worker_found`,
+/// [`intel_worker_found`]), else an info line, since no worker was going to run there (an operator
+/// who mines on another vendor's cards and keeps an Arc for the display has nothing to fix, and a
+/// page at every start would teach them to ignore pages). `None` when no card is left out.
+fn unpinned_intel_report(
+    left_out: &[String],
+    worker_found: bool,
+    probe_found: bool,
+) -> Option<(bool, String)> {
+    if left_out.is_empty() {
+        return None;
+    }
+    let probe = worker_binary_name(BACKEND_RISC0, "intel");
+    // What to do, by the workers there are: the risc0 Intel worker numbers the cards, so where
+    // only another Intel worker (SP1's) is installed, it is the one to add.
+    let fix = if probe_found {
+        format!(
+            "Check that the risc0 Intel worker beside the miner lists the cards (`{probe} \
+             --list-ze-devices` prints one `ze|` line per device with its PCI address) and that \
+             the Intel graphics driver is current, then restart the miner"
+        )
+    } else {
+        format!(
+            "Install {probe} beside the miner, even to prove only SP1 on these cards: it lists \
+             them as Level Zero numbers them, which the workers are pinned by. Then restart the \
+             miner"
+        )
+    };
+    Some(if worker_found {
+        (
+            true,
+            format!(
+                "{} Intel GPU(s) get no worker, as none could be pinned to its own device: {}. \
+                 {fix}",
+                left_out.len(),
+                left_out.join("; "),
+            ),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "{} Intel GPU(s) left out, as no Intel worker is installed: {}",
+                left_out.len(),
+                left_out.join("; ")
+            ),
+        )
+    })
+}
+
+/// Number the Intel cards as Level Zero does (see `number_by_level_zero`), from the risc0 Intel
+/// worker's listing, taking out the cards that cannot be numbered so (no worker starts on them;
+/// paged once a process where a worker would have, `unpinned_intel_report`). `others` is how many
+/// Intel GPUs the host has besides `gpus`.
+fn number_intel_gpus_by_level_zero(
+    gpus: &mut Vec<DetectedGpu>,
+    others: usize,
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+) {
+    let listing = list_level_zero_devices(explicit_binaries, search_dirs);
+    let before: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
+    let left_out =
+        number_by_level_zero(gpus, listing.as_deref().map_err(|e| e.why.as_str()), others);
+    if let Err(e) = &listing {
+        // Kept on discovery's numbering, which is Level Zero's here. A missing worker is the
+        // normal case on a host that proves on another vendor's cards.
+        if left_out.is_empty() && e.probe_found {
+            tracing::warn!(
+                "listing the Level Zero devices failed ({}); the Intel GPUs keep discovery's \
+                 numbering, which is Level Zero's on this host (it has no other Intel GPU)",
+                e.why
+            );
+        } else if left_out.is_empty() {
+            tracing::debug!("{}; the Intel GPUs keep discovery's numbering", e.why);
+        }
+    }
+    let worker_found = !left_out.is_empty() && intel_worker_found(explicit_binaries, search_dirs);
+    let probe_found = listing.as_ref().map_or_else(|e| e.probe_found, |_| true);
+    match unpinned_intel_report(&left_out, worker_found, probe_found) {
+        Some((true, message)) => {
+            static PAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !PAGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::error!("PAGE: INTEL-GPU-UNPINNED — {message}");
+            } else {
+                tracing::warn!("{message}");
+            }
+        }
+        Some((false, message)) => tracing::info!("{message}"),
+        None => {}
+    }
+    let after: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
+    if !gpus.is_empty() && after != before {
+        tracing::info!(
+            "Intel GPUs numbered as Level Zero enumerates them (an integrated GPU counts too): \
+             {after:?}"
+        );
+    }
+}
+
+/// A `Command` for a worker binary run to list GPUs: on Windows in the binary's own directory, as a
+/// worker starts (`windows_sandbox::medium_command`), so no DLL in the miner's current directory
+/// is loaded into it.
+fn probe_command(probe: &Path) -> std::process::Command {
+    #[cfg(windows)]
+    return crate::windows_sandbox::medium_command(probe);
+    #[cfg(not(windows))]
+    std::process::Command::new(probe)
 }
 
 /// The risc0 Intel worker, which lists the Level Zero devices (`--list-ze-devices`): a configured
@@ -887,7 +1179,10 @@ fn find_ze_probe(
     search_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
     if let Some(path) = explicit_binaries.get(BACKEND_RISC0) {
-        if path.is_file() && infer_gpu_tag(path) == "intel" {
+        if path.is_file()
+            && infer_gpu_tag(path) == "intel"
+            && trusted_worker(path, WorkerSource::Configured)
+        {
             return Some(path.clone());
         }
     }
@@ -896,70 +1191,10 @@ fn find_ze_probe(
         .or_else(|| search_in_path(&bin_name))
 }
 
-/// Number the Intel cards as Level Zero does (see `apply_level_zero_indices`), from the risc0
-/// Intel worker's listing. Without that worker, or if it cannot list, the cards keep discovery's
-/// numbering (right when Level Zero drives no Intel integrated GPU on the host), with a warning.
-fn number_intel_gpus_by_level_zero(
-    gpus: &mut [DetectedGpu],
-    explicit_binaries: &HashMap<String, PathBuf>,
-    search_dirs: &[PathBuf],
-) {
-    let Some(probe) = find_ze_probe(explicit_binaries, search_dirs) else {
-        tracing::debug!("no risc0 Intel worker to list the Level Zero devices with");
-        return;
-    };
-    // The probe must see every device, as a worker does before the host pins it.
-    let mut cmd = std::process::Command::new(&probe);
-    cmd.arg("--list-ze-devices")
-        .env_remove("ZE_AFFINITY_MASK")
-        .env_remove("ONEAPI_DEVICE_SELECTOR")
-        .env("RUST_LOG", "error");
-    // The order the mask counts in, as the dispatcher sets it for each worker (`gpu_env`).
-    if std::env::var_os("ZE_ENABLE_PCI_ID_DEVICE_ORDER").is_none() {
-        cmd.env("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1");
-    }
-    // A worker's start-up (a large binary, the SYCL runtime) takes longer than a GPU tool's.
-    let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        &mut cmd,
-        GPU_TOOL_TIMEOUT * 4,
-        256 * 1024,
-    );
-    let ran = matches!(
-        outcome,
-        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
-    );
-    let listing = parse_ze_device_list(&stdout);
-    if !ran || listing.is_empty() {
-        let why = if ran {
-            "no devices listed".to_string()
-        } else {
-            outcome.describe()
-        };
-        tracing::warn!(
-            "listing the Level Zero devices with {} failed ({why}); the Intel GPUs keep \
-             discovery's numbering, which is off by one where Level Zero also drives an Intel \
-             integrated GPU",
-            probe.display()
-        );
-        return;
-    }
-    let before: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
-    match apply_level_zero_indices(gpus, &listing) {
-        Ok(()) => {
-            let after: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
-            if after != before {
-                tracing::info!(
-                    "Intel GPUs numbered as Level Zero enumerates them (an integrated GPU counts \
-                     too): {before:?} -> {after:?}"
-                );
-            }
-        }
-        Err(e) => tracing::warn!("{e}; the Intel GPUs keep discovery's numbering"),
-    }
-}
-
-/// Detect Intel discrete GPUs: from sysfs on Linux, from the PnP display devices on Windows.
-fn detect_intel_gpus() -> Vec<DetectedGpu> {
+/// Detect Intel discrete GPUs: from sysfs on Linux, from the PnP display devices on Windows. Also
+/// how many other Intel GPUs the host has (an integrated one, or a card whose PCI address could
+/// not be read), which Level Zero numbers too (`number_by_level_zero`).
+fn detect_intel_gpus() -> (Vec<DetectedGpu>, usize) {
     #[cfg(windows)]
     {
         detect_intel_gpus_windows()
@@ -970,35 +1205,63 @@ fn detect_intel_gpus() -> Vec<DetectedGpu> {
     }
 }
 
-/// PowerShell that lists the PnP display devices as `name|PNPDeviceID|location|memory` lines:
-/// the location is `DEVPKEY_Device_LocationInfo` ("PCI bus 3, device 0, function 0"), the memory
-/// the adapter's `HardwareInformation.qwMemorySize` from its driver key (bytes; empty if absent).
-/// (WMI's `AdapterRAM` is a 32-bit field, capped at 4 GiB.)
+/// PowerShell that lists the PnP display devices as `name|PNPDeviceID|location|memory|bus|address`
+/// lines: the location is `DEVPKEY_Device_LocationInfo` ("PCI bus 3, device 0, function 0" in
+/// English, in the display language elsewhere: "PCI-Bus 3, Gerät 0, Funktion 0"), the memory the
+/// adapter's `HardwareInformation.qwMemorySize` from its driver key (bytes; empty if absent), and
+/// the bus and address `DEVPKEY_Device_BusNumber` and `DEVPKEY_Device_Address`, numbers in every
+/// language (see `pci_bus_id_from_bus_and_address`). (WMI's `AdapterRAM` is a 32-bit field, capped
+/// at 4 GiB.)
 #[cfg(any(windows, test))]
 #[cfg(windows)]
-const WINDOWS_DISPLAY_DEVICES_PS: &str = r#"Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | ForEach-Object { $loc = (Get-PnpDeviceProperty -InstanceId $_.PNPDeviceID -KeyName DEVPKEY_Device_LocationInfo -ErrorAction SilentlyContinue).Data; $drv = (Get-PnpDeviceProperty -InstanceId $_.PNPDeviceID -KeyName DEVPKEY_Device_Driver -ErrorAction SilentlyContinue).Data; $mem = ''; if ($drv) { $mem = (Get-ItemProperty ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv) -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize' }; '{0}|{1}|{2}|{3}' -f $_.Name, $_.PNPDeviceID, $loc, $mem }"#;
+const WINDOWS_DISPLAY_DEVICES_PS: &str = r#"Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | ForEach-Object { $p = @{}; Get-PnpDeviceProperty -InstanceId $_.PNPDeviceID -KeyName DEVPKEY_Device_LocationInfo,DEVPKEY_Device_Driver,DEVPKEY_Device_BusNumber,DEVPKEY_Device_Address -ErrorAction SilentlyContinue | ForEach-Object { $p[$_.KeyName] = $_.Data }; $mem = ''; if ($p['DEVPKEY_Device_Driver']) { $mem = (Get-ItemProperty ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $p['DEVPKEY_Device_Driver']) -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize' }; '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.Name, $_.PNPDeviceID, $p['DEVPKEY_Device_LocationInfo'], $mem, $p['DEVPKEY_Device_BusNumber'], $p['DEVPKEY_Device_Address'] }"#;
 
 /// Detect Intel discrete GPUs on Windows, which has no sysfs: list the PnP display devices
-/// through PowerShell and keep Intel's discrete parts (see `parse_windows_intel_gpus`).
+/// through PowerShell and keep Intel's discrete parts (see `parse_windows_intel_gpus`), and count
+/// the other Intel display devices.
 #[cfg(windows)]
-fn detect_intel_gpus_windows() -> Vec<DetectedGpu> {
-    query_windows_intel_gpus()
-        .into_iter()
-        .map(|(gpu, _)| gpu)
-        .collect()
+fn detect_intel_gpus_windows() -> (Vec<DetectedGpu>, usize) {
+    let (gpus, others) = query_windows_intel_gpus();
+    (gpus.into_iter().map(|(gpu, _)| gpu).collect(), others)
 }
 
-/// The VRAM of the Intel GPU at `pci_bus_id`, where the platform reports it: on Windows, from the
-/// adapter's driver key. `None` elsewhere or if unknown. By PCI address, not index: a card's index
-/// is Level Zero's (`number_intel_gpus_by_level_zero`), which this query does not know.
+/// The VRAM of the Intel GPU at `pci_bus_id`, where the platform reports it: on Windows, what its
+/// driver's key gave when the display devices were listed ([`INTEL_VRAM`]), else the kernel's figure
+/// for the adapter at that address (`windows_gpu_memory::dedicated_bytes_at`). `None` elsewhere or if
+/// unknown, which keeps SP1 off the card (`dispatcher::spawn_refusal`). By PCI address, not index: a
+/// card's index is Level Zero's (`number_intel_gpus_by_level_zero`), which this query does not know.
 pub fn intel_vram_bytes(pci_bus_id: &str) -> Option<u64> {
     #[cfg(windows)]
     {
         let pci = normalize_pci_bus_id(pci_bus_id);
-        query_windows_intel_gpus()
-            .into_iter()
-            .find(|(gpu, _)| gpu.pci_bus_id == pci)
-            .and_then(|(_, vram)| vram)
+        // Discovery lists the display devices; a process that has not asks once.
+        if INTEL_VRAM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            let _ = query_windows_intel_gpus();
+        }
+        let known = |pci: &str| {
+            INTEL_VRAM
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|sizes| sizes.get(pci).copied())
+        };
+        if let Some(bytes) = known(&pci) {
+            return Some(bytes);
+        }
+        let bytes = crate::windows_gpu_memory::dedicated_bytes_at(&pci)?;
+        remember_intel_vram(
+            INTEL_VRAM
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new),
+            &pci,
+            bytes,
+        );
+        known(&pci)
     }
     #[cfg(not(windows))]
     {
@@ -1007,12 +1270,60 @@ pub fn intel_vram_bytes(pci_bus_id: &str) -> Option<u64> {
     }
 }
 
-/// The Intel discrete GPUs on Windows with their VRAM (see `WINDOWS_DISPLAY_DEVICES_PS`).
+/// Each Intel GPU's memory on Windows, by PCI bus id: the first answer that gave a size for it
+/// ([`remember_intel_vram`]). A card's size does not change, and listing the display devices again
+/// at each use (a PowerShell and WMI query of up to 20 s, three times for each Intel slot at a
+/// start) let one slow or failed answer make a known card one of unknown size. `None` until the
+/// display devices have been listed in this process.
 #[cfg(windows)]
-fn query_windows_intel_gpus() -> Vec<(DetectedGpu, Option<u64>)> {
-    run_windows_display_devices_ps("Intel GPUs")
-        .map(|stdout| parse_windows_intel_gpus_with_vram(&stdout))
-        .unwrap_or_default()
+static INTEL_VRAM: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+
+/// Records `bytes` as the size of the card at `pci` unless one is known already: the first good
+/// answer stands.
+#[cfg(any(windows, test))]
+fn remember_intel_vram(known: &mut HashMap<String, u64>, pci: &str, bytes: u64) {
+    known.entry(pci.to_string()).or_insert(bytes);
+}
+
+/// The Intel discrete GPUs on Windows with their VRAM (see `WINDOWS_DISPLAY_DEVICES_PS`), each size
+/// also remembered in [`INTEL_VRAM`], and how many other Intel display devices there are
+/// (`other_intel_display_devices`).
+#[cfg(windows)]
+fn query_windows_intel_gpus() -> (Vec<(DetectedGpu, Option<u64>)>, usize) {
+    let Some(stdout) = run_windows_display_devices_ps("Intel GPUs") else {
+        let _ = INTEL_VRAM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new);
+        return (Vec::new(), 0);
+    };
+    let gpus = parse_windows_intel_gpus_with_vram(&stdout);
+    let others = other_intel_display_devices(&stdout, gpus.len());
+    let mut known = INTEL_VRAM.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_with(HashMap::new);
+    for (gpu, vram) in &gpus {
+        if let Some(bytes) = vram {
+            remember_intel_vram(known, &gpu.pci_bus_id, *bytes);
+        }
+    }
+    (gpus, others)
+}
+
+/// How many Intel PCI display devices `output` (`WINDOWS_DISPLAY_DEVICES_PS`) lists besides the
+/// `kept` discrete cards: integrated GPUs, and cards left out for an unreadable address. Level Zero
+/// numbers them too.
+#[cfg(any(windows, test))]
+fn other_intel_display_devices(output: &str, kept: usize) -> usize {
+    output
+        .lines()
+        .filter(|line| {
+            line.trim()
+                .split('|')
+                .nth(1)
+                .is_some_and(|id| id.trim().to_uppercase().starts_with("PCI\\VEN_8086&DEV_"))
+        })
+        .count()
+        .saturating_sub(kept)
 }
 
 /// The output of `WINDOWS_DISPLAY_DEVICES_PS`, or `None` (logged, as listing them for `what`) if
@@ -1021,7 +1332,7 @@ fn query_windows_intel_gpus() -> Vec<(DetectedGpu, Option<u64>)> {
 fn run_windows_display_devices_ps(what: &str) -> Option<String> {
     // PowerShell's own start-up takes a second or so: allow it more than a GPU tool.
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("powershell").args([
+        zkminer_prover_protocol::trust::powershell().args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
@@ -1067,7 +1378,7 @@ fn parse_windows_intel_gpus_with_vram(output: &str) -> Vec<(DetectedGpu, Option<
     let mut gpus: Vec<(DetectedGpu, Option<u64>)> = output
         .lines()
         .filter_map(|line| {
-            let mut parts = line.trim().splitn(4, '|');
+            let mut parts = line.trim().splitn(6, '|');
             let name = parts.next()?.trim();
             let pnp_id = parts.next()?.trim().to_uppercase();
             let location = parts.next().unwrap_or("").trim();
@@ -1075,12 +1386,22 @@ fn parse_windows_intel_gpus_with_vram(output: &str) -> Vec<(DetectedGpu, Option<
                 .next()
                 .and_then(|m| m.trim().parse::<u64>().ok())
                 .filter(|&m| m > 0);
+            let (bus, address) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
             let ids = pnp_id.strip_prefix("PCI\\VEN_8086&DEV_")?;
             let device_id = u16::from_str_radix(ids.get(..4)?, 16).ok()?;
             if !is_discrete_intel_device_id(device_id) {
                 return None;
             }
-            let pci_bus_id = pci_bus_id_from_location_info(location)?;
+            let Some(pci_bus_id) = display_device_pci_bus_id(bus, address, location) else {
+                // No worker can be pinned to a card without its address: say so, as nothing else
+                // would.
+                tracing::warn!(
+                    "the Intel GPU {name:?} ({pnp_id}) is left out: Windows gave no PCI address for \
+                     it (bus {bus:?}, address {address:?}, location {location:?}), so no worker can \
+                     be pinned to it"
+                );
+                return None;
+            };
             let name = if name.is_empty() {
                 intel_gpu_name_from_id(&format!("0x{device_id:04x}"))
             } else {
@@ -1106,8 +1427,32 @@ fn parse_windows_intel_gpus_with_vram(output: &str) -> Vec<(DetectedGpu, Option<
     gpus
 }
 
+/// A PnP display device's PCI address (`0000:bb:dd.f`): from its bus number and address
+/// (`pci_bus_id_from_bus_and_address`), which are numbers whatever the display language, else from
+/// its location text (`pci_bus_id_from_location_info`, which reads English only).
+#[cfg(any(windows, test))]
+fn display_device_pci_bus_id(bus: &str, address: &str, location: &str) -> Option<String> {
+    pci_bus_id_from_bus_and_address(bus, address)
+        .or_else(|| pci_bus_id_from_location_info(location))
+}
+
+/// `DEVPKEY_Device_BusNumber` and `DEVPKEY_Device_Address` (decimal) -> "0000:03:00.0". A PCI
+/// device's address is its device number in the high 16 bits and its function in the low 16 (the
+/// bus driver's `DEVICE_CAPABILITIES.Address`).
+#[cfg(any(windows, test))]
+fn pci_bus_id_from_bus_and_address(bus: &str, address: &str) -> Option<String> {
+    let bus: u32 = bus.trim().parse().ok()?;
+    let address: u32 = address.trim().parse().ok()?;
+    let (device, function) = (address >> 16, address & 0xffff);
+    if bus > 255 || device > 31 || function > 7 {
+        return None;
+    }
+    Some(format!("0000:{bus:02x}:{device:02x}.{function:x}"))
+}
+
 /// "PCI bus 3, device 0, function 0" (Windows' `DEVPKEY_Device_LocationInfo`, decimal) ->
-/// "0000:03:00.0".
+/// "0000:03:00.0". English only: other display languages word it otherwise, which is why the bus
+/// number and address are read first (`display_device_pci_bus_id`).
 #[cfg(any(windows, test))]
 fn pci_bus_id_from_location_info(location: &str) -> Option<String> {
     let mut nums = location
@@ -1152,23 +1497,35 @@ fn is_discrete_intel_sysfs_device(
     has_local_memory && !on_root_bus
 }
 
+/// sysfs's DRM class, where the AMD and Intel cards are found off Windows. None on Windows, which
+/// has no sysfs: there a path rooted at `/` is relative to the current drive, whose root any local
+/// account may create folders in.
+#[cfg(not(windows))]
+const DRM_CLASS: Option<&str> = Some("/sys/class/drm");
+#[cfg(windows)]
+const DRM_CLASS: Option<&str> = None;
+
 /// Detect Intel discrete GPUs via /sys/class/drm/card*/device/ (see
-/// `is_discrete_intel_sysfs_device`).
+/// `is_discrete_intel_sysfs_device`), and count the other Intel GPUs there (integrated ones, and
+/// any without a readable PCI address).
 #[cfg_attr(windows, allow(dead_code))]
-fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
-    let drm_base = Path::new("/sys/class/drm");
+fn detect_intel_gpus_sysfs() -> (Vec<DetectedGpu>, usize) {
+    let Some(drm_base) = DRM_CLASS.map(Path::new) else {
+        return (Vec::new(), 0);
+    };
     if !drm_base.is_dir() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
     let mut entries: Vec<_> = match std::fs::read_dir(drm_base) {
         Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), 0),
     };
     // Numeric cardN order (card10 must sort after card2, not before it).
     entries.sort_by_key(|e| card_number(&e.file_name().to_string_lossy()));
 
     let mut gpus = Vec::new();
+    let mut others = 0;
     let mut device_index: u32 = 0;
 
     for entry in entries {
@@ -1197,6 +1554,7 @@ fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
             &read_pci_slot_from_uevent(&device_dir.join("uevent")).unwrap_or_default(),
         );
         if pci_bus_id.is_empty() {
+            others += 1;
             continue;
         }
 
@@ -1206,6 +1564,7 @@ fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
             .and_then(|d| u16::from_str_radix(d.trim().trim_start_matches("0x"), 16).ok());
         let has_local_memory = device_dir.join("tile0").is_dir() || pci_bar2_nonempty(&device_dir);
         if !is_discrete_intel_sysfs_device(device_id, &pci_bus_id, has_local_memory) {
+            others += 1;
             continue;
         }
 
@@ -1223,7 +1582,7 @@ fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
         device_index += 1;
     }
 
-    gpus
+    (gpus, others)
 }
 
 /// An Intel discrete card's device memory as its driver reports it: `(total, used)` in bytes over its
@@ -1419,6 +1778,7 @@ fn parse_i915_mem_regions(b: &[u8]) -> Option<(u64, u64)> {
 
 /// Whether the Intel card at `pci_bus_id` is an Alchemist (Xe-HPG: Arc A-series, Arc Pro A, Flex)
 /// part, by its PCI device id (`0x56xx`). False where sysfs has no answer (not Linux, or no such card).
+#[cfg(not(windows))]
 pub fn intel_is_alchemist(pci_bus_id: &str) -> bool {
     let dev = Path::new("/sys/bus/pci/devices").join(pci_bus_id.to_ascii_lowercase());
     let read = |f: &str| std::fs::read_to_string(dev.join(f)).ok();
@@ -1429,7 +1789,15 @@ pub fn intel_is_alchemist(pci_bus_id: &str) -> bool {
             .is_some_and(is_alchemist_device_id)
 }
 
+/// Windows has no sysfs: false, the answer it always got there. Not read: there a path rooted at
+/// `/` is relative to the current drive, whose root any local account may create folders in.
+#[cfg(windows)]
+pub fn intel_is_alchemist(_pci_bus_id: &str) -> bool {
+    false
+}
+
 /// Alchemist's PCI device ids, `0x5690`..=`0x56ff` (Arc A770 `0x56a0`, A750 `0x56a1`, A380 `0x56a5`, ...).
+#[cfg_attr(windows, allow(dead_code))]
 fn is_alchemist_device_id(id: u32) -> bool {
     (0x5690..=0x56ff).contains(&id)
 }
@@ -1511,8 +1879,14 @@ fn detect_amd_gpus_windows(
     let Some(probe) = find_hip_probe(explicit_binaries, search_dirs) else {
         return Vec::new();
     };
+    // The probe starts the HIP runtime at Medium, which obeys whoever serves AMD's developer pipe:
+    // not while someone else may (paged there).
+    if let Some(why) = crate::windows_amd::devdriver_refusal() {
+        tracing::warn!("not listing the AMD GPUs with {}: {why}", probe.display());
+        return Vec::new();
+    }
     // The probe must see every device, whatever this process was started with.
-    let mut cmd = std::process::Command::new(&probe);
+    let mut cmd = probe_command(&probe);
     cmd.arg("--list-hip-devices")
         .env_remove("HIP_VISIBLE_DEVICES")
         .env_remove("ROCR_VISIBLE_DEVICES")
@@ -1630,7 +2004,10 @@ fn find_hip_probe(
 ) -> Option<PathBuf> {
     for backend in ALL_BACKENDS {
         if let Some(path) = explicit_binaries.get(*backend) {
-            if path.is_file() && infer_gpu_tag(path) == "rocm" {
+            if path.is_file()
+                && infer_gpu_tag(path) == "rocm"
+                && trusted_worker(path, WorkerSource::Configured)
+            {
                 return Some(path.clone());
             }
         }
@@ -1687,14 +2064,18 @@ fn parse_hip_device_list_with_vram(output: &str) -> Vec<(DetectedGpu, Option<u64
 /// Detect AMD GPUs via /sys/class/drm/card*/device/.
 #[cfg_attr(windows, allow(dead_code))]
 fn detect_amd_gpus() -> Vec<DetectedGpu> {
-    let drm_base = Path::new("/sys/class/drm");
+    let Some(drm_base) = DRM_CLASS.map(Path::new) else {
+        return Vec::new();
+    };
     if !drm_base.is_dir() {
         return Vec::new();
     }
 
     // HIP device indices from the kernel's KFD topology, which needs no ROCm install; rocm-smi's
     // where that cannot be read (and product names, where rocm-smi is installed).
-    let kfd_index = kfd_hip_indices(Path::new(KFD_TOPOLOGY));
+    let kfd_index = KFD_TOPOLOGY
+        .map(|topology| kfd_hip_indices(Path::new(topology)))
+        .unwrap_or_default();
     let rocm_info = query_rocm_smi_info();
 
     let mut entries: Vec<_> = match std::fs::read_dir(drm_base) {
@@ -1791,8 +2172,14 @@ fn detect_amd_gpus() -> Vec<DetectedGpu> {
     gpus
 }
 
-/// The kernel's KFD topology, which a host with only the amdgpu driver has.
-const KFD_TOPOLOGY: &str = "/sys/class/kfd/kfd/topology";
+/// The kernel's KFD topology, which a host with only the amdgpu driver has. None on Windows,
+/// which has no KFD: there a path rooted at `/` is relative to the current drive, whose root any
+/// local account may create folders in, and a tree there would name every AMD card's target (and
+/// `spawn_refusal` refuse every AMD slot the build has code for).
+#[cfg(not(windows))]
+const KFD_TOPOLOGY: Option<&str> = Some("/sys/class/kfd/kfd/topology");
+#[cfg(windows)]
+const KFD_TOPOLOGY: Option<&str> = None;
 
 /// A GPU node of the KFD topology.
 #[derive(Debug)]
@@ -1897,9 +2284,9 @@ fn first_gfx_target(bus: &str, sources: &[GfxTargetSource]) -> Option<String> {
 }
 
 /// The target of the AMD GPU at `bus` in the kernel's KFD topology, which a Linux host with the
-/// amdgpu driver has.
+/// amdgpu driver has. `None` on Windows, without a read ([`KFD_TOPOLOGY`]).
 fn kfd_gfx_target(bus: &str) -> Option<String> {
-    kfd_gpu(Path::new(KFD_TOPOLOGY), bus)?.gfx()
+    kfd_gpu(Path::new(KFD_TOPOLOGY?), bus)?.gfx()
 }
 
 /// The KFD node of the AMD GPU at `pci_bus_id`.
@@ -1916,9 +2303,10 @@ fn kfd_gpu(topology: &Path, pci_bus_id: &str) -> Option<KfdGpu> {
 /// device limits" for every queue it creates. ROCm 10.1 allows gfx12 8 GiB per XCC; there 4 GiB
 /// changes nothing, because the limit only decides which scratch ROCr gives back after its dispatch,
 /// and ROCr gives back any above an eighth of its scratch pool, at most 1 GiB per XCC, regardless
-/// (`AcquireQueueMainScratch`). `None` when the card's KFD node cannot be read.
+/// (`AcquireQueueMainScratch`). `None` when the card's KFD node cannot be read, and on Windows
+/// ([`KFD_TOPOLOGY`]).
 pub fn amd_max_scratch_bytes(pci_bus_id: &str) -> Option<u64> {
-    let gpu = kfd_gpu(Path::new(KFD_TOPOLOGY), pci_bus_id)?;
+    let gpu = kfd_gpu(Path::new(KFD_TOPOLOGY?), pci_bus_id)?;
     Some(max_scratch_bytes(gpu.num_xcc))
 }
 
@@ -1956,13 +2344,18 @@ fn parse_windows_amd_device_ids(output: &str) -> HashMap<String, u16> {
     output
         .lines()
         .filter_map(|line| {
-            let mut parts = line.trim().splitn(4, '|');
+            let mut parts = line.trim().splitn(6, '|');
             let _name = parts.next()?;
             let pnp_id = parts.next()?.trim().to_uppercase();
             let location = parts.next().unwrap_or("").trim();
+            let _memory = parts.next();
+            let (bus, address) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
             let ids = pnp_id.strip_prefix("PCI\\VEN_1002&DEV_")?;
             let device_id = u16::from_str_radix(ids.get(..4)?, 16).ok()?;
-            Some((pci_bus_id_from_location_info(location)?, device_id))
+            Some((
+                display_device_pci_bus_id(bus, address, location)?,
+                device_id,
+            ))
         })
         .collect()
 }
@@ -2061,11 +2454,17 @@ pub fn normalize_pci_bus_id(id: &str) -> String {
         return id;
     };
     let (domain, rest) = id.split_at(first_colon);
-    // Trim an over-long domain to its last 4 hex digits ("00000000" -> "0000").
-    if domain.len() > 4 {
-        format!("{}{}", &domain[domain.len() - 4..], rest)
-    } else {
-        id
+    // Trim an over-long domain to its last 4 hex digits ("00000000" -> "0000"). By `get`: the
+    // text comes from tools, drivers and files, and an offset inside a character of a malformed
+    // one leaves it as it is (it then matches no card) instead of panicking.
+    let last4 = domain
+        .len()
+        .checked_sub(4)
+        .filter(|cut| *cut > 0)
+        .and_then(|cut| domain.get(cut..));
+    match last4 {
+        Some(last4) => format!("{last4}{rest}"),
+        None => id,
     }
 }
 
@@ -2248,7 +2647,8 @@ pub fn worker_search_dirs(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
 pub fn pq_unit_binary(search_dirs: &[PathBuf]) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os(PQ_UNIT_ENV).filter(|p| !p.is_empty()) {
         let p = PathBuf::from(p);
-        return (p.is_file() && is_executable(&p)).then_some(p);
+        return (p.is_file() && is_executable(&p) && trusted_worker(&p, WorkerSource::Variable))
+            .then_some(p);
     }
     search_in_dirs(PQ_UNIT_BINARY, &worker_search_dirs(search_dirs))
         .or_else(|| search_in_path(PQ_UNIT_BINARY))
@@ -2301,7 +2701,9 @@ pub fn survey_workers(
         //    0. Putting `worker_binaries = { sp1 = "..." }` in `config.toml`, the documented way to pin
         //    a binary, reverted every property this module exists to provide, without a warning.
         if let Some(path) = explicit_binaries.get(*backend) {
-            if path.is_file() {
+            // One that may not be run (`trusted_worker`, which said why) is passed over as a
+            // missing one is: the search below takes the first that may.
+            if path.is_file() && trusted_worker(path, WorkerSource::Configured) {
                 let gpu_tag = infer_gpu_tag(path);
                 let cuda_cards: Vec<&DetectedGpu> =
                     if gpu_tag == "generic" && drives_cuda_without_visibility_pin(backend) {
@@ -2340,7 +2742,7 @@ pub fn survey_workers(
                     }
                 }
                 continue;
-            } else {
+            } else if !path.is_file() {
                 tracing::warn!(
                     "Configured worker binary for {backend} not found at {}",
                     path.display()
@@ -2568,6 +2970,7 @@ pub fn worker_device_id(w: &DiscoveredWorker) -> String {
 const VISIBILITY_VARS: &[(&str, &str)] = &[
     ("cuda", "CUDA_VISIBLE_DEVICES"),
     ("rocm", "HIP_VISIBLE_DEVICES"),
+    ("rocm", "ROCR_VISIBLE_DEVICES"),
     ("intel", "ZE_AFFINITY_MASK"),
 ];
 
@@ -3155,7 +3558,10 @@ fn worker_file_name(bin_name: &str) -> String {
 fn search_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in dirs {
         let candidate = dir.join(worker_file_name(bin_name));
-        if candidate.is_file() && is_executable(&candidate) {
+        if candidate.is_file()
+            && is_executable(&candidate)
+            && trusted_worker(&candidate, WorkerSource::SearchDir)
+        {
             return Some(candidate);
         }
     }
@@ -3164,13 +3570,204 @@ fn search_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 
 fn search_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    for dir in path_search_dirs(&path_var) {
         let candidate = dir.join(worker_file_name(bin_name));
-        if candidate.is_file() && is_executable(&candidate) {
+        if candidate.is_file()
+            && is_executable(&candidate)
+            && trusted_worker(&candidate, WorkerSource::Path)
+        {
             return Some(candidate);
         }
     }
     None
+}
+
+/// The directories of `PATH` (`path_var`) searched for a worker: only the absolute ones. An empty
+/// or relative entry names a directory below the miner's current one, wherever it was started from
+/// (a downloads folder, `/tmp`), and what is found there runs as the miner's account, key access
+/// included.
+fn path_search_dirs(path_var: &std::ffi::OsStr) -> Vec<PathBuf> {
+    zkminer_prover_protocol::trust::path_dirs(path_var)
+}
+
+/// Windows: the worker binaries on `PATH` (`zkminer-prove*.exe` in [`path_search_dirs`]), for
+/// `zkminer doctor`'s check of who can replace what the miner runs. Every one, trusted or not
+/// ([`trusted_path_hit`]).
+#[cfg(windows)]
+pub fn workers_on_path() -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for dir in path_search_dirs(&path_var) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        found.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let n = n.to_ascii_lowercase();
+                    n.starts_with("zkminer-prove") && n.ends_with(".exe")
+                })
+        }));
+    }
+    found
+}
+
+/// Where discovery found a worker binary, for [`trusted_worker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerSource {
+    /// `[prover] worker_binaries`.
+    Configured,
+    /// A directory searched for workers: `[prover] worker_search_paths`, `~/.zkminer/provers`,
+    /// the miner's own directory.
+    SearchDir,
+    /// A directory of `PATH`.
+    Path,
+    /// `ZKMINER_RISC0_PQ_UNIT`.
+    Variable,
+}
+
+impl WorkerSource {
+    fn said(self) -> &'static str {
+        match self {
+            WorkerSource::Configured => "named in [prover] worker_binaries",
+            WorkerSource::SearchDir => "found where workers are looked for",
+            WorkerSource::Path => "found on PATH",
+            WorkerSource::Variable => "named by ZKMINER_RISC0_PQ_UNIT",
+        }
+    }
+}
+
+/// Windows: why the worker binary `candidate` may not be run, wherever it was found: someone else
+/// could replace it, a directory on the way to it, a library beside it, a link on the way, or a
+/// Low-integrity process of this account could
+/// (`zkminer_prover_protocol::trust::start_refusal`); for an SP1 worker also the server it runs
+/// ([`sp1_server_paths`]). With what to do about it. `None` if nothing is wrong. Asked once per
+/// path in a process.
+#[cfg(windows)]
+pub fn worker_refusal(candidate: &Path) -> Option<String> {
+    use zkminer_prover_protocol::trust::start_refusal;
+    start_refusal(candidate).or_else(|| {
+        sp1_server_paths(candidate).iter().find_map(|path| {
+            start_refusal(path).map(|why| format!("the SP1 server it runs: {why}"))
+        })
+    })
+}
+
+/// Windows: what an SP1 worker binary at `worker` has run besides itself, at Medium
+/// (`--install-bundled-server`, `--install-artifacts`) and at Low: the server builds and their
+/// helpers shipped beside it (`sp1-gpu-server*` with their `-lib` directories,
+/// `groth16_gpu_helper.exe`, `r1cs_solve_plan.exe`), and `~/.sp1/bin`, where the server is
+/// installed and run from, with what is there. Nothing for any other binary.
+#[cfg(windows)]
+fn sp1_server_paths(worker: &Path) -> Vec<PathBuf> {
+    sp1_server_paths_in(worker, dirs::home_dir().as_deref())
+}
+
+/// [`sp1_server_paths`] with the home `home`. Where `~/.sp1/bin` is not there yet (a first run),
+/// the nearest of `~/.sp1` and the home that is: the server is installed below it, at Medium,
+/// before it first runs, and what the miner makes there gets who may change it from there (a
+/// `~/.sp1` that is a junction to another drive is caught here, before anything is installed).
+#[cfg(windows)]
+fn sp1_server_paths_in(worker: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let name = worker
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !name.starts_with("zkminer-prove-sp1") {
+        return Vec::new();
+    }
+    let servers_in = |dir: &Path| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .is_some_and(|n| {
+                        n.starts_with("sp1-gpu-server")
+                            || n == "groth16_gpu_helper.exe"
+                            || n == "r1cs_solve_plan.exe"
+                    })
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let mut paths = worker.parent().map(servers_in).unwrap_or_default();
+    if let Some(home) = home {
+        let bin = home.join(".sp1").join("bin");
+        if bin.is_dir() {
+            paths.push(bin.clone());
+            paths.extend(servers_in(&bin));
+        } else if let Some(nearest) = [home.join(".sp1"), home.to_path_buf()]
+            .into_iter()
+            .find(|path| std::fs::symlink_metadata(path).is_ok())
+        {
+            paths.push(nearest);
+        }
+    }
+    paths
+}
+
+/// Whether the worker binary `candidate`, found where `source` says, may be run. What discovery
+/// takes runs as the miner's account, at Medium for the GPU listings and the installs: a directory
+/// can be writable by more than its owner (a `D:\zk` or `C:\tools` made at the root of a drive
+/// inherits Modify for Authenticated Users; a group-writable `/usr/local/bin`), can be another
+/// user's own, can stand below a directory another user may rename or a link one may point
+/// elsewhere, or (Windows) carry a Low label, which lets a worker that ran a requester's guest
+/// change it. On Windows every binary, wherever it was found, is held to the rule
+/// ([`worker_refusal`]); elsewhere one found on `PATH` is
+/// (`zkminer_prover_protocol::trust::replace_refusal`), and `zkminer doctor` reports on the rest.
+/// One that fails is skipped, with a warning (once per path; on Windows `PAGE: WORKER-REPLACEABLE`)
+/// naming what is wrong and what to do: its backend then has no worker before anything is claimed.
+fn trusted_worker(candidate: &Path, source: WorkerSource) -> bool {
+    #[cfg(windows)]
+    let why = worker_refusal(candidate);
+    #[cfg(not(windows))]
+    let why = (source == WorkerSource::Path)
+        .then(|| zkminer_prover_protocol::trust::replace_refusal(candidate))
+        .flatten()
+        .map(|why| {
+            format!(
+                "{why}. Install the workers beside the miner or in a directory only root and this \
+                 user can write"
+            )
+        });
+    let Some(why) = why else {
+        return true;
+    };
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if WARNED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(candidate.to_path_buf())
+    {
+        // Windows: a page (once per program), as every such program used to run: its backend has
+        // no worker on this host until it is mended, and nothing else says so in `pages.log`. A
+        // lock held for that backend is then one the host cannot prove (no worker of it is
+        // registered), not the job's fault.
+        #[cfg(windows)]
+        tracing::error!(
+            "PAGE: WORKER-REPLACEABLE — not running {} ({}): {why}",
+            candidate.display(),
+            source.said()
+        );
+        #[cfg(not(windows))]
+        tracing::warn!(
+            "not running {} ({}): {why}",
+            candidate.display(),
+            source.said()
+        );
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -3479,30 +4076,133 @@ mod tests {
         assert!(listing[0].integrated);
         assert_eq!(listing[2].pci_bus_id, "0000:0a:00.0");
         let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
-        apply_level_zero_indices(&mut gpus, &listing).unwrap();
+        assert!(number_by_level_zero(&mut gpus, Ok(listing.as_slice()), 1).is_empty());
+        assert_eq!(gpus.len(), 2);
         assert_eq!(gpus[0].device_index, 1);
         assert_eq!(gpus[1].device_index, 2);
     }
 
+    /// A card Level Zero cannot be asked to pin gets no worker: kept on discovery's numbering (as
+    /// these cards used to be), its worker would drive another device. The others keep the index
+    /// the listing gives them.
     #[test]
-    fn level_zero_numbering_is_all_or_nothing() {
-        // A card the listing does not have: nobody is renumbered.
+    fn a_card_level_zero_cannot_pin_is_left_out() {
+        // A card the listing does not have: left out; the listed one is numbered as listed (its
+        // discovery index, 0, is the integrated GPU's).
         let listing = parse_ze_device_list(concat!(
             "ze|0|0|0000:00:02.0|1|0x7d55|iGPU\n",
             "ze|0|1|0000:03:00.0|0|0xe20b|B580\n",
         ));
         let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
-        assert!(apply_level_zero_indices(&mut gpus, &listing).is_err());
-        assert_eq!((gpus[0].device_index, gpus[1].device_index), (0, 1));
+        let left_out = number_by_level_zero(&mut gpus, Ok(listing.as_slice()), 1);
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(left_out[0].contains("0000:0a:00.0"), "{left_out:?}");
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(
+            (gpus[0].pci_bus_id.as_str(), gpus[0].device_index),
+            ("0000:03:00.0", 1)
+        );
         // Two cards on two drivers at the same index: the mask could not tell them apart.
         let listing = parse_ze_device_list(concat!(
             "ze|0|0|0000:03:00.0|0|0xe20b|B580\n",
             "ze|1|0|0000:0a:00.0|0|0x56a0|A770\n",
         ));
-        assert!(apply_level_zero_indices(&mut gpus, &listing).is_err());
-        assert_eq!((gpus[0].device_index, gpus[1].device_index), (0, 1));
+        let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
+        assert_eq!(
+            number_by_level_zero(&mut gpus, Ok(listing.as_slice()), 0).len(),
+            2
+        );
+        assert!(gpus.is_empty());
+        // An integrated GPU on a driver of its own, at the first card's index: the mask would give
+        // that card's worker both. The card at an index no other driver has keeps it.
+        let listing = parse_ze_device_list(concat!(
+            "ze|0|0|0000:00:02.0|1|0x46a6|iGPU\n",
+            "ze|1|0|0000:03:00.0|0|0xe20b|B580\n",
+            "ze|1|1|0000:0a:00.0|0|0x56a0|A770\n",
+        ));
+        let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
+        let left_out = number_by_level_zero(&mut gpus, Ok(listing.as_slice()), 1);
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(left_out[0].contains("0000:03:00.0"), "{left_out:?}");
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(
+            (gpus[0].pci_bus_id.as_str(), gpus[0].device_index),
+            ("0000:0a:00.0", 1)
+        );
         // A worker that predates the flag prints no `ze|` lines.
         assert!(parse_ze_device_list("0|0000:03:00.0|0|1|x\n").is_empty());
+    }
+
+    /// W11-e-multigpu-2: Intel cards left out are paged only where a worker would have started on
+    /// one. A host with no Intel worker installed (an Arc kept for the display beside the NVIDIA
+    /// cards it mines on) got the page at every start, naming a worker its operator never meant to
+    /// install; it gets an info line. A configured Intel build is such a worker.
+    #[test]
+    fn left_out_intel_cards_are_paged_only_where_a_worker_would_start() {
+        assert_eq!(unpinned_intel_report(&[], true, true), None);
+        let left_out = vec!["Arc B580 at 0000:03:00.0: Level Zero does not list it".to_string()];
+        let (page, message) = unpinned_intel_report(&left_out, true, true).unwrap();
+        assert!(page);
+        assert!(
+            message.contains("0000:03:00.0") && message.contains("--list-ze-devices"),
+            "{message}"
+        );
+        // Only SP1's Intel worker installed: the page says to add the worker that lists the
+        // cards, not to check one that is not there.
+        let (page, message) = unpinned_intel_report(&left_out, true, false).unwrap();
+        assert!(page);
+        assert!(
+            message.contains("Install zkminer-prove-risc0-intel")
+                && !message.contains("Check that"),
+            "{message}"
+        );
+        let (page, message) = unpinned_intel_report(&left_out, false, false).unwrap();
+        assert!(!page);
+        assert!(
+            message.contains("no Intel worker is installed") && message.contains("0000:03:00.0"),
+            "{message}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let risc0 = dir.path().join(worker_file_name(&worker_binary_name(
+            BACKEND_RISC0,
+            "intel",
+        )));
+        std::fs::write(&risc0, b"x").unwrap();
+        let explicit = HashMap::from([(BACKEND_RISC0.to_string(), risc0)]);
+        assert!(intel_worker_found(&explicit, &[]));
+    }
+
+    /// Without Level Zero's listing, discovery's numbering is kept where it is Level Zero's (no
+    /// other Intel GPU on the host), and nothing is pinned beside an integrated GPU, which Level
+    /// Zero numbers first: there a worker pinned by discovery's index 0 drove the integrated GPU.
+    #[test]
+    fn without_a_listing_no_card_is_pinned_beside_another_intel_gpu() {
+        let cards = || vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
+        let mut gpus = cards();
+        assert!(number_by_level_zero(&mut gpus, Err("it timed out"), 0).is_empty());
+        assert_eq!(
+            gpus.iter().map(|g| g.device_index).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        let mut gpus = cards();
+        let left_out = number_by_level_zero(&mut gpus, Err("it timed out"), 1);
+        assert!(gpus.is_empty());
+        assert_eq!(left_out.len(), 2);
+        assert!(left_out[0].contains("it timed out"), "{left_out:?}");
+        // What counts as another Intel GPU on Windows: an Intel PCI display device not kept as a card.
+        let out = [
+            r"AMD Radeon(TM) Graphics|PCI\VEN_1002&DEV_13C0&SUBSYS_D0001458&REV_C9\4&1&0&0|PCI bus 19, device 0, function 0||25|0",
+            r"Intel(R) Arc(TM) B580 Graphics|PCI\VEN_8086&DEV_E20B&SUBSYS_11001849&REV_00\6&1&0&0|PCI bus 3, device 0, function 0|12884901888|3|0",
+            r"Intel(R) Graphics|PCI\VEN_8086&DEV_7D55&SUBSYS_00000000&REV_08\3&1&0&10|PCI bus 0, device 2, function 0||0|131072",
+        ]
+        .join("\r\n");
+        let kept = parse_windows_intel_gpus_with_vram(&out).len();
+        assert_eq!(kept, 1);
+        assert_eq!(other_intel_display_devices(&out, kept), 1);
+        assert_eq!(
+            other_intel_display_devices(&out.replace("DEV_7D55", "DEV_E20B"), 2),
+            0
+        );
     }
 
     #[test]
@@ -3909,6 +4609,17 @@ mod tests {
         assert_eq!(amd_gfx_target("0000:03:00.0"), None);
     }
 
+    /// Windows names no KFD topology, so the KFD source answers nothing and reads nothing (a tree
+    /// at the current drive's root is anybody's): the target is the HIP runtime's, else the PCI
+    /// device id's, as before.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_no_kfd_topology() {
+        assert_eq!(KFD_TOPOLOGY, None);
+        assert_eq!(kfd_gfx_target("0000:03:00.0"), None);
+        assert_eq!(amd_max_scratch_bytes("0000:03:00.0"), None);
+    }
+
     #[test]
     fn worker_binary_names() {
         assert_eq!(
@@ -4207,6 +4918,26 @@ mod tests {
         assert_eq!(gpus[0].pci_bus_id, "0000:01:00.0");
         // And the canonical form must match what the TUI produces from sysfs.
         assert_eq!(normalize_pci_bus_id("0000:41:00.0"), gpus[1].pci_bus_id);
+    }
+
+    /// A malformed bus id (from a tool, a driver or a file) is left as it is, lowercased and
+    /// trimmed: never a panic on a byte offset inside a character.
+    #[test]
+    fn a_malformed_bus_id_is_kept_not_a_panic() {
+        for (raw, want) in [
+            ("€€:01:00.0", "€€:01:00.0"),
+            ("0\u{e9}000:01:00.0", "0\u{e9}000:01:00.0"),
+            ("ab€cde:01:00.0", "ab€cde:01:00.0"),
+            ("€", "€"),
+            (":", ":"),
+            ("", ""),
+        ] {
+            assert_eq!(normalize_pci_bus_id(raw), want, "{raw:?}");
+        }
+        // Well formed ones as before, a non-ASCII prefix on an 8-digit domain included.
+        assert_eq!(normalize_pci_bus_id(" 00000000:01:00.0 "), "0000:01:00.0");
+        assert_eq!(normalize_pci_bus_id("€0000000:01:00.0"), "0000:01:00.0");
+        assert_eq!(normalize_pci_bus_id("0000:01:00.0"), "0000:01:00.0");
     }
 
     #[test]
@@ -4533,5 +5264,293 @@ mod tests {
         assert!(is_discrete_intel_device_id(0x0bd5));
         assert!(!is_discrete_intel_device_id(0x7d55));
         assert!(!is_discrete_intel_device_id(0xa7a0));
+    }
+
+    /// Windows words a PCI device's location text in its display language, so on a Windows that
+    /// is not English every Intel card was dropped. Its bus number and address are numbers in every
+    /// language, and are what the card's address is read from; the English text is the fallback
+    /// for a line that lacks them, as one from the older listing did.
+    #[test]
+    fn a_display_device_is_found_whatever_the_display_language() {
+        for location in [
+            "PCI bus 3, device 0, function 0",
+            "PCI-Bus 3, Gerät 0, Funktion 0",
+            "Bus PCI 3, périphérique 0, fonction 0",
+            "PCI バス 3、デバイス 0、機能 0",
+            "",
+        ] {
+            let line = format!(
+                r"Intel(R) Arc(TM) B580 Graphics|PCI\VEN_8086&DEV_E20B&SUBSYS_11001849&REV_00\6&1&0&0|{location}|12884901888|3|0"
+            );
+            let gpus = parse_windows_intel_gpus_with_vram(&line);
+            assert_eq!(gpus.len(), 1, "{location}");
+            assert_eq!(gpus[0].0.pci_bus_id, "0000:03:00.0", "{location}");
+            assert_eq!(gpus[0].1, Some(12884901888), "{location}");
+            let amd = parse_windows_amd_device_ids(&format!(
+                r"AMD Radeon RX 9070 XT|PCI\VEN_1002&DEV_7550&SUBSYS_0E321002&REV_C0\6&2&0&0|{location}||3|0"
+            ));
+            assert_eq!(amd.get("0000:03:00.0"), Some(&0x7550), "{location}");
+        }
+        // Device 2, function 1 is address 0x0002_0001.
+        assert_eq!(
+            pci_bus_id_from_bus_and_address("0", "131073").as_deref(),
+            Some("0000:00:02.1")
+        );
+        assert_eq!(
+            pci_bus_id_from_bus_and_address(" 129 ", "2031623").as_deref(),
+            Some("0000:81:1f.7")
+        );
+        for (bus, address) in [
+            ("256", "0"),
+            ("1", "2097152"),
+            ("1", "8"),
+            ("", "0"),
+            ("x", "0"),
+        ] {
+            assert_eq!(
+                pci_bus_id_from_bus_and_address(bus, address),
+                None,
+                "{bus} {address}"
+            );
+        }
+        // Without the numbers (the older four-field line), the English text still gives the
+        // address; another language's gives none, and the card is left out (with a warning).
+        let older = r"Intel(R) Arc(TM) B580 Graphics|PCI\VEN_8086&DEV_E20B&SUBSYS_11001849&REV_00\6&1&0&0|PCI bus 3, device 0, function 0|12884901888";
+        assert_eq!(parse_windows_intel_gpus_with_vram(older).len(), 1);
+        let older_german = older.replace(
+            "PCI bus 3, device 0, function 0",
+            "PCI-Bus 3, Gerät 0, Funktion 0",
+        );
+        assert!(parse_windows_intel_gpus_with_vram(&older_german).is_empty());
+    }
+
+    /// An Intel card's size is the first answer that gave one: a later answer without it, or with
+    /// another figure, does not replace it.
+    #[test]
+    fn an_intel_cards_size_is_its_first_answer() {
+        let mut known = HashMap::new();
+        remember_intel_vram(&mut known, "0000:03:00.0", 12 << 30);
+        remember_intel_vram(&mut known, "0000:03:00.0", 1 << 30);
+        remember_intel_vram(&mut known, "0000:04:00.0", 16 << 30);
+        assert_eq!(known.get("0000:03:00.0"), Some(&(12 << 30)));
+        assert_eq!(known.get("0000:04:00.0"), Some(&(16 << 30)));
+        assert_eq!(known.get("0000:05:00.0"), None);
+    }
+
+    /// An `nvidia-smi` listing whose output did not all arrive is no answer (the caller falls
+    /// back), never an empty listing: read as one, a host with NVIDIA cards started no CUDA worker
+    /// for the whole run. A whole answer is read as it stands, an empty one included.
+    #[test]
+    fn an_unfinished_nvidia_smi_listing_is_no_answer() {
+        use zkminer_prover_protocol::proc::Outcome;
+        let line = "0, NVIDIA GeForce RTX 5090, 00000000:01:00.0, 12.0\n";
+        let cut = || Outcome::Incomplete {
+            success: true,
+            stderr: String::new(),
+        };
+        let whole = || Outcome::Ran {
+            success: true,
+            code: Some(0),
+            stderr: String::new(),
+        };
+        assert!(nvidia_gpus_from_smi(&cut(), "").is_none());
+        assert!(nvidia_gpus_from_smi(&cut(), line).is_none());
+        assert_eq!(nvidia_gpus_from_smi(&whole(), "").map(|g| g.len()), Some(0));
+        let gpus = nvidia_gpus_from_smi(&whole(), line).unwrap();
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].pci_bus_id, "0000:01:00.0");
+        assert_eq!(gpus[0].compute_cap, Some((12, 0)));
+    }
+
+    /// `PATH`'s empty and relative entries (below the miner's current directory) are not searched
+    /// for a worker, on any system; its absolute ones are, in order.
+    #[test]
+    fn path_search_skips_relative_entries() {
+        #[cfg(windows)]
+        {
+            let path = std::ffi::OsString::from(r"C:\a;;bin;.\here;\no-drive;D:rel;C:\b");
+            assert_eq!(
+                path_search_dirs(&path),
+                [PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let path = std::ffi::OsString::from("/a::bin:./here:/b");
+            assert_eq!(path_search_dirs(&path), ["/a", "/b"].map(PathBuf::from));
+        }
+    }
+
+    /// Windows, on this host's file system: a worker on `PATH` is run only when no one else owns
+    /// or can replace it, its directory or a directory above (the rule's own cases are tested in
+    /// `zkminer_prover_protocol::trust`), and one in a directory Authenticated Users may write is
+    /// not.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_worker_others_can_write_is_refused() {
+        use zkminer_prover_protocol::trust::replace_refusal;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("zkminer-prove-risc0-rocm.exe");
+        std::fs::write(&file, b"").unwrap();
+        let before = replace_refusal(&file);
+        assert_eq!(
+            trusted_worker(&file, WorkerSource::Path),
+            before.is_none(),
+            "{before:?}"
+        );
+        let out = std::process::Command::new("icacls")
+            .arg(dir.path())
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // Another file: the rule's answer for a path is kept for the process.
+        let other = dir.path().join("zkminer-prove-sp1.exe");
+        std::fs::write(&other, b"").unwrap();
+        let why = replace_refusal(&other).unwrap();
+        assert!(
+            before.is_some() || why.contains("can be written by Authenticated Users (S-1-5-11)"),
+            "{why}"
+        );
+        assert!(!trusted_worker(&other, WorkerSource::Path));
+    }
+
+    /// Windows, on this host's file system: a worker found in a directory searched for workers,
+    /// named in `[prover] worker_binaries` or by `ZKMINER_RISC0_PQ_UNIT` is held to the rule a
+    /// `PATH` one is. One in a directory Authenticated Users may write (what a folder made at a
+    /// drive's root inherits) is passed over, and the refusal says what to do (no longer: name it
+    /// in `worker_binaries`); one in the profile, where the README installs them, is taken.
+    #[cfg(windows)]
+    #[test]
+    fn workers_wherever_found_are_held_to_the_rule() {
+        let base = tempfile::tempdir().unwrap();
+        let (clean, open) = (base.path().join("provers"), base.path().join("open"));
+        let name = worker_binary_name("risc0", "rocm");
+        let file = worker_file_name(&name);
+        for dir in [&clean, &open] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join(&file), b"").unwrap();
+        }
+        let out = std::process::Command::new("icacls")
+            .arg(&open)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // Whatever stands above the temporary directory on this host is not this test's.
+        if worker_refusal(&clean.join(&file)).is_none() {
+            assert_eq!(
+                search_in_dirs(&name, &[open.clone(), clean.clone()]),
+                Some(clean.join(&file))
+            );
+        }
+        let why = worker_refusal(&open.join(&file)).unwrap();
+        assert!(why.contains("Authenticated Users (S-1-5-11)"), "{why}");
+        assert!(
+            why.contains("icacls") && !why.contains("worker_binaries"),
+            "{why}"
+        );
+        assert!(!trusted_worker(&open.join(&file), WorkerSource::Configured));
+        assert!(!trusted_worker(&open.join(&file), WorkerSource::Variable));
+        assert_eq!(search_in_dirs(&name, std::slice::from_ref(&open)), None);
+        // The README's layout: workers below the profile's `.zkminer` (here the test's own home).
+        let home = dirs::home_dir().unwrap();
+        let provers = home.join(".zkminer").join("provers");
+        std::fs::create_dir_all(&provers).unwrap();
+        let ours = provers.join(format!("zkminer-trust-layout-{}.exe", std::process::id()));
+        std::fs::write(&ours, b"").unwrap();
+        let found = worker_refusal(&ours);
+        let _ = std::fs::remove_file(&ours);
+        assert_eq!(found, None, "the README layout below {}", home.display());
+    }
+
+    /// Windows: an SP1 worker brings the server builds and helpers shipped beside it and
+    /// `~/.sp1/bin` into its check, and one of them that others can write refuses the worker.
+    #[cfg(windows)]
+    #[test]
+    fn an_sp1_worker_is_held_to_the_rule_for_its_server_too() {
+        let layout = |open_lib: bool| {
+            let base = tempfile::tempdir().unwrap();
+            let lib = base.path().join("sp1-gpu-server-hip-lib");
+            std::fs::create_dir(&lib).unwrap();
+            for file in [
+                "zkminer-prove-sp1.exe",
+                "sp1-gpu-server-hip.exe",
+                "groth16_gpu_helper.exe",
+                "unrelated.txt",
+            ] {
+                std::fs::write(base.path().join(file), b"").unwrap();
+            }
+            if open_lib {
+                let out = std::process::Command::new("icacls")
+                    .arg(&lib)
+                    .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
+            base
+        };
+        let clean = layout(false);
+        let worker = clean.path().join("zkminer-prove-sp1.exe");
+        let paths = sp1_server_paths(&worker);
+        for expected in [
+            "sp1-gpu-server-hip.exe",
+            "sp1-gpu-server-hip-lib",
+            "groth16_gpu_helper.exe",
+        ] {
+            assert!(paths.contains(&clean.path().join(expected)), "{paths:?}");
+        }
+        assert!(!paths.contains(&clean.path().join("unrelated.txt")));
+        assert!(sp1_server_paths(&clean.path().join("zkminer-prove-risc0-cuda.exe")).is_empty());
+        // Whatever stands above the temporary directory on this host is not this test's.
+        let before = worker_refusal(&worker);
+        let open = layout(true);
+        let why = worker_refusal(&open.path().join("zkminer-prove-sp1.exe")).unwrap();
+        assert!(
+            before.is_some() || why.starts_with("the SP1 server it runs: "),
+            "{why}"
+        );
+        assert!(why.contains("Authenticated Users (S-1-5-11)"), "{why}");
+    }
+
+    /// Windows: before `~/.sp1/bin` is there (a first run), an SP1 worker brings the nearest of
+    /// `~/.sp1` and the home into its check, so a `~/.sp1` that is a junction to a directory others
+    /// can write refuses the worker before the server is installed through it.
+    #[cfg(windows)]
+    #[test]
+    fn a_first_run_checks_where_the_sp1_server_will_be_installed() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home");
+        let elsewhere = base.path().join("big-drive-sp1");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let worker = base.path().join("zkminer-prove-sp1.exe");
+        std::fs::write(&worker, b"MZ").unwrap();
+        // Nothing yet: the home itself.
+        assert!(sp1_server_paths_in(&worker, Some(&home)).contains(&home));
+        let out = std::process::Command::new("icacls")
+            .arg(&elsewhere)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let sp1 = home.join(".sp1");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&sp1)
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let paths = sp1_server_paths_in(&worker, Some(&home));
+        let why = zkminer_prover_protocol::trust::start_refusal(&sp1);
+        let _ = std::fs::remove_dir(&sp1);
+        assert!(paths.contains(&sp1), "{paths:?}");
+        // Whatever stands above the temporary directory on this host is not this test's.
+        if zkminer_prover_protocol::trust::start_refusal(&home).is_none() {
+            let why = why.expect("a ~/.sp1 that leads where others can write");
+            assert!(why.contains("Authenticated Users (S-1-5-11)"), "{why}");
+        }
     }
 }

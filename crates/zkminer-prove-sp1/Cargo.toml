@@ -24,7 +24,7 @@ sp1-sdk = { version = "6.0", features = ["blocking", "cuda"] }
 # Directly only for `build::groth16_circuit_artifacts_dir`, which sp1-sdk 6.8 no longer re-exports;
 # sp1-sdk depends on it already.
 sp1-prover = "6.0"
-# Asks the server how big SP1's circuit download is, for its progress bar.
+# Downloads SP1's Groth16 circuit, pinned by length and hash (`circuit_install`).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # For the version `sp1-gpu-server --version` must report (the SDK downloads another otherwise, which
 # a worker that has run a guest has no network for), and for a stand-in server's in the tests.

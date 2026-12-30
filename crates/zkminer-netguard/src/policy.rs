@@ -120,6 +120,12 @@ pub enum Denied {
     /// host, until a round on that network holds everything it names (review round 5, cross-1:
     /// this was [`Denied::Nat64Unsettled`], whose text said the prefix was still being learned).
     Nat64Unheld { ip: IpAddr, why: String },
+    /// An IPv6 destination while this host goes out through a CLAT (464XLAT) under a NAT64 prefix
+    /// the guard does not know and cannot learn here (Windows reads no router advertisement,
+    /// where its CLAT takes the prefix from: [`crate::nat64::refuses_ipv6_behind_unknown_clat`]):
+    /// an address under that prefix can carry a private IPv4 address. Until `[egress]
+    /// nat64_prefixes` names it, or the host's DNS servers reveal it.
+    ClatPrefixUnknown(IpAddr),
     /// A connection to `addr`, once made, is not the one checked ([`NetPolicy::recheck_connected`]):
     /// it reached another address, or left from another source address than the kernel chose
     /// for it when it was checked (the route changed between the check and the connection), so
@@ -305,6 +311,15 @@ impl Denied {
                  it names no more than the network guard holds (an IPv6 address under a NAT64 \
                  prefix the guard does not hold can carry a private IPv4 address)"
             ),
+            Denied::ClatPrefixUnknown(ip) => write!(
+                f,
+                "{ip} is refused: this host reaches IPv4 through a CLAT (464XLAT), which \
+                 translates under this network's NAT64 prefix, and the network guard knows no \
+                 NAT64 prefix here (the router advertisements the CLAT takes it from are not read \
+                 on this platform, and the DNS servers named none); an IPv6 address under it can \
+                 carry a private IPv4 address. Name the prefix in [egress] nat64_prefixes \
+                 (`netsh interface clat show instance` shows it) to allow IPv6 destinations"
+            ),
             Denied::PathChanged { addr, why } => write!(
                 f,
                 "the connection to {addr} was dropped once made: {why}, so it is not the \
@@ -345,6 +360,7 @@ impl Denied {
             Denied::FactsUnreadable { .. }
                 | Denied::Nat64Unsettled(_)
                 | Denied::Nat64Unheld { .. }
+                | Denied::ClatPrefixUnknown(_)
                 | Denied::OwnAddress(_)
                 | Denied::ConnectedPrefix { .. }
                 | Denied::SitePrefix { .. }
@@ -545,6 +561,9 @@ fn admit_inner(
         }
         if facts.nat64_unsettled() {
             return Err(Denied::Nat64Unsettled(ip));
+        }
+        if facts.clat_prefix_unknown() {
+            return Err(Denied::ClatPrefixUnknown(ip));
         }
     }
     if !is_global(ip) {
@@ -2093,6 +2112,46 @@ mod tests {
             admit(NetMode::Public, ip("2606:4700:4700::1111"), &settled, &[]),
             Ok(())
         );
+    }
+
+    /// Windows behind a CLAT with no NAT64 prefix known: every IPv6 destination is refused with a
+    /// refusal of its own, naming `[egress] nat64_prefixes` and how to find the prefix, resting on
+    /// the facts; IPv4 destinations are not refused for it.
+    #[test]
+    fn ipv6_is_refused_behind_a_clat_whose_prefix_is_unknown() {
+        use crate::facts::RawFacts;
+        use crate::routes::Route;
+        let facts = HostFacts::assemble(
+            RawFacts {
+                interface_prefixes: vec![pfx("2a02:db8:99::/64"), pfx("192.0.0.1/32")],
+                interface_addresses: vec![ip("2a02:db8:99::7"), ip("192.0.0.1")],
+                routes: vec![
+                    Route::via(pfx("::/0"), ip("fe80::1"), 4),
+                    Route::on_link(pfx("0.0.0.0/0"), 4),
+                ],
+                clat_prefix_unknown: true,
+                ..RawFacts::default()
+            },
+            &FactsOptions {
+                public_addresses: vec![ip("2a02:db8:99::7"), ip("81.2.69.160")],
+                ..offline()
+            },
+        );
+        for target in ["2606:4700:4700::1111", "2a0b:7e40:64::a00:1"] {
+            let e = admit(NetMode::Public, ip(target), &facts, &[]).unwrap_err();
+            assert_eq!(e, Denied::ClatPrefixUnknown(ip(target)));
+            assert!(e.depends_on_facts());
+            let text = e.to_string();
+            assert!(text.contains("[egress] nat64_prefixes"), "{text}");
+            assert!(
+                text.contains("netsh interface clat show instance"),
+                "{text}"
+            );
+        }
+        assert!(!matches!(
+            admit(NetMode::Public, ip("1.1.1.1"), &facts, &[]),
+            Err(Denied::ClatPrefixUnknown(_))
+        ));
     }
 
     /// Review round 5, cross-1: an uplink whose network named NAT64 prefixes the guard does not

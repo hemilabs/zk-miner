@@ -773,6 +773,12 @@ pub struct MinerState {
     /// Where the Settings screen saves its device and backend toggles (`~/.zkminer/devices.toml`,
     /// applied at the next start); `None`: not saved (a mock run, a test).
     pub devices_file: Option<std::path::PathBuf>,
+    /// The PCI bus id of each card found at this start, by device id, which the Settings screen's
+    /// device toggles are saved with so that each follows its card (`DeviceToggles::for_cards`).
+    pub device_cards: std::collections::BTreeMap<String, String>,
+    /// What the devices file turns off on cards not found at this start, and the keys this build
+    /// does not know: written back with the toggles.
+    pub devices_kept: zkminer_config::devices::DeviceToggles,
 
     // GPU tuning
     pub gpu_tuning: Vec<GpuTuningState>,
@@ -828,6 +834,17 @@ pub struct MinerState {
     pub wallet_stake_armed: Option<(u128, std::time::Instant)>,
     /// The Wallet tab's line about staking: the confirmation asked for, or how the last stake ended.
     pub wallet_stake_note: Option<String>,
+    /// When the last key event (or paste) came, and the one before the key being handled: a stake's
+    /// `y` right after another key is typed-ahead or pasted text (`crate::stake::confirm_too_soon`).
+    /// A key's time is when it arrived (`crate::event::KeyArrival`), not when it was handled.
+    pub last_key_at: Option<std::time::Instant>,
+    pub key_before: Option<std::time::Instant>,
+    /// Whether the key being handled came in a burst faster than anyone types
+    /// (`crate::event::BurstClassifier`): pasted text, on a terminal that sends a paste as keys.
+    pub key_in_burst: bool,
+    /// When the stop question open now (`stop_prompt`) was asked: an answer that comes too soon
+    /// after it is no answer (`crate::stake::confirm_too_soon`).
+    pub stop_prompt_at: Option<std::time::Instant>,
     /// What this session's finished jobs earned and cost (`record_finished`).
     pub session_money: SessionMoney,
     /// Wei of gas this key's transactions spent this session, as far as their receipts were seen
@@ -1465,6 +1482,8 @@ impl Default for MinerState {
             runtime_settings: RuntimeSettings::default(),
             settings_ui: SettingsUiState::default(),
             devices_file: None,
+            device_cards: Default::default(),
+            devices_kept: Default::default(),
             gpu_tuning: Vec::new(),
             gpu_tuning_bench_before: None,
             gpu_tuning_bench_result: None,
@@ -1486,6 +1505,10 @@ impl Default for MinerState {
             stake_action: None,
             wallet_stake_armed: None,
             wallet_stake_note: None,
+            last_key_at: None,
+            key_before: None,
+            key_in_burst: false,
+            stop_prompt_at: None,
             session_money: SessionMoney::default(),
             gas_spent: 0,
         }
@@ -1597,6 +1620,11 @@ impl MiningState {
 }
 
 impl MinerState {
+    /// When the key being handled arrived (`last_key_at`; outside a key's handling, now).
+    pub fn key_now(&self) -> std::time::Instant {
+        self.last_key_at.unwrap_or_else(std::time::Instant::now)
+    }
+
     /// The mining state now, in the badge's order (see [`MiningState`]), with `link` the chain
     /// link (`chain_link()`, passed in so a test can fix it).
     pub fn mining_state_with(&self, link: ChainLink) -> MiningState {
@@ -1792,10 +1820,28 @@ impl MinerState {
     /// banner instead, and nothing is acknowledged until `[A]` is pressed again with it shown. The
     /// log line counts the pages of the log acknowledged, as `zkminer status` counts them.
     pub fn acknowledge_pages_in(&mut self, log: Option<&[(i64, String)]>) {
+        self.acknowledge_pages_at(log, chrono::Utc::now().timestamp());
+    }
+
+    /// [`Self::acknowledge_pages_in`] at `now` (unix seconds). Never past `now`: a page stamped in
+    /// the future (a clock set ahead when it was logged) would otherwise move the acknowledgement
+    /// ahead with it and hide every real page logged until then. Such a page stays on the banner,
+    /// unacknowledged, and the log line says why.
+    pub fn acknowledge_pages_at(&mut self, log: Option<&[(i64, String)]>, now: i64) {
         let Some(latest) = self.active_pages.values().map(|p| p.at).max() else {
             return;
         };
-        let mut n = self.active_pages.len();
+        // Or past `acked + 1` when the acknowledgement on file is itself ahead of now (a clock
+        // that ran ahead, since corrected): pages logged since are stamped just after it and must
+        // still be acknowledgeable.
+        let cap = now.max(
+            self.page_ack
+                .map_or(0, |ack| (ack.read)())
+                .saturating_add(1),
+        );
+        let latest = latest.min(cap);
+        let ahead = self.active_pages.values().filter(|p| p.at > cap).count();
+        let mut n = self.active_pages.len() - ahead;
         if let Some(ack) = self.page_ack {
             let acked = (ack.read)();
             // Never back: `zkminer status --ack` may have acknowledged later ones.
@@ -1843,9 +1889,19 @@ impl MinerState {
             }
         }
         self.drop_acked_pages(latest);
+        let ahead = if ahead > 0 {
+            format!(
+                "; {ahead} stamped after now (the clock was ahead when it was logged) stay \
+                 up until then"
+            )
+        } else {
+            String::new()
+        };
         self.add_log(
             LogLevel::Info,
-            format!("{n} page(s) acknowledged (`zkminer status` counts them acknowledged too)"),
+            format!(
+                "{n} page(s) acknowledged (`zkminer status` counts them acknowledged too){ahead}"
+            ),
         );
     }
 }
@@ -1869,13 +1925,16 @@ pub fn page_code(message: &str) -> &str {
 impl MinerState {
     /// How long a proving job has been proving, in seconds: live from when it started, or what its
     /// status last carried when the start was not seen.
-    /// Note what `job_id` is waiting on (`JobNote`). The same kind keeps its start time.
+    /// Note what `job_id` is waiting on (`JobNote`). The same kind keeps its start time. The text
+    /// is cleaned as an error's is (`clean_error_text`: no control or bidi character, bounded, URLs
+    /// cut to their host): a note may quote what an RPC answered.
     pub fn set_job_note(
         &mut self,
         job_id: alloy_primitives::B256,
         kind: JobNoteKind,
         text: impl Into<String>,
     ) {
+        let text = zkminer_chain::programs::clean_error_text(&text.into());
         let since = match self.job_notes.get(&job_id) {
             Some(note) if note.kind == kind => note.since,
             _ => std::time::Instant::now(),
@@ -1891,14 +1950,7 @@ impl MinerState {
             .collect();
         self.job_notes
             .retain(|id, _| *id == job_id || listed.contains(id));
-        self.job_notes.insert(
-            job_id,
-            JobNote {
-                kind,
-                text: text.into(),
-                since,
-            },
-        );
+        self.job_notes.insert(job_id, JobNote { kind, text, since });
     }
 
     /// Drop `job_id`'s note if it is of `kind`: that stage is over.
@@ -2210,17 +2262,27 @@ impl MinerState {
     pub fn add_log_logged(&mut self, level: LogLevel, message: impl Into<String>) {
         let mut message = message.into();
         // The dashboard draws a line's characters as they are: a control character (an ESC
-        // sequence in an RPC's error text) would reach the terminal. Callers clean such text; this
-        // is the backstop.
-        if message.chars().any(char::is_control) {
+        // sequence in an RPC's error text) would reach the terminal, and a bidi control or an
+        // invisible character would change what the line seems to say. Callers clean such text;
+        // this is the backstop.
+        if message
+            .chars()
+            .any(|c| c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c))
+        {
             message = message
                 .chars()
                 .filter_map(|c| match c {
                     '\n' | '\r' | '\t' => Some(' '),
-                    c if c.is_control() => None,
+                    c if c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c) => None,
                     c => Some(c),
                 })
                 .collect();
+        }
+        // Every URL cut to its scheme and host, as in the log file: an RPC client's error quotes
+        // the request URL, and the operator's RPC URL carries the provider's key; a screenshot of
+        // the dashboard is what an operator shares for help.
+        if message.contains("://") {
+            message = zkminer_chain::programs::redact_urls(&message);
         }
         self.activity_log.push_back(ActivityEntry {
             timestamp: chrono::Utc::now(),
@@ -2315,6 +2377,26 @@ mod activity_log_tests {
                 (tracing::Level::INFO, "done".to_string()),
             ]
         );
+    }
+
+    /// The activity log keeps no RPC key: a monitor or claim error quoting the request URL (with
+    /// a key in the path, the query or the userinfo) shows the scheme and host only, and no bidi
+    /// control reorders the line.
+    #[test]
+    fn the_activity_log_cuts_urls_to_their_host() {
+        let mut s = MinerState::default();
+        s.add_log_logged(
+            LogLevel::Error,
+            "Monitor: Failed to get logs 1..=2: error sending request for url \
+             (https://u:p@rpc.example.org/v2/SECRETKEY?k=K2) \u{202e}x",
+        );
+        let shown = &s.activity_log.back().unwrap().message;
+        assert!(
+            !shown.contains("SECRETKEY") && !shown.contains("K2") && !shown.contains("u:p"),
+            "{shown}"
+        );
+        assert!(shown.contains("(https://rpc.example.org/…)"), "{shown}");
+        assert!(!shown.contains('\u{202e}'), "{shown:?}");
     }
 }
 
@@ -2787,6 +2869,34 @@ mod mining_state_tests {
         assert_eq!(page_code("PAGE something"), "PAGE");
     }
 
+    /// `[A]` after a clock that ran ahead was corrected: the acknowledgement on file is ahead of
+    /// now, a page logged since is stamped just after it, and `[A]` acknowledges it.
+    #[test]
+    fn a_page_after_a_corrected_clock_can_be_acknowledged() {
+        fn ack() -> &'static std::sync::Mutex<i64> {
+            static ACK: std::sync::Mutex<i64> = std::sync::Mutex::new(5_000);
+            &ACK
+        }
+        let mut s = MinerState {
+            page_ack: Some(PageAck {
+                read: || *ack().lock().unwrap(),
+                write: |at| {
+                    *ack().lock().unwrap() = at;
+                    Ok(())
+                },
+            }),
+            ..MinerState::default()
+        };
+        s.note_active_page(5_001, "PAGE: LOCK-AT-RISK — job 0x1");
+        s.acknowledge_pages_at(None, 1_000);
+        assert!(s.active_pages.is_empty(), "{:?}", s.active_pages.keys());
+        assert_eq!(*ack().lock().unwrap(), 5_001);
+        // A page stamped further ahead than that still waits for its time.
+        s.note_active_page(9_000, "PAGE: SLASHED — job 0x2");
+        s.acknowledge_pages_at(None, 1_000);
+        assert_eq!(s.active_pages.len(), 1);
+    }
+
     /// Pages in `pages.log` from before the dashboard came up are on the banner from the start;
     /// `[A]` never acknowledges a page of the log the banner did not show, and its log line counts
     /// the log's pages it acknowledged.
@@ -2886,6 +2996,39 @@ mod mining_state_tests {
         );
     }
 
+    /// A job's note may quote an RPC's error: it keeps no control or bidi character and no URL
+    /// path (where a provider's key is), and is bounded.
+    #[test]
+    fn a_job_note_is_cleaned_as_it_is_set() {
+        let mut s = MinerState::default();
+        let id = B256::repeat_byte(1);
+        s.set_job_note(
+            id,
+            JobNoteKind::Submit,
+            format!(
+                "submitting the proof: not settled (replacing it failed: error sending request \
+                 for url (https://rpc.example.org/v2/SECRETKEY): \u{1b}]52;c;QUJD\u{7}\r\n\u{202e}{}); \
+                 trying again",
+                "x".repeat(2000)
+            ),
+        );
+        let text = &s.job_notes[&id].text;
+        assert!(
+            !text
+                .chars()
+                .any(|c| c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c)),
+            "{text:?}"
+        );
+        assert!(
+            text.contains("(https://rpc.example.org/…)") && !text.contains("SECRETKEY"),
+            "{text}"
+        );
+        assert!(text.chars().count() <= 513, "{}", text.chars().count());
+        // Plain text is kept as it is.
+        s.set_job_note(id, JobNoteKind::Wait, "waiting for host memory");
+        assert_eq!(s.job_notes[&id].text, "waiting for host memory");
+    }
+
     /// A failed write leaves the banner up and says so.
     #[test]
     fn an_ack_that_cannot_be_written_keeps_the_banner() {
@@ -2903,6 +3046,48 @@ mod mining_state_tests {
             .activity_log
             .back()
             .is_some_and(|e| e.message.contains("Could not acknowledge")));
+    }
+
+    /// `[A]` acknowledges up to now at most: a page stamped in the future (a clock set ahead) does
+    /// not move the acknowledgement past now, where it would hide the real pages logged before its
+    /// time; it stays on the banner.
+    #[test]
+    fn a_page_stamped_in_the_future_is_not_acknowledged_ahead() {
+        fn ack() -> &'static std::sync::Mutex<i64> {
+            static ACK: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
+            &ACK
+        }
+        let mut s = MinerState {
+            page_ack: Some(PageAck {
+                read: || *ack().lock().unwrap(),
+                write: |at| {
+                    *ack().lock().unwrap() = at;
+                    Ok(())
+                },
+            }),
+            ..MinerState::default()
+        };
+        s.note_active_page(100, "PAGE: DISK-LOW — 1 GB");
+        s.note_active_page(5_000, "PAGE: SLASHED — job 0x1");
+        s.acknowledge_pages_at(None, 200);
+        assert_eq!(
+            *ack().lock().unwrap(),
+            200,
+            "up to now, not to the page ahead"
+        );
+        assert_eq!(
+            s.active_pages.keys().collect::<Vec<_>>(),
+            [&"SLASHED".to_string()]
+        );
+        let line = &s.activity_log.back().unwrap().message;
+        assert!(
+            line.starts_with("1 page(s) acknowledged") && line.contains("1 stamped after now"),
+            "{line}"
+        );
+        // Once its time has come, it is acknowledged like any other.
+        s.acknowledge_pages_at(None, 6_000);
+        assert_eq!(*ack().lock().unwrap(), 5_000);
+        assert!(s.active_pages.is_empty());
     }
 
     /// Proofs in flight count claims being made and claimed jobs queued or proving, once each; the

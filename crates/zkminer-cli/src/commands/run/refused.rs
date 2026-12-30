@@ -179,7 +179,8 @@ pub(super) fn on_stop(mode: zkminer_tui::state::StopMode) -> (OnStop, &'static s
         ),
         StopMode::KeepLocks => (
             OnStop::Keep(75),
-            "refused account: it exits now (75) and keeps the locks it holds",
+            "refused account: it exits now (75) and keeps the locks it holds; a service set to \
+             restart on 75 starts it again (stop a service with `nssm stop <service>`)",
         ),
         StopMode::Abandon => (
             OnStop::ReleaseAll,
@@ -221,11 +222,14 @@ fn hold_page(refusal: &str, held: &[Held], next: Option<u64>, release_all: bool)
     format!(
         "PAGE: PRIVILEGED-ACCOUNT refused; holding {} lock(s) without proving them (earliest \
          cutoff {earliest}), {when}. This process keeps Windows awake while it holds them; a \
-         sleep or shutdown asked for still happens and turns each release into a slash. To prove \
-         them instead, stop this process (`zkminer stop --keep-locks`, or stop the service) and \
-         start the miner as a dedicated standard user, or from a console that is not elevated; \
-         to release them all now, `zkminer stop --abandon` or `zkminer run --release-held`. \
-         {refusal}",
+         sleep or shutdown asked for still happens and turns each release into a slash. Another \
+         account proves them only if it signs with THIS key: copy the key, job_journal.json and \
+         slash_latch.json into its .zkminer first (README: Moving from LocalSystem, Keep the \
+         address); with a new key, nothing proves them, so let this process release each near its \
+         cutoff, or release them all now with `zkminer run --release-held` (or `zkminer stop \
+         --abandon`). To stop it for the move: a service with `nssm stop <service>`, which ends it \
+         at once keeping them (`zkminer stop --keep-locks` exits 75, which a service set to \
+         restart starts again); else `zkminer stop --keep-locks`. {refusal}",
         held.len()
     )
 }
@@ -258,19 +262,72 @@ pub(super) async fn hold_and_release(
     refusal: &str,
     release_held: bool,
 ) -> Result<()> {
-    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
-    config.validate_for_chain()?;
+    // As `run` reads it (`start_config`): this release's claim-only refusals set for the run, or
+    // the last config that started, with the locks on record; claiming nothing is this loop's mode
+    // anyway. A refusal that ends it is paged.
+    let locks = super::start_config::LocksOnRecord::read();
+    let config = match super::start_config::next_start(config_path, &locks) {
+        super::start_config::NextStart::Good(config, _, ignored) => {
+            if let Some(page) = ignored {
+                tracing::error!("{}", crate::logging::clean_line(&page));
+            }
+            config
+        }
+        super::start_config::NextStart::HeldOnly { config, page, .. } => {
+            tracing::error!("{}", crate::logging::clean_line(&page));
+            config
+        }
+        super::start_config::NextStart::Refused(e) => {
+            tracing::error!(
+                "{}",
+                crate::logging::clean_line(&format!(
+                    "PAGE: CONFIG-REFUSED — the miner did not start: {e:#}"
+                ))
+            );
+            return Err(e);
+        }
+    };
     hold_instance_lock("miner")?;
     // Nothing here claims, but every check of it says the same.
-    HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
-    let journal = JobJournal::load_checked().map_err(|e| {
+    hold_locks_only(HELD_ACCOUNT);
+    let mut journal = JobJournal::load_checked().map_err(|e| {
         anyhow::anyhow!(
             "{}",
             refused_account_mode(refusal.to_string(), Some(Err(e))).unwrap_err()
         )
     })?;
+    // An endpoint that does not answer yet is waited for while a lock is at stake (`start_reach`).
+    let client = match super::start_reach::connect(
+        &config,
+        load_signer(&config.wallet)?,
+        &journal,
+        false,
+        None,
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(e) => {
+            if let Some(stopped) = e.downcast_ref::<super::start_reach::StoppedWaiting>() {
+                super::log_said(&stopped.report);
+                say_out(&stopped.report);
+                // Written out first (console and log file, bounded).
+                crate::console::before_exit();
+                std::process::exit(stopped.code);
+            }
+            return Err(e);
+        }
+    };
+    // Another deployment's entries are not this router's to release: kept for a miner of it.
+    crate::journal::set_deployment(client.chain_id, client.hemi_prove);
+    if let Some(msg) = journal.set_aside_other_deployments(
+        client.chain_id,
+        client.hemi_prove,
+        zkminer_chain::client::chain_now_floor(),
+    ) {
+        tracing::error!("{msg}");
+    }
     let ids: Vec<B256> = journal.iter().map(|e| e.job_id).collect();
-    let client = ChainClient::new(&config, load_signer(&config.wallet)?).await?;
     // Its releases are noted and the stake baseline kept, as in the main run (review 7 LD-1).
     slash_latch::init(client.chain_id, client.address, true);
     let state = new_shared_state();
@@ -305,6 +362,7 @@ pub(super) async fn hold_and_release(
             if let Ok(data) = client.get_refresh_batch().await {
                 slash_latch::observe(data.stats.as_ref(), data.stake.as_ref());
                 slash_latch::explain_pending(&client).await;
+                slash_latch::confirm_newest(&client).await;
             }
             slash_latch::page_again_if_due();
         }
@@ -382,10 +440,19 @@ pub(super) async fn hold_and_release(
                     journal.clone(),
                     ended_tx.clone(),
                 );
-                tokio::spawn(async move {
-                    release_and_clean_with_nonce(&c, &st, &jr, jid, pre_nonce).await;
-                    let _ = tx.send(jid);
-                });
+                // In the held-lock lane (`release_held_lock`), nearest cutoff first.
+                let urgency = super::release_urgency(
+                    held.iter()
+                        .find(|h| h.job_id == jid)
+                        .map_or(0, |h| h.cutoff()),
+                );
+                tokio::spawn(zkminer_chain::rpc_meter::with_urgency(
+                    urgency,
+                    async move {
+                        release_held_lock(&c, &st, &jr, jid, pre_nonce).await;
+                        let _ = tx.send(jid);
+                    },
+                ));
             }
         }
         if !held.is_empty() && last_page.is_none_or(|t| t.elapsed() >= PAGE_EVERY) {
@@ -404,6 +471,7 @@ pub(super) async fn hold_and_release(
         }
         Some(code) => {
             tracing::warn!("{text}");
+            crate::console::before_exit();
             std::process::exit(code);
         }
         None => anyhow::bail!("{text}"),
@@ -519,8 +587,13 @@ mod tests {
         assert_eq!(on_stop(StopMode::Force).0, OnStop::Force);
         let page = hold_page("refusing to run", &[held(1, 0)], Some(1_900_000_000), false);
         assert!(page.starts_with("PAGE: PRIVILEGED-ACCOUNT"), "{page}");
+        // W11-SV-2: proving them takes this key; a service is stopped with nssm, not a
+        // keep-locks stop it restarts.
         assert!(
-            page.contains("--release-held") && page.contains("not elevated"),
+            page.contains("--release-held")
+                && page.contains("THIS key")
+                && page.contains("slash_latch.json")
+                && page.contains("nssm stop"),
             "{page}"
         );
         assert!(page.contains("keeps Windows awake"), "{page}");
@@ -552,6 +625,10 @@ mod tests {
         );
         // And the latch is kept here as in the main run (review 7 LD-1 path 3).
         assert!(hold.contains("slash_latch::init(client.chain_id, client.address, true);"));
+        // Its config is read as `run` reads it, and a refusal is paged.
+        assert!(hold.contains("start_config::next_start(config_path, &locks)"));
+        assert!(!hold.contains("ZkMinerConfig::load_for("));
+        assert!(hold.contains("PAGE: CONFIG-REFUSED"));
     }
 
     /// A gap of chain time between ticks longer than the loop can take is a sleep; the locks whose

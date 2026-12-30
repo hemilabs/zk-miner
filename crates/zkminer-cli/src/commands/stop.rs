@@ -46,8 +46,20 @@ fn write_request(mode: StopMode) -> Result<()> {
     let path = stop_request_path();
     // Our own temporary: two `zkminer stop` at once must not rename each other's half-written word.
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, stop_mode_word(mode))
-        .with_context(|| format!("write {}", tmp.display()))?;
+    // This account's alone from its creation (`wallet::create_private`: on unix 0600; on Windows
+    // owner and protected DACL of this account and SYSTEM, and the label that keeps Low-integrity
+    // workers from reading or holding it), as the stake request is: the miner obeys only such a
+    // request (`take_stop_request_file`).
+    let _ = std::fs::remove_file(&tmp);
+    let written = zkminer_config::wallet::create_private(&tmp).and_then(|mut file| {
+        use std::io::Write;
+        file.write_all(stop_mode_word(mode).as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
     std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))
 }
 
@@ -63,27 +75,33 @@ fn what_it_does(mode: StopMode) -> &'static str {
              next start finishes the jobs held"
         }
         StopMode::Abandon => {
-            "abandoning: it releases every job it holds (each pays a 5-30% release penalty), then \
+            "abandoning: it releases every job it holds (each pays its release penalty, 5% of its collateral by default), then \
              exits"
         }
         StopMode::Force => "exiting at once, releasing nothing",
     }
 }
 
-/// What the job journal says is still held, for the report after the miner exited.
+/// What the job journal says is still held, for the report after the miner exited: read where a
+/// held-locks-only miner writes it when the journal cannot be used, and never "none" for a journal
+/// that could not be read.
 fn held_report(mode: StopMode) -> String {
-    let journal = crate::journal::JobJournal::peek();
+    held_report_of(&crate::journal::JobJournal::report(), mode)
+}
+
+/// [`held_report`] for `report`.
+fn held_report_of(report: &crate::journal::HeldReport, mode: StopMode) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let live: Vec<u64> = journal
-        .iter()
-        .filter(|e| e.lock_deadline == 0 || e.lock_deadline > now)
-        .map(|e| e.lock_deadline)
-        .collect();
+    let live = report.live(now);
+    let caveat = report.caveat().map(|c| c + "\n").unwrap_or_default();
     if live.is_empty() {
-        return "No locks are recorded as held.".to_string();
+        if report.unusable.is_some() && report.side_file.is_none() {
+            return caveat.trim_end().to_string();
+        }
+        return format!("{caveat}No locks are recorded as held.");
     }
     let by = super::run::start_by(live.iter().copied())
         .map(|t| {
@@ -95,15 +113,45 @@ fn held_report(mode: StopMode) -> String {
     } else {
         "still recorded as held"
     };
+    let unread = match report.journal.unparsed.len() {
+        0 => String::new(),
+        n => format!(" ({n} of them entries this build cannot read, kept as written)"),
+    };
+    let others = report
+        .journal
+        .deployments_note(now)
+        .map(|n| format!(" {n}."))
+        .unwrap_or_default();
     format!(
-        "{} lock(s) {what}. Start the miner again{by}: it re-proves each one there is still time \
-         for and releases the rest; a lock left past its deadline is slashed.",
+        "{caveat}{} lock(s) {what}{unread}. Start the miner again{by}: it re-proves each one there \
+         is still time for and releases the rest; a lock left past its deadline is slashed.{others}",
         live.len()
     )
 }
 
-pub fn run(mode: StopMode, wait: bool, timeout: Option<u64>) -> Result<()> {
+pub fn run(
+    mode: StopMode,
+    wait: bool,
+    timeout: Option<u64>,
+    config_path: Option<&std::path::Path>,
+) -> Result<()> {
     let home = zkminer_home();
+    // A keep-locks stop is for a restart: one whose config would then be refused (a typo made for
+    // that restart, a value this build refuses) would leave the kept locks to nothing. Asked
+    // before the miner is told anything (`start_config::next_start`, as the next start asks).
+    if mode == StopMode::KeepLocks {
+        match super::run::start_config::keep_locks_preflight(config_path) {
+            Ok(None) => {}
+            Ok(Some(fallback)) => {
+                eprintln!("warning: the next start will not use this config as it is: {fallback}")
+            }
+            Err(why) => bail!(
+                "not stopping with the locks kept: the next start would not drive them. {why}\n\
+                 Fix the config (`zkminer doctor` checks it), then stop again; or stop with \
+                 `zkminer stop` (it finishes the proofs in flight and releases the rest)."
+            ),
+        }
+    }
     // Windows: a service that starts the miner again once it exits turns this stop into a restart
     // (review 6 OJ-2).
     #[cfg(windows)]
@@ -124,7 +172,9 @@ pub fn run(mode: StopMode, wait: bool, timeout: Option<u64>) -> Result<()> {
     write_request(mode)?;
     let path = stop_request_path();
     let started = Instant::now();
-    let deadline = timeout.map(|s| started + Duration::from_secs(s));
+    // A `--timeout` too large to add to the clock is no deadline (it panicked after the request
+    // was written).
+    let deadline = timeout.and_then(|s| started.checked_add(Duration::from_secs(s)));
     let past_deadline = || deadline.is_some_and(|d| Instant::now() >= d);
     // The miner removes the file when it takes the request.
     let mut last_lock_check = Instant::now();
@@ -249,6 +299,19 @@ pub fn run(mode: StopMode, wait: bool, timeout: Option<u64>) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// `zkminer stop --wait --timeout` with a value too large for the clock is no deadline rather
+    /// than a panic after the request was written.
+    #[test]
+    fn a_huge_stop_timeout_is_no_deadline() {
+        let f = include_str!("stop.rs");
+        assert!(f.contains(
+            "let deadline = timeout.and_then(|s| started.checked_add(Duration::from_secs(s)));"
+        ));
+        assert!(Instant::now()
+            .checked_add(Duration::from_secs(u64::MAX))
+            .is_none());
+    }
+
     /// The words the miner parses are the ones `zkminer stop` writes, for every mode.
     #[test]
     fn every_mode_round_trips_through_the_request_word() {
@@ -270,5 +333,70 @@ mod tests {
             );
         }
         assert_eq!(super::super::run::parse_stop_mode("restart"), None);
+    }
+
+    /// W6-XS-3: the report after a stop never says "No locks" for a journal that cannot be read,
+    /// reads the side file a held-locks-only miner writes, and counts entries this build cannot
+    /// read.
+    #[test]
+    fn the_report_after_a_stop_never_says_none_for_a_journal_that_cannot_be_read() {
+        use crate::journal::{HeldReport, JobJournal};
+        let unreadable = HeldReport {
+            path: "job_journal.json".into(),
+            unusable: Some("access denied".into()),
+            ..HeldReport::default()
+        };
+        let text = held_report_of(&unreadable, StopMode::KeepLocks);
+        assert!(
+            !text.contains("No locks") && text.contains("locks may be held"),
+            "{text}"
+        );
+        let soon = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 7_200;
+        let mut j = JobJournal::default();
+        j.record_claim_intent(alloy::primitives::B256::repeat_byte(1), soon, None);
+        j.unparsed.insert("x".into(), serde_json::Value::Null);
+        let side = HeldReport {
+            path: "job_journal.json".into(),
+            journal: j,
+            side_file: Some("job_journal.json.aside-1".into()),
+            unusable: Some("access denied".into()),
+        };
+        let text = held_report_of(&side, StopMode::KeepLocks);
+        assert!(
+            text.contains("job_journal.json.aside-1")
+                && text.contains("2 lock(s) kept for the next start")
+                && text.contains("1 of them entries this build cannot read"),
+            "{text}"
+        );
+        assert_eq!(
+            held_report_of(&HeldReport::default(), StopMode::Drain),
+            "No locks are recorded as held."
+        );
+        // Locks of two deployments (a home pointed elsewhere since) are told apart.
+        let mut two = JobJournal::default();
+        for (byte, chain) in [(2u8, 743111u64), (3, 43111)] {
+            let id = alloy::primitives::B256::repeat_byte(byte);
+            two.record_claim_intent(id, soon, None);
+            let e = two.entries.get_mut(&id).unwrap();
+            e.chain_id = Some(chain);
+            e.router = Some(alloy::primitives::Address::repeat_byte(byte));
+        }
+        let text = held_report_of(
+            &HeldReport {
+                journal: two,
+                ..HeldReport::default()
+            },
+            StopMode::KeepLocks,
+        );
+        assert!(
+            text.contains("more than one deployment")
+                && text.contains("1 on chain 43111")
+                && text.contains("1 on chain 743111"),
+            "{text}"
+        );
     }
 }

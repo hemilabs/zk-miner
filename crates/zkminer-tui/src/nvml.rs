@@ -19,7 +19,21 @@ pub fn nvml() -> Option<&'static nvml_wrapper::Nvml> {
             tracing::info!("NVML disabled via ZKMINER_NO_NVML");
             return None;
         }
-        match nvml_wrapper::Nvml::init() {
+        // Windows: NVIDIA's driver installs `nvml.dll` in System32, and it is loaded by its full
+        // path there. By name alone it would be looked for beside the miner first, and also in
+        // the current directory and on `PATH` if the miner's library search could not be limited
+        // (`zkminer_prover_protocol::trust::restrict_library_search`).
+        #[cfg(windows)]
+        let library = zkminer_prover_protocol::trust::system_directory()
+            .map(|dir| dir.join("nvml.dll"))
+            .unwrap_or_default();
+        #[cfg(windows)]
+        let init = nvml_wrapper::Nvml::builder()
+            .lib_path(library.as_os_str())
+            .init();
+        #[cfg(not(windows))]
+        let init = nvml_wrapper::Nvml::init();
+        match init {
             Ok(nvml) => Some(nvml),
             Err(e) => {
                 tracing::warn!("NVML init failed (no NVIDIA driver?): {e}");

@@ -313,6 +313,14 @@ pub fn evaluate_job(
                 ),
             }
         }
+    } else if profit_hemi_per_day.is_nan() || min_profit_threshold.is_nan() {
+        // Every comparison with a NaN is false, so the check below alone would pass such a job
+        // on to a claim. Not WatchAndWait: no later price makes it a number.
+        Recommendation::Skip {
+            reason: "Profit rate is not a number: check the [prover] cost settings and profit \
+                     threshold, and the saved benchmark's power figures"
+                .to_string(),
+        }
     } else if profit_hemi_per_day < min_profit_threshold {
         if job.current_price < job.max_price {
             Recommendation::WatchAndWait
@@ -435,6 +443,65 @@ mod tests {
         assert!(eval.deadline_feasible);
         assert!(eval.collateral_sufficient);
         assert_eq!(eval.risk_level, RiskLevel::Low);
+    }
+
+    /// A cost or a threshold that is not a number (`gas_cost_usd = nan` in a config) makes the
+    /// profit rate, or its comparison, not a number: such a job is skipped, never claimed.
+    #[test]
+    fn a_profit_rate_that_is_not_a_number_is_never_claimed() {
+        let suite = real_suite(10_000_000.0);
+        let job = JobParams {
+            throughput: 10_000_000.0,
+            estimated_cycles: 10_000_000,
+            time_remaining: 3600,
+            current_price: 50_000_000_000_000_000_000, // 50 HEMI
+            ..Default::default()
+        };
+        let skipped = |cost: &CostParams, threshold: f64| {
+            let eval = evaluate_job(&suite, cost, &job, threshold, 1.5);
+            assert!(
+                matches!(&eval.recommendation, Recommendation::Skip { reason } if reason.contains("not a number")),
+                "expected Skip(not a number), got {:?}",
+                eval.recommendation
+            );
+        };
+        // The job is claimed with honest settings.
+        let honest = CostParams::default();
+        assert_eq!(
+            evaluate_job(&suite, &honest, &job, 0.1, 1.5).recommendation,
+            Recommendation::Claim
+        );
+        for cost in [
+            CostParams {
+                gas_cost_usd: f64::NAN,
+                ..CostParams::default()
+            },
+            CostParams {
+                electricity_cost_kwh: f64::NAN,
+                ..CostParams::default()
+            },
+            CostParams {
+                base_overhead_watts: f64::NAN,
+                ..CostParams::default()
+            },
+        ] {
+            skipped(&cost, 0.1);
+        }
+        skipped(&honest, f64::NAN);
+        // An infinite threshold or cost claims nothing either, as before.
+        for (cost, threshold) in [
+            (honest.clone(), f64::INFINITY),
+            (
+                CostParams {
+                    gas_cost_usd: f64::INFINITY,
+                    ..CostParams::default()
+                },
+                0.1,
+            ),
+        ] {
+            let eval = evaluate_job(&suite, &cost, &job, threshold, 1.5);
+            assert_ne!(eval.recommendation, Recommendation::Claim);
+        }
     }
 
     #[test]

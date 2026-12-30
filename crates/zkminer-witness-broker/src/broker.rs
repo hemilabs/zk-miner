@@ -134,8 +134,9 @@ impl Broker {
                 bytes.clone(),
             ),
         };
+        // The broker's own directory inside `spool_dir`: all its sandbox grants it.
         let spool = Spool::new(
-            &cfg.spool_dir,
+            &cfg.spool_work_dir(),
             cfg.spool_quota_bytes,
             cfg.budget.held_lock_share,
         )?;

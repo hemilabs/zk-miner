@@ -8,6 +8,11 @@
 //! Every flag is required, appears once, and takes a plain decimal number; nothing else is accepted
 //! (no secrets travel on argv). `--wall-ms` counts from process start.
 //!
+//! `zkminer-witness-builder --build`, alone, is the build handshake ([`answer_build`]): the runner
+//! writes `zkminer_witness::ipc::runner_build_answer` on stdout and exits 0, before anything else it
+//! does (it reads nothing and runs no builder). The miner serves witness jobs only with a runner whose
+//! answer names its own runner protocol and version.
+//!
 //! | fd | direction | content |
 //! |---|---|---|
 //! | 2 | write | diagnostics ([`RunnerIo::log`]) |
@@ -85,6 +90,59 @@ const FLAGS: [&str; 6] = [
     "--max-request-bytes",
     "--max-response-bytes",
 ];
+
+/// The build handshake: for argv (without `argv[0]`) that is
+/// [`zkminer_witness::ipc::RUNNER_BUILD_ARG`] alone, writes the runner's answer to `out` and returns
+/// the exit code; `None` for any other argv (a run's, which [`parse_args`] reads).
+pub fn answer_build(args: &[std::ffi::OsString], out: &mut impl Write) -> Option<i32> {
+    if args.len() != 1 || args[0] != zkminer_witness::ipc::RUNNER_BUILD_ARG {
+        return None;
+    }
+    // A runner that cannot make compiled code executable here judges every module invalid: it
+    // answers no build, so the miner does not serve with it and says why.
+    if let Err(why) = code_publication_check() {
+        let _ = writeln!(io::stderr(), "[runner] cannot run a module here: {why}");
+        return Some(zkminer_witness::ipc::exit::INTERNAL);
+    }
+    let answer = zkminer_witness::ipc::runner_build_answer(env!("CARGO_PKG_VERSION"));
+    Some(
+        match out.write_all(answer.as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => zkminer_witness::ipc::exit::OK,
+            Err(_) => zkminer_witness::ipc::exit::INTERNAL,
+        },
+    )
+}
+
+/// A module of one function returning 0, built in (no requester's bytes).
+const TRIVIAL_MODULE: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type: () -> i32
+    0x03, 0x02, 0x01, 0x00, // func 0 of type 0
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x00, 0x0b, // body: i32.const 0
+];
+
+/// Compiles [`TRIVIAL_MODULE`] with the runner's own engine, which makes its code executable as a
+/// builder's would be: what Arbitrary Code Guard on this binary (ERROR_DYNAMIC_CODE_BLOCKED, 1655),
+/// or a host that cannot commit the code, refuses for every module.
+fn code_publication_check() -> Result<(), String> {
+    let engine = crate::engine::engine().map_err(|e| format!("its engine: {e:#}"))?;
+    wasmtime::Module::from_binary(&engine, TRIVIAL_MODULE)
+        .map(drop)
+        .map_err(|e| {
+            let acg = e.chain().any(|c| {
+                c.downcast_ref::<io::Error>()
+                    .is_some_and(|io| io.raw_os_error() == Some(1655))
+            });
+            if acg {
+                format!(
+                    "Windows refused to make compiled code executable (Arbitrary Code Guard is on \
+                     for this program: turn it off for zkminer-witness-builder.exe): {e:#}"
+                )
+            } else {
+                format!("compiling a trivial module failed: {e:#}")
+            }
+        })
+}
 
 /// Parses argv (without `argv[0]`).
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -327,4 +385,36 @@ pub fn main_with_fds(args: &[String], fds: RunnerFds, process_start: Instant) ->
         let _ = writeln!(log, "[runner] summary channel: {e}");
     }
     summary.exit_code
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    /// `--build` alone answers with this runner's protocol and version and exits 0; any other argv
+    /// is a run's, which refuses the flag.
+    #[test]
+    fn the_build_handshake_answers_alone_and_a_run_refuses_it() {
+        let mut out = Vec::new();
+        let args = vec![std::ffi::OsString::from("--build")];
+        assert_eq!(answer_build(&args, &mut out), Some(0));
+        let build = zkminer_witness::ipc::parse_runner_build(std::str::from_utf8(&out).unwrap())
+            .expect("an answer");
+        assert_eq!(
+            build.protocol,
+            zkminer_witness::ipc::RUNNER_PROTOCOL_VERSION
+        );
+        assert_eq!(build.version, env!("CARGO_PKG_VERSION"));
+        for other in [vec![], vec!["--build", "--fuel"], vec!["--fuel", "1"]] {
+            let other: Vec<std::ffi::OsString> = other.into_iter().map(Into::into).collect();
+            assert_eq!(answer_build(&other, &mut Vec::new()), None);
+        }
+        assert!(parse_args(&["--build".to_string()]).is_err());
+    }
+
+    /// The check the handshake makes compiles here (no code guard on the test binary).
+    #[test]
+    fn the_trivial_module_compiles_and_publishes() {
+        code_publication_check().unwrap();
+    }
 }

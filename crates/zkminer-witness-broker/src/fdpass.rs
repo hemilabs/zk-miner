@@ -8,6 +8,12 @@
 //! a frame with more than one fd or with an fd attached past its header. Whether a given message
 //! must carry one is the caller's check. Every received fd is close-on-exec.
 //!
+//! The refusal comes with the read that breaks the rule, not at the frame's end, and the async
+//! reader gives a frame [`FRAME_TIMEOUT`] from its first byte to its last: a peer that begins a
+//! frame and never ends it leaves at most one descriptor with the reader, for that long (the rules,
+//! and why, are in `crate::frame_fds`). A frame refused before it is whole leaves the stream out
+//! of frame: the channel is over.
+//!
 //! Both halves are here, blocking ([`send_with_fd`], [`recv_with_fd`]) and async
 //! ([`send_with_fd_async`], [`recv_with_fd_async`]); the miner and the broker use the same code.
 
@@ -20,6 +26,9 @@ use std::os::unix::net::UnixStream;
 
 use tokio::io::Interest;
 use zkminer_witness::ipc::{FrameError, FRAME_HEADER_BYTES};
+
+pub use crate::frame_fds::FRAME_TIMEOUT;
+use crate::frame_fds::{FrameFds, Part, Refused};
 
 /// The seals on every artifact memfd: no further seals, no size change, no writes.
 pub const ARTIFACT_SEALS: libc::c_int =
@@ -130,6 +139,48 @@ pub(crate) fn recvmsg_once(
     Ok(n as usize)
 }
 
+/// Tests: one `sendmsg` of `data` with every descriptor of `fds` attached, however many: what a
+/// peer that does not keep the convention can send.
+#[cfg(test)]
+pub(crate) fn sendmsg_fds(sock: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    let bytes = std::mem::size_of_val(fds) as libc::c_uint;
+    // SAFETY: only computes a size.
+    let space = unsafe { libc::CMSG_SPACE(bytes) } as usize;
+    // u64 words keep the control buffer aligned for cmsghdr.
+    let mut cbuf = vec![0u64; space.div_ceil(8)];
+    // SAFETY: an all-zero msghdr is a valid empty message.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    if !fds.is_empty() {
+        // SAFETY: `cbuf` has room for one SCM_RIGHTS message of `fds.len()` ints; the header and
+        // data writes stay inside it.
+        unsafe {
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(bytes) as _;
+            let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+            for (i, fd) in fds.iter().enumerate() {
+                std::ptr::write_unaligned(data.add(i), *fd);
+            }
+        }
+    }
+    // SAFETY: msg points at live buffers for the duration of the call.
+    let n = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
 pub(crate) fn retry_eintr<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match f() {
@@ -156,14 +207,36 @@ pub fn send_with_fd(
     Ok(())
 }
 
-/// Reads one frame from a blocking socket. `Ok(None)` is a clean close at a frame boundary.
+/// What one `recvmsg` of the frame being read brought, judged by the frame's rules
+/// (`crate::frame_fds`): the bytes it read into `part`, once the descriptors that `arrived` with
+/// them are taken into `fds` or, with everything the frame held, closed and the frame refused.
+fn judged(
+    part: Part,
+    fds: &mut FrameFds<OwnedFd>,
+    read: io::Result<usize>,
+    arrived: Vec<OwnedFd>,
+) -> Result<usize, FrameError> {
+    let (n, truncated) = match read {
+        Ok(n) => (n, false),
+        // `recvmsg_once`'s word for `MSG_CTRUNC`: what did arrive is in `arrived`.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => (0, true),
+        Err(e) => return Err(e.into()),
+    };
+    fds.take(part, arrived, truncated)?;
+    Ok(n)
+}
+
+/// Reads one frame from a blocking socket. `Ok(None)` is a clean close at a frame boundary. (No
+/// time limit: for tests and tools; the miner and the broker read with [`recv_with_fd_async`].)
 pub fn recv_with_fd(sock: &UnixStream, max: u32) -> Result<Option<FdFrame>, FrameError> {
     let raw = sock.as_raw_fd();
     let mut header = [0u8; FRAME_HEADER_BYTES];
-    let mut fds = Vec::new();
+    let mut fds = FrameFds::default();
     let mut got = 0;
     while got < header.len() {
-        let n = retry_eintr(|| recvmsg_once(raw, &mut header[got..], &mut fds))?;
+        let mut arrived = Vec::new();
+        let read = retry_eintr(|| recvmsg_once(raw, &mut header[got..], &mut arrived));
+        let n = judged(Part::Header, &mut fds, read, arrived)?;
         if n == 0 {
             return eof(got);
         }
@@ -171,16 +244,21 @@ pub fn recv_with_fd(sock: &UnixStream, max: u32) -> Result<Option<FdFrame>, Fram
     }
     let len = check_len(&header, max)?;
     let mut payload = vec![0u8; len];
-    let mut late = Vec::new();
     got = 0;
     while got < len {
-        let n = retry_eintr(|| recvmsg_once(raw, &mut payload[got..], &mut late))?;
+        let mut arrived = Vec::new();
+        let read = retry_eintr(|| recvmsg_once(raw, &mut payload[got..], &mut arrived));
+        let n = judged(Part::Payload, &mut fds, read, arrived)?;
         if n == 0 {
             return eof(1);
         }
         got += n;
     }
-    finish(header[0], payload, fds, late)
+    Ok(Some(FdFrame {
+        kind: header[0],
+        payload,
+        fd: fds.finish(),
+    }))
 }
 
 /// Async [`send_with_fd`] on a tokio socket.
@@ -208,42 +286,67 @@ pub async fn send_with_fd_async(
     Ok(())
 }
 
-/// Async [`recv_with_fd`] on a tokio socket.
+/// One async `recvmsg` into `buf`, what is left of `part` of the frame being read, [`judged`].
+async fn read_part(
+    sock: &tokio::net::UnixStream,
+    buf: &mut [u8],
+    part: Part,
+    fds: &mut FrameFds<OwnedFd>,
+) -> Result<usize, FrameError> {
+    let raw = sock.as_raw_fd();
+    let mut arrived = Vec::new();
+    let read = sock
+        .async_io(Interest::READABLE, || {
+            retry_eintr(|| recvmsg_once(raw, buf, &mut arrived))
+        })
+        .await;
+    judged(part, fds, read, arrived)
+}
+
+/// Async [`recv_with_fd`] on a tokio socket. The wait for a frame's first byte is as long as the
+/// channel idles; from that byte the frame has [`FRAME_TIMEOUT`] to be whole, or it is given up
+/// (an I/O error of kind `TimedOut`), its descriptor closed. Dropping the future mid-frame closes
+/// what the frame brought as well.
 pub async fn recv_with_fd_async(
     sock: &tokio::net::UnixStream,
     max: u32,
 ) -> Result<Option<FdFrame>, FrameError> {
-    let raw = sock.as_raw_fd();
     let mut header = [0u8; FRAME_HEADER_BYTES];
-    let mut fds = Vec::new();
-    let mut got = 0;
-    while got < header.len() {
-        let n = sock
-            .async_io(Interest::READABLE, || {
-                retry_eintr(|| recvmsg_once(raw, &mut header[got..], &mut fds))
-            })
-            .await?;
-        if n == 0 {
-            return eof(got);
-        }
-        got += n;
+    let mut fds = FrameFds::default();
+    let first = read_part(sock, &mut header, Part::Header, &mut fds).await?;
+    if first == 0 {
+        return eof(0);
     }
-    let len = check_len(&header, max)?;
-    let mut payload = vec![0u8; len];
-    let mut late = Vec::new();
-    got = 0;
-    while got < len {
-        let n = sock
-            .async_io(Interest::READABLE, || {
-                retry_eintr(|| recvmsg_once(raw, &mut payload[got..], &mut late))
-            })
-            .await?;
-        if n == 0 {
-            return eof(1);
+    let rest = async {
+        let ended = || FrameError::Io(io::ErrorKind::UnexpectedEof.into());
+        let mut got = first;
+        while got < header.len() {
+            match read_part(sock, &mut header[got..], Part::Header, &mut fds).await? {
+                0 => return Err(ended()),
+                n => got += n,
+            }
         }
-        got += n;
-    }
-    finish(header[0], payload, fds, late)
+        let len = check_len(&header, max)?;
+        let mut payload = vec![0u8; len];
+        got = 0;
+        while got < len {
+            match read_part(sock, &mut payload[got..], Part::Payload, &mut fds).await? {
+                0 => return Err(ended()),
+                n => got += n,
+            }
+        }
+        Ok::<Vec<u8>, FrameError>(payload)
+    };
+    let payload = match tokio::time::timeout(FRAME_TIMEOUT, rest).await {
+        Ok(read) => read?,
+        // Given up: what the frame brought is closed with `fds`, as this returns.
+        Err(_) => return Err(Refused::Unfinished.into()),
+    };
+    Ok(Some(FdFrame {
+        kind: header[0],
+        payload,
+        fd: fds.finish(),
+    }))
 }
 
 fn eof(got: usize) -> Result<Option<FdFrame>, FrameError> {
@@ -260,22 +363,6 @@ fn check_len(header: &[u8; FRAME_HEADER_BYTES], max: u32) -> Result<usize, Frame
         return Err(FrameError::TooLarge { len, max });
     }
     Ok(len as usize)
-}
-
-fn finish(
-    kind: u8,
-    payload: Vec<u8>,
-    mut fds: Vec<OwnedFd>,
-    late: Vec<OwnedFd>,
-) -> Result<Option<FdFrame>, FrameError> {
-    if !late.is_empty() || fds.len() > 1 {
-        return Err(FrameError::Malformed);
-    }
-    Ok(Some(FdFrame {
-        kind,
-        payload,
-        fd: fds.pop(),
-    }))
 }
 
 /// A new memfd that can be sealed (`MFD_ALLOW_SEALING | MFD_CLOEXEC`).
@@ -582,6 +669,141 @@ mod tests {
         t.join().unwrap();
         let (s, _peer) = UnixStream::pair().unwrap();
         assert!(is_unix_stream(s.as_fd()));
+    }
+
+    /// A pipe's read end, non-blocking, and `n` copies of its write end: the read end is at
+    /// end-of-file only once every copy of the write end is closed, wherever it went.
+    fn pipe_copies(n: usize) -> (OwnedFd, Vec<OwnedFd>) {
+        let mut p = [0 as RawFd; 2];
+        // SAFETY: pipe2 into a 2-int array.
+        assert_eq!(
+            unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: both ends are fresh descriptors owned here.
+        let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) };
+        (rd, (0..n).map(|_| wr.try_clone().unwrap()).collect())
+    }
+
+    /// Whether no copy of the pipe's write end is open any more.
+    fn at_eof(rd: &OwnedFd) -> bool {
+        let mut byte = [0u8; 1];
+        // SAFETY: read into a 1-byte buffer from the pipe's read end.
+        unsafe { libc::read(rd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) == 0 }
+    }
+
+    fn async_pair() -> (UnixStream, tokio::net::UnixStream) {
+        let (a, b) = UnixStream::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        (a, tokio::net::UnixStream::from_std(b).unwrap())
+    }
+
+    /// A frame begun and never finished parked every descriptor its sender attached to its
+    /// payload bytes, 28 a byte, in the reader. The first such read now ends the frame, without
+    /// waiting for the rest of it, and nothing it brought stays open.
+    #[tokio::test]
+    async fn descriptors_on_payload_bytes_end_the_frame_at_once_and_none_is_kept() {
+        let (a, b) = async_pair();
+        let (rd, copies) = pipe_copies(28);
+        let raw: Vec<RawFd> = copies.iter().map(|f| f.as_raw_fd()).collect();
+        // A header announcing 60,000 payload bytes, and one of them.
+        a.write_all_header(1, 60_000);
+        assert_eq!(sendmsg_fds(a.as_raw_fd(), b"x", &raw).unwrap(), 1);
+        drop(copies);
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            recv_with_fd_async(&b, 1 << 16),
+        )
+        .await
+        .expect("refused without the rest of the frame");
+        assert!(matches!(read, Err(FrameError::Malformed)), "{read:?}");
+        assert!(
+            at_eof(&rd),
+            "a descriptor of the refused frame is still open"
+        );
+        // The blocking reader does the same.
+        let (a, b) = UnixStream::pair().unwrap();
+        let (rd, copies) = pipe_copies(3);
+        let raw: Vec<RawFd> = copies.iter().map(|f| f.as_raw_fd()).collect();
+        a.write_all_header(1, 60_000);
+        assert_eq!(sendmsg_fds(a.as_raw_fd(), b"x", &raw).unwrap(), 1);
+        drop(copies);
+        assert!(matches!(
+            recv_with_fd(&b, 1 << 16),
+            Err(FrameError::Malformed)
+        ));
+        assert!(at_eof(&rd));
+    }
+
+    /// A header that arrives in pieces may carry its one descriptor on any of them; a second one
+    /// ends the frame where it arrives, both closed.
+    #[tokio::test]
+    async fn a_second_descriptor_on_a_later_piece_of_the_header_ends_the_frame() {
+        let (a, b) = async_pair();
+        let (rd, copies) = pipe_copies(2);
+        assert_eq!(
+            sendmsg_fds(a.as_raw_fd(), &[1, 0], &[copies[0].as_raw_fd()]).unwrap(),
+            2
+        );
+        assert_eq!(
+            sendmsg_fds(a.as_raw_fd(), &[0], &[copies[1].as_raw_fd()]).unwrap(),
+            1
+        );
+        drop(copies);
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            recv_with_fd_async(&b, 1 << 16),
+        )
+        .await
+        .expect("refused without the rest of the header");
+        assert!(matches!(read, Err(FrameError::Malformed)), "{read:?}");
+        assert!(at_eof(&rd));
+    }
+
+    /// A frame has `FRAME_TIMEOUT` from its first byte: one left unfinished is given up, and the
+    /// descriptor its header carried, as the convention has it, is closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_left_unfinished_is_given_up_and_its_descriptor_closed() {
+        let (a, b) = async_pair();
+        let (rd, copies) = pipe_copies(1);
+        assert_eq!(
+            sendmsg_fds(a.as_raw_fd(), &[1, 0, 0, 0, 8], &[copies[0].as_raw_fd()]).unwrap(),
+            5
+        );
+        (&a).write_all(b"half").unwrap();
+        drop(copies);
+        let started = tokio::time::Instant::now();
+        let read = recv_with_fd_async(&b, 1 << 16).await;
+        assert!(
+            started.elapsed() >= FRAME_TIMEOUT,
+            "{:?}",
+            started.elapsed()
+        );
+        match read {
+            Err(FrameError::Io(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(crate::frame_fds::refusal(&e), Some(Refused::Unfinished));
+            }
+            other => panic!("an unfinished frame was not given up: {other:?}"),
+        }
+        assert!(
+            at_eof(&rd),
+            "the unfinished frame's descriptor is still open"
+        );
+    }
+
+    /// Only a frame that has begun is timed: a channel may idle between frames for as long as it
+    /// likes, and the next frame is read whole.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_channel_is_not_timed() {
+        let (a, b) = async_pair();
+        let idle = tokio::time::timeout(FRAME_TIMEOUT * 20, recv_with_fd_async(&b, 16)).await;
+        assert!(idle.is_err(), "still waiting for a frame's first byte");
+        send_with_fd(&a, 3, b"late", None).unwrap();
+        let f = recv_with_fd_async(&b, 16).await.unwrap().unwrap();
+        assert_eq!((f.kind, &f.payload[..]), (3, &b"late"[..]));
+        drop(a);
+        assert!(recv_with_fd_async(&b, 16).await.unwrap().is_none());
     }
 
     trait HeaderWrite {

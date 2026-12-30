@@ -36,7 +36,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileType, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_PIPE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -72,6 +72,24 @@ pub(crate) fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
 /// caller makes the end it hands to a child inheritable for that spawn only (the spawn's handle
 /// list) or duplicates it into the other process.
 pub fn pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    pair_buffering(BUFFER_BYTES)
+}
+
+/// The bytes the connector's channel buffers from the miner toward the broker: a few answers
+/// ([`crate::connector::WIRE_RESPONSE_LEN`] each), as the Linux socket's minimum send buffer holds.
+pub const CONNECTOR_ANSWER_BUFFER_BYTES: u32 = 256;
+
+/// The connector's channel: a [`pair`] whose server (the miner's) end buffers only
+/// [`CONNECTOR_ANSWER_BUFFER_BYTES`] toward the client. A broker that stops reading its answers so
+/// stalls the connector's writer after a few of them, which the writer's stall bound then cuts off,
+/// as it does on Linux; with a full buffer it would take some 1,300 unread answers first.
+pub fn connector_pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    pair_buffering(CONNECTOR_ANSWER_BUFFER_BYTES)
+}
+
+/// A [`pair`] whose server end buffers `server_to_client` bytes toward the client (and
+/// [`BUFFER_BYTES`] the other way).
+fn pair_buffering(server_to_client: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: plain FFI.
@@ -92,7 +110,7 @@ pub fn pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            BUFFER_BYTES,
+            server_to_client,
             BUFFER_BYTES,
             0,
             security.attributes(),
@@ -111,7 +129,9 @@ pub fn pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
             0,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
+            // Anonymous to whoever holds the server end: a server may impersonate its client, and
+            // the client here is the miner.
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
             std::ptr::null_mut(),
         )
     };
@@ -400,6 +420,99 @@ mod tests {
             "a disconnected end reads end of file"
         );
         assert!(client.send_all(b"x").await.is_err());
+    }
+
+    /// How many connector answers the server end of `pair` takes while nobody reads the other end
+    /// (the last of them waiting for room: the pipe driver keeps one write at a time).
+    async fn answers_taken(pair: (OwnedHandle, OwnedHandle)) -> usize {
+        let (server, _client) = pair;
+        let server = Pipe::from_handle(server).unwrap();
+        let answer = [0u8; crate::connector::WIRE_RESPONSE_LEN];
+        let mut taken = 0;
+        while taken <= 3000 {
+            let room =
+                tokio::time::timeout(std::time::Duration::from_millis(300), server.writable())
+                    .await;
+            if room.is_err() {
+                break;
+            }
+            match server.try_write(&answer) {
+                Ok(_) => taken += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        taken
+    }
+
+    /// The connector's channel buffers a few answers toward the broker (measured: five, and a
+    /// sixth waiting, as a Linux socket's minimum send buffer holds), a full pair some 1,365: a
+    /// broker that stops reading its answers stalls the connector's writer after a few.
+    #[tokio::test]
+    async fn the_connector_channel_buffers_a_few_answers() {
+        let few = answers_taken(connector_pair().unwrap()).await;
+        assert!((1..=8).contains(&few), "{few}");
+        let many = answers_taken(pair().unwrap()).await;
+        assert!(many > 1000, "{many}");
+    }
+
+    /// The miner opens the client end itself, anonymous to the server end: its holder has no token
+    /// of the miner's to impersonate.
+    #[tokio::test]
+    async fn the_client_end_is_anonymous_to_the_server_end() {
+        let (server, client) = pair().unwrap();
+        let (server, client) = (
+            Pipe::from_handle(server).unwrap(),
+            Pipe::from_handle(client).unwrap(),
+        );
+        // A byte through first: a client that wrote nothing cannot be impersonated at all.
+        client.send_all(b"x").await.unwrap();
+        server.recv_exact(&mut [0u8; 1]).await.unwrap();
+        assert_eq!(impersonate(server.as_raw_handle() as usize), Err(1347));
+    }
+
+    /// What the holder of a server end gets by impersonating its client, on a thread of its own
+    /// (which reverts before it ends): `Ok` for a token to act with, else the error of the step
+    /// that refused (1347, `ERROR_CANT_OPEN_ANONYMOUS_TOKEN`: the client was anonymous).
+    fn impersonate(server: usize) -> Result<(), i32> {
+        use std::ffi::c_void;
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ImpersonateNamedPipeClient(pipe: *mut c_void) -> i32;
+            fn OpenThreadToken(
+                thread: *mut c_void,
+                access: u32,
+                as_self: i32,
+                token: *mut *mut c_void,
+            ) -> i32;
+            fn RevertToSelf() -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+        }
+        const TOKEN_QUERY: u32 = 0x0008;
+        std::thread::spawn(move || {
+            let error = || io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+            // SAFETY: plain advapi32 calls on a live pipe handle; a token opened is owned (and
+            // closed) at once, and the thread reverts before it ends.
+            unsafe {
+                if ImpersonateNamedPipeClient(server as *mut c_void) == 0 {
+                    return Err(error());
+                }
+                let mut token = std::ptr::null_mut();
+                let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+                let why = error();
+                RevertToSelf();
+                if opened == 0 {
+                    return Err(why);
+                }
+                drop(OwnedHandle::from_raw_handle(token as RawHandle));
+                Ok(())
+            }
+        })
+        .join()
+        .unwrap()
     }
 
     #[test]

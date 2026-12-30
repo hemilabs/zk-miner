@@ -2,7 +2,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(windows)]
+mod backtrace_lock;
 mod commands;
+mod console;
 mod journal;
 mod logging;
 
@@ -148,7 +151,7 @@ enum Commands {
         /// for a restart to save it is released first. For restarts and upgrades.
         #[arg(long)]
         keep_locks: bool,
-        /// Release every job held now (each pays a 5-30% release penalty), then exit
+        /// Release every job held now (each pays its release penalty, 5% of its collateral by default), then exit
         #[arg(long)]
         abandon: bool,
         /// Exit at once, releasing nothing (exit code 130: a service is not restarted; start
@@ -209,6 +212,13 @@ enum Commands {
         /// with that key drives it. Without it such a start is refused (PAGE: KEY-CHANGED)
         #[arg(long, conflicts_with_all = ["mock", "watch_only"])]
         forget_foreign_locks: bool,
+        /// Take up every lock of this key that recovery finds, also those the job journal does not
+        /// record. Without it such locks are left alone (PAGE: SECOND-SENDER) when they were claimed
+        /// while this miner ran, when another miner was seen on the key, or when the journal was
+        /// written on another machine (a cloned VM or disk). Use it only when no other miner uses
+        /// this key: two miners on one key release and prove each other's locks
+        #[arg(long, conflicts_with_all = ["mock", "watch_only"])]
+        adopt: bool,
     },
     /// Measure jobs as the miner sizes them before a claim, whatever their state, and print one JSON
     /// line per job: cycles, or why not. Signs and sends nothing; starts measure workers only.
@@ -392,6 +402,11 @@ enum Commands {
         /// The variable the key is given as (default: the config's, else ZKMINER_PRIVATE_KEY)
         #[arg(long, value_name = "NAME")]
         key_env_var: Option<String>,
+        /// Write a config for another network although this home's job journal still holds locks
+        /// of the one it leaves: each is then slashed at its deadline unless a miner with that
+        /// deployment's config drives it. Without it `init` refuses
+        #[arg(long)]
+        leave_held_locks: bool,
     },
 }
 
@@ -685,9 +700,9 @@ struct Early {
     /// `artifact publish --password-fd N`, checked and owned.
     #[cfg(target_os = "linux")]
     password_fd: Option<std::os::fd::OwnedFd>,
-    /// Windows: `run` refused its account with locks in the journal (the refusal): it holds them,
-    /// starting no worker, releases each near its cutoff, then exits with it
-    /// (`commands::run::release_for_refused_account`).
+    /// Windows: `run` refused its account (the refusal). With locks in the journal, read once
+    /// logging is up, it holds them, starting no worker, releases each near its cutoff, then exits
+    /// with it (`commands::run::release_for_refused_account`); without, it exits with it at once.
     #[cfg(windows)]
     refused_account: Option<String>,
 }
@@ -741,18 +756,32 @@ fn rust_log_in_use(rust_log: Option<String>) -> Option<String> {
 /// every URL cut to its scheme and host: an RPC client's error embeds the request URL, and an
 /// operator's RPC URL carries its API key in the path, the query or the userinfo.
 fn main() -> std::process::ExitCode {
-    match run_cli() {
+    // A panic that unwinds out of the run still writes out the console and the log file, and
+    // puts the console's mode back.
+    let _exit = console::BeforeExit;
+    let code = match run_cli() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {}", main_error_text(&e));
+            let text = format!("Error: {}", main_error_text(&e));
+            if logging::file_log_active() {
+                tracing::error!(target: logging::FILE_ONLY, "{text}");
+            }
+            // Through the console queue, after what a run queued before it: a stderr nobody reads
+            // (a stalled service pipe, a paused console) must not keep the process from exiting.
+            console::err_line(&text);
             std::process::ExitCode::FAILURE
         }
-    }
+    };
+    // What was queued for the terminal, written out (bounded), and the console's mode back.
+    console::before_exit();
+    code
 }
 
-/// What [`main`] prints for an error: its chain (`{:?}`), URLs redacted.
+/// What [`main`] prints for an error: its chain (`{:?}`), control characters (but line breaks) and
+/// bidi controls stripped and URLs redacted (`clean_error_lines`): an RPC's error message reaches
+/// the operator's terminal through it.
 fn main_error_text(e: &anyhow::Error) -> String {
-    commands::simulate::redact_urls(&format!("{e:?}"))
+    zkminer_chain::programs::clean_error_lines(&format!("{e:?}"))
 }
 
 fn run_cli() -> Result<()> {
@@ -766,6 +795,10 @@ fn run_cli() -> Result<()> {
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
     }
+    // Windows: the standard library's backtrace lock is the miner's own before anything could
+    // wait on it (see `backtrace_lock`).
+    #[cfg(windows)]
+    backtrace_lock::protect();
     // Windows: libraries loaded by name come from beside the program or System32 only.
     #[cfg(windows)]
     zkminer_prover::windows_sandbox::restrict_library_search();
@@ -797,23 +830,11 @@ fn run_cli() -> Result<()> {
             sandbox::privileged_account_allowed(),
         ) {
             // Locks in the journal (a LocalSystem service upgraded in place to this build): released
-            // first, with no worker started, rather than stranded until slashed. A run that holds
-            // none (watch-only, mock) is refused at once.
-            let holds = matches!(
-                cli.command,
-                Commands::Run {
-                    watch_only: false,
-                    mock: false,
-                    ..
-                }
-            );
-            refused_account = Some(
-                commands::run::refused_account_mode(
-                    refusal,
-                    holds.then(journal::JobJournal::load_checked),
-                )
-                .map_err(|refusal| anyhow::anyhow!("{refusal}"))?,
-            );
+            // first, with no worker started, rather than stranded until slashed; a run that holds
+            // none (watch-only, mock) is refused at once. Decided in `run`, once logging is up: the
+            // journal's own pages (a corrupt file moved aside, an entry that does not parse) must
+            // reach the log.
+            refused_account = Some(refusal);
         }
         // Every privilege but traverse checking and two GPU runtimes may use, removed for good
         // before any thread or child starts: a service logon's SeImpersonatePrivilege (the SERVICE
@@ -831,22 +852,8 @@ fn run_cli() -> Result<()> {
                     sandbox::ALLOW_PRIVILEGED_ACCOUNT_ENV
                 );
                 // Review 6 M6-3: locks in the journal are held and released as a refused
-                // account's are, rather than stranded.
-                let holds = matches!(
-                    cli.command,
-                    Commands::Run {
-                        watch_only: false,
-                        mock: false,
-                        ..
-                    }
-                );
-                refused_account = Some(
-                    commands::run::refused_account_mode(
-                        refusal,
-                        holds.then(journal::JobJournal::load_checked),
-                    )
-                    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?,
-                );
+                // account's are, rather than stranded (decided in `run`, as above).
+                refused_account = Some(refusal);
             }
         }
     }
@@ -895,11 +902,27 @@ fn run_cli() -> Result<()> {
     {
         early.password_fd = Some(commands::artifact::keys::take_password_fd(*fd)?);
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
+        // Blocking threads made in ordinary operation stay for reuse: when none is idle and the OS
+        // refuses a new one (at the Windows commit limit), `spawn_blocking` panics in its caller.
+        // An idle thread costs its stack's reserve and a few pages.
+        .thread_keep_alive(std::time::Duration::from_secs(24 * 3600))
         .enable_all()
-        .build()?
-        .block_on(run(cli, early))
+        .build()?;
+    // A panic in the run's own body (not in a task: its start-up, its stop) unwinds out of here.
+    // Dropping the runtime then waited, without a limit, for every blocking task still running (a
+    // proof, a hung driver call), with the instance lock held: nothing restarted the miner and
+    // `zkminer stop` got no answer. It now waits 10 s at most before the panic goes on (exit 101).
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(run(cli, early))
+    })) {
+        Ok(result) => result,
+        Err(panic) => {
+            runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+            std::panic::resume_unwind(panic)
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
@@ -914,8 +937,6 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     // to a file and shut down. Run headless instead, and say so.
     let no_terminal = tui_requested && !stdout_is_terminal();
     let is_tui = tui_requested && !no_terminal;
-    // Hold the log guard until main() returns so the non-blocking writer flushes on shutdown.
-    let mut _log_guard: Option<tracing_appender::non_blocking::WorkerGuard> = None;
     let log_filter_warning: Option<String>;
 
     if is_tui {
@@ -931,22 +952,13 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join(".zkminer")
             .join("logs");
-        // The directory first: the builder prunes old files before it creates the directory, and on
-        // a fresh install (no ~/.zkminer/logs yet) its read_dir failure went to stderr as "Error
-        // reading the log directory/files: No such file or directory", ahead of the real outcome
-        // (W10-DOC). A failure here is left to the builder, which reports its own.
-        let _ = std::fs::create_dir_all(&log_dir);
-        // Cap log retention so a submitter who floods log-worthy events (bad jobs, rejected URIs,
-        // failed proofs) cannot fill the operator's disk via unbounded daily files. Keep ~2 weeks
-        // of daily logs; fall back to the simple appender if the builder errors.
-        let file_appender = tracing_appender::rolling::Builder::new()
-            .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .filename_prefix("zkminer.log")
-            .max_log_files(14)
-            .build(&log_dir)
-            .unwrap_or_else(|_| tracing_appender::rolling::daily(&log_dir, "zkminer.log"));
-        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-        _log_guard = Some(guard);
+        // Two weeks of daily files, so a submitter who floods log-worthy events (bad jobs, rejected
+        // URIs, failed proofs) cannot fill the operator's disk. A file that cannot be opened stops
+        // nothing: it is paged below and tried again (`logging::LogFile`).
+        let (log_file, log_unopened) = logging::LogFile::open(&log_dir);
+        let (non_blocking, guard) = tracing_appender::non_blocking(log_file);
+        // Kept until the process exits, so the non-blocking writer flushes then.
+        logging::keep_file_guard(guard);
 
         let (filter, rust_log_refused) = log_filter(
             cli.verbose,
@@ -962,7 +974,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         tracing_subscriber::registry()
             .with(
                 tracing_subscriber::fmt::layer()
-                    .with_writer(logging::RedactingMake(non_blocking))
+                    .with_writer(logging::RedactingMake(non_blocking.clone()))
                     .with_target(false)
                     .with_ansi(false)
                     .with_filter(logging::writer_filter(&filter)),
@@ -973,10 +985,18 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             // And to `pages.log` and the event log (review 6 D1), except a mock run's.
             .with(
                 matches!(cli.command, Commands::Run { mock: false, .. }).then(|| {
-                    logging::PageSink::new(log_dir.clone()).with_filter(logging::page_filter())
+                    logging::PageSink::new(log_dir.clone(), Some(non_blocking))
+                        .with_filter(logging::page_filter())
                 }),
             )
             .init();
+        // On the dashboard's banner (and in pages.log): its lines are kept nowhere else.
+        if let Some(why) = log_unopened {
+            tracing::error!(
+                "{}",
+                logging::log_file_unwritable_page(&log_dir, &why, "the log is not kept")
+            );
+        }
     } else {
         // Worker (guest) output is counted, not shown, unless ZKMINER_WORKER_OUTPUT=stderr: a
         // service wrapper keeps stderr in a file nothing bounds while the miner runs (review 7 LD-2).
@@ -985,6 +1005,8 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         } else {
             zkminer_prover::worker::WorkerOutput::Tally
         });
+        // The lines a worker's output forwards to stderr go through the console queue as well.
+        zkminer_prover::worker::set_forward_line_writer(console::err_line);
         // `doctor` prints its own report; the probes' INFO lines would only interleave with it.
         let quiet = if matches!(cli.command, Commands::Doctor) {
             "error"
@@ -1000,22 +1022,34 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         if matches!(cli.command, Commands::Run { mock: false, .. }) {
             // A headless run (a service's included) also keeps the rolling file and its pages,
             // which a service wrapper may otherwise drop with stderr (review 6 D1).
-            _log_guard = Some(logging::init_headless_run(&filter, &logging::logs_dir()));
+            logging::keep_file_guard(logging::init_headless_run(&filter, &logging::logs_dir()));
             // NSSM keeps every file it rotates: keep the newest few of the service's.
             #[cfg(windows)]
             commands::windows_service::prune_rotated_service_logs();
         } else {
+            // Every other command too: `stake` and `unstake` log a send's transport error, which
+            // quotes the RPC URL (its key), and what an RPC answered. Each event is one bounded
+            // line with URLs cut to their host, as a run's.
             tracing_subscriber::fmt()
                 .with_env_filter(EnvFilter::new(&filter))
-                .with_writer(std::io::stderr)
+                .with_writer(logging::RedactingMake(std::io::stderr))
                 .with_target(false)
                 // Colour codes only for a terminal: journald and `docker logs` show them as text.
                 .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
                 .init();
         }
     }
+    // A panic anywhere in a run is also logged as a page (`PAGE: MINER-PANIC`): stderr is all the
+    // usual message reaches, which a service may drop and the dashboard covers.
+    if matches!(cli.command, Commands::Run { .. }) {
+        commands::run::supervise::install_panic_hook();
+    }
     if let Some(w) = log_filter_warning {
         tracing::warn!("{w}");
+    }
+    #[cfg(windows)]
+    if let Some(note) = backtrace_lock::note() {
+        tracing::warn!("{note}");
     }
     // A run whose filter came from RUST_LOG says so (an inherited one is easy to miss), at WARN so
     // the miner's own floor keeps the line whatever the filter is.
@@ -1034,13 +1068,32 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             logging::logs_dir().display()
         );
     }
+    // Windows: Ctrl+C back from an inherited ignore, where it is the miner's (`console`).
+    #[cfg(windows)]
+    if matches!(cli.command, Commands::Run { .. }) {
+        console::take_ctrl_c_back();
+    }
 
     let config_path = cli.config.as_deref().map(std::path::Path::new);
 
     // Windows: a refused account's held locks, each released near its cutoff (no worker, no
-    // claim), then the refusal.
+    // claim), then the refusal; with none, the refusal at once. The journal is read here, with
+    // logging up, so that its own pages are not lost.
     #[cfg(windows)]
     if let Some(refusal) = &early.refused_account {
+        let holds = matches!(
+            cli.command,
+            Commands::Run {
+                watch_only: false,
+                mock: false,
+                ..
+            }
+        );
+        let refusal = commands::run::refused_account_mode(
+            refusal.clone(),
+            holds.then(journal::JobJournal::load_checked),
+        )
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
         let release_held = matches!(
             cli.command,
             Commands::Run {
@@ -1048,7 +1101,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 ..
             }
         );
-        return commands::run::release_for_refused_account(config_path, refusal, release_held)
+        return commands::run::release_for_refused_account(config_path, &refusal, release_held)
             .await;
     }
 
@@ -1105,7 +1158,16 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 (_, _, true) => StopMode::Force,
                 _ => StopMode::Drain,
             };
-            commands::stop::run(mode, wait, timeout)
+            // Windows: kept locks are proven by the next start only where it accepts the folders
+            // the workers write; say now, while the drain is still a choice.
+            #[cfg(windows)]
+            if mode == StopMode::KeepLocks {
+                // The running miner's config, unless `-c` names another (`start_config`).
+                let judged = commands::run::start_config::next_start_config(config_path);
+                commands::run::worker_folders::keep_locks_preflight(judged.as_deref())
+                    .map_err(|why| anyhow::anyhow!("{why}"))?;
+            }
+            commands::stop::run(mode, wait, timeout, config_path)
         }
         Commands::Benchmark { json, calibrate } => {
             commands::benchmark::run(config_path, json, calibrate).await
@@ -1118,10 +1180,12 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             watch_only,
             address,
             forget_foreign_locks,
+            adopt,
             ..
         } => {
             commands::run::FORGET_FOREIGN_LOCKS
                 .store(forget_foreign_locks, std::sync::atomic::Ordering::SeqCst);
+            commands::run::ADOPT_UNRECORDED.store(adopt, std::sync::atomic::Ordering::SeqCst);
             let watch = watch_only.then_some(commands::run::WatchOnly { address });
             commands::run::run(config_path, headless || watch_only || no_terminal, watch).await
         }
@@ -1313,6 +1377,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             key_source,
             import_env_key,
             key_env_var,
+            leave_held_locks,
         } => commands::init::run(
             config_path,
             force,
@@ -1323,6 +1388,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 key_source: key_source.as_deref(),
                 key_env_var: key_env_var.as_deref(),
             },
+            leave_held_locks,
         ),
         Commands::Witness { command } => match command {
             WitnessCommand::InitStore {
@@ -1456,6 +1522,23 @@ fn simulate_bound(flag: &str, secs: u64) -> std::time::Duration {
 mod tests {
     use super::*;
 
+    /// W1-CC-3: a refused account's journal is read only once logging is up (in `run`, after the
+    /// subscriber is installed), never in `run_cli` before it: a corrupt file is moved aside with
+    /// its page, and an entry that does not parse is paged.
+    #[test]
+    fn a_refused_accounts_journal_is_read_once_logging_is_up() {
+        let src = include_str!("main.rs");
+        let load = ["journal::JobJournal::", "load_checked"].concat();
+        let first = src.find(&load).expect("read");
+        let subscriber = src
+            .find("commands::run::supervise::install_panic_hook();")
+            .unwrap();
+        let run_cli = src.find("fn run_cli()").unwrap();
+        let run = src.find("async fn run(cli: Cli, early: Early)").unwrap();
+        assert!(run_cli < run && run < subscriber && subscriber < first);
+        assert_eq!(src.matches(&load).count(), 1);
+    }
+
     /// `-v` wins; without it RUST_LOG is honoured when it parses, else the default with a warning.
     #[test]
     fn rust_log_is_honoured_without_v() {
@@ -1494,6 +1577,25 @@ mod tests {
         assert!(!text.contains("pw"), "{text}");
         assert!(text.contains("https://rpc.example.com/…"), "{text}");
         assert!(text.contains("reading the chain ID"), "{text}");
+    }
+
+    /// An RPC's error message cannot write to the operator's clipboard (OSC 52) or clear the
+    /// screen: its control characters are stripped before the URL redaction, its lines kept.
+    #[test]
+    fn a_command_error_prints_no_terminal_escapes() {
+        let e = anyhow::anyhow!(
+            "server error: \u{1b}]52;c;cGF5bG9hZA==\u{7}\u{1b}[2J\u{1b}[H\u{202e}x at https\u{1b}://rpc.example.com/v2/SECRETKEY"
+        )
+        .context("sending the stake");
+        let text = main_error_text(&e);
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("https://rpc.example.com/…"), "{text}");
+        assert!(text.contains("sending the stake\n"), "{text}");
     }
 
     #[test]

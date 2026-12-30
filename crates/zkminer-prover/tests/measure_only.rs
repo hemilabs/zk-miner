@@ -156,8 +156,12 @@ fn a_refused_elf_is_an_error_not_an_id() {
             .is_some(),
         "the worker's verdict on the bytes is typed: {err:#}"
     );
-    // The worker answered; it was not killed or scored against.
-    assert_eq!(pool.measure_workers_live("risc0"), 2);
+    // The worker answered. It read a requester's bytes, so it is ended like any that did (the next
+    // request starts another), and that is not scored against its slot.
+    assert_eq!(pool.measure_workers_live("risc0"), 1);
+    for i in 0..2 {
+        assert_eq!(pool.test_measure_slot_state("risc0", i).unwrap().2, 0);
+    }
     pool.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -644,7 +648,7 @@ fn the_risc0_worker_derives_its_guests_image_id_and_measures_it() {
         d.program_id, fib_id,
         "the image id the worker derives is the job's programId"
     );
-    // Not an ELF: the worker's typed refusal, and it stays up.
+    // Not an ELF: the worker's typed refusal, and the pool still has a worker to measure on.
     let err = pool
         .derive_program_id(
             "risc0",
@@ -738,8 +742,9 @@ fn measure_only_pool_bounded(binaries: HashMap<String, PathBuf>, bound: Duration
 /// SP1's measure worker pays a one-time setup on first use (its CPU prover; minutes on a host with
 /// one free core). A request sets its worker up FIRST, under the setup bound, so the request's own
 /// bound covers only the request: here a 4 s setup and a 2 s bound, which timed every first
-/// measurement out when the setup ran inside it. Once per spawn: a respawned worker is set up again
-/// by the request that revives it.
+/// measurement out when the setup ran inside it. Once per worker, and a worker answers one request
+/// (it is ended after the guest it ran), so a pool that does not replace its workers in the
+/// background, as this one does not, sets one up for each request.
 #[test]
 fn a_request_sets_its_sp1_measure_worker_up_outside_its_own_bound() {
     let dir = temp_dir("lazy-setup");
@@ -764,47 +769,33 @@ fn a_request_sets_its_sp1_measure_worker_up_outside_its_own_bound() {
 
     execute().expect("the setup is not inside the request's bound");
     assert_eq!(warmups(&log).len(), 1, "set up once");
-    execute().expect("a set-up worker measures");
-    assert_eq!(warmups(&log).len(), 1, "and not again for the same worker");
+    execute().expect("the next request's worker is set up first too");
     pool.derive_program_id("sp1", b"elf", bound)
-        .expect("a derivation runs on the same set-up worker");
-    assert_eq!(warmups(&log).len(), 1);
-
-    // Every worker dies idle. The requests that find one gone say so (typed, nothing ran) until one
-    // revives a worker, which it sets up before measuring, again outside its bound.
-    let first = warmups(&log)[0];
-    for i in 0..pool.measure_worker_count("sp1").unwrap() {
-        let (live, pid, _) = pool.test_measure_slot_state("sp1", i).unwrap();
-        if live && pid != 0 {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
-            wait_exited(pid);
-        }
-    }
-    let mut measured = false;
-    for _ in 0..10 {
-        match execute() {
-            Ok(_) => {
-                measured = true;
-                break;
-            }
-            Err(e) => {
-                assert!(
-                    e.downcast_ref::<zkminer_prover_protocol::types::MeasureWorkerGone>()
-                        .is_some()
-                        || e.downcast_ref::<zkminer_prover_protocol::types::MeasureSlotsBusy>()
-                            .is_some(),
-                    "only a typed 'nothing ran': {e:#}"
-                );
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
-    }
-    assert!(measured, "a revived worker measures");
+        .expect("and a derivation's");
     let set_up = warmups(&log);
-    assert_eq!(set_up.len(), 2, "the revived worker was set up: {set_up:?}");
-    assert_ne!(set_up[1], first, "by its own process");
+    assert_eq!(set_up.len(), 3, "one worker for each request: {set_up:?}");
+    assert!(
+        set_up[0] != set_up[1] && set_up[1] != set_up[2] && set_up[0] != set_up[2],
+        "no worker answered two requests: {set_up:?}"
+    );
+
+    // No slot keeps a worker that answered: the next request starts one, and sets it up before
+    // measuring, again outside its bound.
+    for i in 0..pool.measure_worker_count("sp1").unwrap() {
+        let (live, pid, failures) = pool.test_measure_slot_state("sp1", i).unwrap();
+        assert!(
+            !live || !set_up.contains(&pid),
+            "a worker that answered was kept"
+        );
+        assert_eq!(
+            failures, 0,
+            "ending a worker after its guest is not a failure"
+        );
+    }
+    execute().expect("a fresh worker measures");
+    let after = warmups(&log);
+    assert_eq!(after.len(), 4, "the fresh worker was set up: {after:?}");
+    assert!(!set_up.contains(&after[3]), "by its own process");
     pool.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
 }

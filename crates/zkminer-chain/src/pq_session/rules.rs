@@ -25,6 +25,15 @@ pub const STALE_BLOCKS: u64 = 5;
 pub const ROOM_BLOCKS: u32 = 2;
 /// Session transactions whose inclusion latency the p95 is taken over.
 pub const LATENCY_SAMPLES: usize = 20;
+/// Below this many samples there is no p95 (the rules' defaults apply): a few transactions, one of
+/// them an outlier, are not a distribution.
+pub const LATENCY_MIN_SAMPLES: usize = 5;
+/// The most one latency sample counts for: five of trigger (iii)'s stale periods, by when the
+/// ladder has answered a slow chain with five rungs.
+pub const LATENCY_CLAMP_SECS: f64 = (5 * STALE_BLOCKS * BLOCK_SECS) as f64;
+/// How long a latency sample counts (chain seconds): the chain of six hours ago is not now's, and
+/// samples that hold back the claims whose sessions would bring new ones must not stand for good.
+pub const LATENCY_MAX_AGE_SECS: u64 = 6 * 3600;
 /// Looks in a row at a nonce the chain is past, with no receipt for any transaction sent at it,
 /// before it counts as taken by another transaction (a receipt can show a little after the count).
 pub const NONCE_TAKEN_ROUNDS: u32 = 2;
@@ -79,11 +88,13 @@ pub struct TipLadder {
 
 impl TipLadder {
     /// `escalated`: the keys are in a floor escalation, so it starts at the fixed rung. The fixed
-    /// rung is never below the start, and the cap never below the fixed rung.
+    /// rung is never below the start, and neither is above the cap: the cap is the most tip the
+    /// transaction may carry (the key's fee ceiling, or below it), whatever the uploader's tips are
+    /// set to.
     pub fn new(start: u128, fixed: u128, cap: u128, escalated: bool) -> Self {
-        let start = start.max(1);
-        let fixed = fixed.max(start);
-        let cap = cap.max(fixed);
+        let cap = cap.max(1);
+        let start = start.max(1).min(cap);
+        let fixed = fixed.max(start).min(cap);
         Self {
             fixed,
             cap,
@@ -327,15 +338,34 @@ pub fn send_fits(now: u64, exit_point: u64, remaining: u32, fulfil_floor_secs: u
     now.saturating_add(need) <= exit_point
 }
 
-/// The p95 of `samples` (seconds), if any.
+/// The p95 of `samples` (seconds) as the margins use it: none below [`LATENCY_MIN_SAMPLES`], and
+/// never the largest sample (the nearest rank, one below the top at most), so that one outlier
+/// never decides: with fewer than 20 samples the plain p95 is the largest.
 pub fn p95(samples: &[f64]) -> Option<f64> {
-    if samples.is_empty() {
+    let mut v: Vec<f64> = samples.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.len() < LATENCY_MIN_SAMPLES.max(2) {
         return None;
     }
-    let mut v = samples.to_vec();
     v.sort_by(|a, b| a.total_cmp(b));
-    let i = ((v.len() as f64 * 0.95).ceil() as usize).clamp(1, v.len()) - 1;
+    let n = v.len();
+    let i = ((n as f64 * 0.95).ceil() as usize).clamp(1, n - 1) - 1;
     Some(v[i])
+}
+
+/// A session transaction's inclusion latency as a sample: the blocks from the head read before its
+/// first broadcast (`sent_head`) to its receipt's (one at least), in chain seconds, at most
+/// [`LATENCY_CLAMP_SECS`]. Chain blocks, not the host's clock: the machine asleep, or the RPC
+/// unreachable, while it was out is not latency. `None` where it cannot be measured so: no head was
+/// read before the broadcast (0), a broadcast did not reach the node (`unreached`: the count would
+/// hold the outage), or the receipt is from before that head (a recorded transaction mined before
+/// this drive sent it again).
+pub fn latency_sample(sent_head: u64, receipt_block: Option<u64>, unreached: bool) -> Option<f64> {
+    let block = receipt_block?;
+    if sent_head == 0 || unreached || block < sent_head {
+        return None;
+    }
+    let blocks = (block - sent_head).max(1);
+    Some(((blocks * BLOCK_SECS) as f64).min(LATENCY_CLAMP_SECS))
 }
 
 /// The final chunk's margin before the exit point (App. E.2 *Final chunk*): `configured` if set
@@ -370,6 +400,101 @@ pub fn cost_wei(gas: u64, max_fee: u128) -> u128 {
     u128::from(gas).saturating_mul(max_fee)
 }
 
+// ── top-ups ──────────────────────────────────────────────────────────────────
+
+/// A top-up never brings a key above this many times the configured top-up level, whatever the
+/// fees read from the chain make of the floor.
+pub const TOP_UP_CAP_MULTIPLE: u128 = 4;
+/// The staked key sends one uploader key at most this many times the configured top-up level in
+/// any 24 hours.
+pub const TOP_UP_DAILY_MULTIPLE: u128 = 24;
+
+/// Why a key below its floor gets no top-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopUpRefusal {
+    /// It already holds the most a top-up brings a key to.
+    AtCap,
+    /// The key's 24-hour total leaves no room for it.
+    Daily,
+    /// The staked key needs what it holds for the fulfils of the locks held.
+    Reserve,
+}
+
+/// What a top-up brings a key to: the configured level, or `floor` (twice a worst-case session at
+/// the fees used) where that is higher, never above `cap`.
+pub fn top_up_target(top_up_wei: u128, floor: u128, cap: u128) -> u128 {
+    top_up_wei.max(floor).min(cap)
+}
+
+/// The wei to send a key holding `have`, towards `target`: all of it when the key's 24-hour total
+/// (`daily_left`) and what the staked key can spare (`spare`) leave room; else what brings the key
+/// to one session's worth (`one`), when they leave room for that; else nothing.
+pub fn top_up_value(
+    have: u128,
+    target: u128,
+    one: u128,
+    daily_left: u128,
+    spare: u128,
+) -> Result<u128, TopUpRefusal> {
+    if have >= target {
+        return Err(TopUpRefusal::AtCap);
+    }
+    let want = target - have;
+    let room = daily_left.min(spare);
+    if want <= room {
+        return Ok(want);
+    }
+    if have < one && one <= target && one - have <= room {
+        return Ok(one - have);
+    }
+    Err(if daily_left <= spare {
+        TopUpRefusal::Daily
+    } else {
+        TopUpRefusal::Reserve
+    })
+}
+
+/// Whether a key's balance `bal`, read at or after a transfer's block, shows that transfer of
+/// `value` on top of the `before` it held. The key may have spent since (a session that began
+/// right after the transfer), and `before` may have been read a block early, so one session's
+/// cost (`one`), or half the transfer where that is more, may be missing.
+pub fn top_up_shown(bal: u128, before: u128, value: u128, one: u128) -> bool {
+    let slack = one.max(value / 2);
+    bal.saturating_add(slack) >= before.saturating_add(value)
+}
+
+/// Whether a node's error answer to a top-up's send proves it does not hold the transfer: a
+/// refusal of the transaction itself, which a node makes before it pools or forwards anything (its
+/// nonce is used or out of reach, its fees are under what the pool takes or above what the account
+/// or the RPC's fee cap allows, its gas, size, type or signature is wrong, the pool is full, it
+/// reverts). Any other error answer may come after the transfer was taken: a replica that
+/// forwards to the sequencer and then times out on it, an internal error, a gateway's limit
+/// behind which the node may have answered. Its record then stays pending, and nothing else is
+/// sent to the key until the transfer's fate is read. `message` is the error's text.
+pub fn top_up_refused(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    [
+        "nonce too low",
+        "nonce too high",
+        "underpriced",
+        "less than block base fee",
+        "insufficient funds",
+        "intrinsic gas too low",
+        "exceeds block gas limit",
+        "exceeds the configured cap",
+        "higher than max fee per gas",
+        "invalid sender",
+        "invalid chain id",
+        "only replay-protected",
+        "oversized data",
+        "transaction type not supported",
+        "txpool is full",
+        "execution reverted",
+    ]
+    .iter()
+    .any(|phrase| m.contains(phrase))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,8 +522,13 @@ mod tests {
         // A start above the fixed rung (the testnet default): the first trigger replaces.
         let mut t = TipLadder::new(100_000_000, 10_000_000, 4_000_000_000, false);
         assert_eq!(t.escalate(), Some(112_500_000));
-        // A cap below the fixed rung is the fixed rung.
-        assert_eq!(TipLadder::new(1, 50, 10, false).cap(), 50);
+        // Tips set above the cap are held to it (the cap used to rise to them instead, over the
+        // key's fee ceiling): it starts at the cap and holds there.
+        let mut over = TipLadder::new(10_000_000_000, 0, 4_000_000_000, false);
+        assert_eq!((over.tip(), over.cap()), (4_000_000_000, 4_000_000_000));
+        assert_eq!(over.escalate(), None);
+        assert_eq!(TipLadder::new(1, 50, 10, false).cap(), 10);
+        assert_eq!(TipLadder::new(1, 50, 10, true).tip(), 10);
     }
 
     #[test]
@@ -531,6 +661,107 @@ mod tests {
         assert!(!send_fits(exit, exit, 0, 0));
     }
 
+    /// A top-up's size comes from the configured level: capped at a multiple of it, held to what
+    /// the key's 24-hour total and the staked key's own needs leave.
+    #[test]
+    fn a_top_up_is_bounded_by_the_configured_level_the_daily_total_and_the_reserve() {
+        const ETH: u128 = 1_000_000_000_000_000_000;
+        let level = ETH / 100;
+        let cap = TOP_UP_CAP_MULTIPLE * level;
+        // Calm fees: the configured level. A floor above it: the floor. A floor far above (a base
+        // fee of 50 gwei makes it 3 ETH): the cap.
+        assert_eq!(top_up_target(level, 3 * level / 10, cap), level);
+        assert_eq!(top_up_target(level, 2 * level, cap), 2 * level);
+        assert_eq!(top_up_target(level, 315 * level, cap), cap);
+        let one = level / 6;
+        let plenty = 10 * ETH;
+        assert_eq!(top_up_value(0, level, one, plenty, plenty), Ok(level));
+        assert_eq!(
+            top_up_value(level / 4, level, one, plenty, plenty),
+            Ok(level - level / 4)
+        );
+        // At (or above) what a top-up gives: nothing.
+        assert_eq!(
+            top_up_value(level, level, one, plenty, plenty),
+            Err(TopUpRefusal::AtCap)
+        );
+        // Room for less than all of it: a session's worth, if the key is below that.
+        assert_eq!(top_up_value(0, level, one, level / 2, plenty), Ok(one));
+        assert_eq!(top_up_value(0, level, one, plenty, one), Ok(one));
+        // No room for a session's worth either, or the key already holds one: nothing, and the
+        // tighter bound is named.
+        assert_eq!(
+            top_up_value(0, level, one, one - 1, plenty),
+            Err(TopUpRefusal::Daily)
+        );
+        assert_eq!(
+            top_up_value(0, level, one, plenty, 0),
+            Err(TopUpRefusal::Reserve)
+        );
+        assert_eq!(
+            top_up_value(one, level, one, level / 2, plenty),
+            Err(TopUpRefusal::Daily)
+        );
+        // A session that costs more than a top-up may give is not chased.
+        assert_eq!(
+            top_up_value(0, level, 2 * level, level / 2, plenty),
+            Err(TopUpRefusal::Daily)
+        );
+        // Shown: the transfer on top of what the key held, less at most half of it (more than a
+        // session here) spent since.
+        assert!(top_up_shown(level, 0, level, one));
+        assert!(top_up_shown(level / 2, 0, level, one));
+        assert!(!top_up_shown(level / 2 - 1, 0, level, one));
+        assert!(!top_up_shown(0, 0, level, one), "a balance stuck at 0");
+        assert!(!top_up_shown(level / 4, level / 4, level, one), "unchanged");
+        // A session that costs more than half the transfer: that much may be missing.
+        assert!(top_up_shown(level / 4, 0, level, 3 * level / 4));
+        assert!(!top_up_shown(level / 4 - 1, 0, level, 3 * level / 4));
+    }
+
+    /// Only a refusal of the transaction itself proves the node does not hold a top-up (geth's and
+    /// op-geth's pool errors, as nodes and gateways word them); any other error answer may come
+    /// after the transfer was taken.
+    #[test]
+    fn only_a_refusal_of_the_transfer_proves_it_was_not_taken() {
+        for refused in [
+            "nonce too low: next nonce 8, tx nonce 7",
+            "nonce too high",
+            "replacement transaction underpriced",
+            "transaction underpriced: tip needed 10000000, tip permitted 1",
+            "max fee per gas less than block base fee: address 0x1, maxFeePerGas: 1, baseFee: 2",
+            "insufficient funds for gas * price + value: balance 0, tx cost 21000",
+            "intrinsic gas too low: gas 0, minimum needed 21000",
+            "exceeds block gas limit",
+            "tx fee (1.20 ether) exceeds the configured cap (1.00 ether)",
+            "max priority fee per gas higher than max fee per gas",
+            "invalid sender",
+            "invalid chain id for signer",
+            "only replay-protected (EIP-155) transactions allowed over RPC",
+            "oversized data",
+            "transaction type not supported",
+            "txpool is full",
+            "execution reverted",
+            "Nonce Too Low",
+        ] {
+            assert!(top_up_refused(refused), "{refused}");
+        }
+        for unknown in [
+            "context deadline exceeded",
+            "upstream request timeout",
+            "request timed out",
+            "internal error",
+            "Internal server error",
+            "429 Too Many Requests",
+            "rate limit exceeded",
+            "header not found",
+            "already known",
+            "",
+        ] {
+            assert!(!top_up_refused(unknown), "{unknown}");
+        }
+    }
+
     #[test]
     fn the_final_margin_and_the_upload_budget_follow_the_latency() {
         assert_eq!(final_chunk_margin(0, None), 240);
@@ -543,9 +774,40 @@ mod tests {
         assert_eq!(p95(&[]), None);
         let v: Vec<f64> = (1..=20).map(f64::from).collect();
         assert_eq!(p95(&v), Some(19.0));
-        assert_eq!(p95(&[7.0]), Some(7.0));
+        assert_eq!(p95(&[7.0]), None, "too few to be a distribution");
         // Slack: budget 396 + 4 × 60.
         assert!(slack_short(1_000, 1_000 + 635, 4, None));
         assert!(!slack_short(1_000, 1_000 + 636, 4, None));
+    }
+
+    /// A transaction in flight across a 10-minute sleep or outage used to be a 600 s sample, and
+    /// with fewer than 20 samples the p95 was it: the final chunk's margin went from 240 s to
+    /// 1,320 s and a 4-transaction budget from 396 s to 2,400 s. Measured in blocks it is the
+    /// blocks it took; one outlier among a few never decides; one sample counts for 300 s at most.
+    #[test]
+    fn one_slow_sample_does_not_move_the_margins() {
+        // Mined two blocks after the head its broadcast saw, however late it was seen.
+        assert_eq!(latency_sample(1_000, Some(1_002), false), Some(24.0));
+        assert_eq!(latency_sample(1_000, Some(1_000), false), Some(12.0));
+        assert_eq!(
+            latency_sample(1_000, Some(1_000 + 50 * 60), false),
+            Some(300.0)
+        );
+        // Not measurable in blocks: no head before the broadcast, a broadcast that did not reach
+        // the node, a receipt from before this drive, no receipt block.
+        assert_eq!(latency_sample(0, Some(1_002), false), None);
+        assert_eq!(latency_sample(1_000, Some(1_002), true), None);
+        assert_eq!(latency_sample(1_000, Some(990), false), None);
+        assert_eq!(latency_sample(1_000, None, false), None);
+        // The old figures for one 600 s sample, and now.
+        assert_eq!(final_chunk_margin(0, Some(600.0)), 1_320);
+        assert_eq!(upload_budget_secs(4, Some(600.0)), 2_400);
+        assert_eq!(p95(&[600.0]), None);
+        assert_eq!(p95(&[24.0, 24.0, 12.0, 24.0, 600.0]), Some(24.0));
+        let p = p95(&[24.0, 24.0, 12.0, 24.0, 600.0]);
+        assert_eq!(final_chunk_margin(0, p), 240);
+        assert_eq!(upload_budget_secs(4, p), 396);
+        // Two slow ones among five are the chain's state, and count, clamped.
+        assert_eq!(p95(&[24.0, 24.0, 12.0, 300.0, 300.0]), Some(300.0));
     }
 }

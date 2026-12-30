@@ -54,6 +54,7 @@ impl ProvingEngine for Risc0Prover {
             duration,
             cycles,
             succinct: None,
+            host_peaks: None,
         })
     }
 }

@@ -14,13 +14,18 @@
 //!   and once more at half the time that was left. Judged on the host clock's chain-time estimate,
 //!   which needs no RPC.
 //!
-//! Nothing is paged while no lock is held: an idle miner that lost the chain loses nothing.
+//! A miner that holds no lock loses nothing to an outage but its income: it cannot claim while it
+//! cannot read the chain, and nothing would ever say so. It pages `CHAIN-UNREACHABLE` too, later
+//! ([`IDLE_UNREACHABLE_AFTER`]) and less often ([`IDLE_UNREACHABLE_REPEAT`]), and both that page
+//! and its worker look judge the outage on awake time ([`RefreshAge`]): an idle miner lets the PC
+//! sleep, and a night's sleep is no outage.
 //!
 //! On Windows the watch also recycles workers (review r6 G-1). A Low-integrity worker keeps the
 //! network, so one whose guest broke out of its executor can cut the miner off its RPC without
 //! ending it (the host's ephemeral ports held open, or the uplink flooded): nothing crashes, so the
 //! crash-loop guard never counts it, and every lock runs to a slash. When no chain read has
-//! succeeded for [`RECYCLE_AFTER`] while locks are held and workers run, the watch looks for the
+//! succeeded for [`RECYCLE_AFTER`] while workers run, locks held or not (a miner cut off holds none
+//! for long, and can take none), the watch looks for the
 //! symptom: the sockets each worker's processes hold (`zkminer_prover::netwatch`; an honest worker
 //! holds none while it proves). Only the workers past the limits are stopped, busy or not
 //! (`PAGE: WORKERS-RECYCLED`, naming each slot, its pids and its sockets); a proof stopped that way
@@ -32,8 +37,9 @@
 //! An outage anyone can cause must not churn the cards, so the stops are spaced: at least
 //! [`RECYCLE_GAP_FIRST`] after the last one, doubling with each in the last [`RECYCLE_WINDOW`] up
 //! to [`RECYCLE_GAP_MAX`], whatever the chain did after each. A stop of workers found holding
-//! sockets needs only [`RECYCLE_GAP_FIRST`]: it had evidence, not timing. More than one can come in
-//! one outage. On Linux a confined worker has no socket at all, so it is not done there.
+//! sockets needs only [`RECYCLE_GAP_FIRST`] after the last such stop: it had evidence, not timing,
+//! and a recycle that found nobody does not hold it back. More than one can come in one outage. On
+//! Linux a confined worker has no socket at all, so it is not done there.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -48,6 +54,13 @@ pub(crate) const UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
 
 /// How often CHAIN-UNREACHABLE is repeated while the outage lasts.
 pub(crate) const UNREACHABLE_REPEAT: Duration = Duration::from_secs(5 * 60);
+
+/// No successful chain read for this long with no lock held pages too: nothing is at stake, but
+/// the miner claims nothing, and its operator would otherwise never hear of it.
+pub(crate) const IDLE_UNREACHABLE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// How often that is repeated while the outage lasts.
+pub(crate) const IDLE_UNREACHABLE_REPEAT: Duration = Duration::from_secs(3600);
 
 /// How often the watch looks.
 const TICK: Duration = Duration::from_secs(5);
@@ -106,6 +119,8 @@ pub(crate) struct Watch {
     at_risk: HashMap<B256, (u64, bool)>,
     /// When the workers were recycled, within the last [`RECYCLE_WINDOW`], oldest first.
     recycles: VecDeque<Instant>,
+    /// When workers found holding sockets were last stopped: all the next such stop waits for.
+    suspects_stopped: Option<Instant>,
 }
 
 impl Watch {
@@ -116,21 +131,23 @@ impl Watch {
             paged: None,
             at_risk: HashMap::new(),
             recycles: VecDeque::new(),
+            suspects_stopped: None,
         }
     }
 
     /// Whether the outage calls for a look at the workers' sockets now: no chain read for
-    /// [`RECYCLE_AFTER`] (`age`, as in [`Watch::step`]) while a lock is on record (`holding`) and a
-    /// prove worker is up (`workers_running`). Rate limits do not veto it (see the module docs).
+    /// [`RECYCLE_AFTER`] (`age`, as in [`Watch::step`]) while a prove worker is up
+    /// (`workers_running`), locks held or not: a worker that cut the miner off its RPC is just as
+    /// much there when none is (and with no lock held, no proof is lost to a stop). Rate limits do
+    /// not veto it (see the module docs).
     pub(crate) fn recycle_look_due(
         &self,
         now: Instant,
         age: Option<Duration>,
-        holding: bool,
         workers_running: bool,
     ) -> bool {
         let age = age.unwrap_or_else(|| now.saturating_duration_since(self.started));
-        age >= RECYCLE_AFTER && holding && workers_running
+        age >= RECYCLE_AFTER && workers_running
     }
 
     /// The least time after the last recycle before the next: [`RECYCLE_GAP_FIRST`] doubled for each
@@ -154,15 +171,21 @@ impl Watch {
     }
 
     /// Whether a recycle may run now, after a look that `found` (or did not) workers holding
-    /// sockets; if so, recorded as done.
+    /// sockets; if so, recorded as done. A stop of workers found holding sockets waits only for
+    /// the last such stop: a recycle that found nobody does not hold it back.
     pub(crate) fn recycle_now(&mut self, now: Instant, found: bool) -> bool {
         let gap = self.recycle_gap(now, found);
-        let due = self
-            .recycles
-            .back()
-            .is_none_or(|t| now.saturating_duration_since(*t) >= gap);
+        let last = if found {
+            self.suspects_stopped
+        } else {
+            self.recycles.back().copied()
+        };
+        let due = last.is_none_or(|t| now.saturating_duration_since(t) >= gap);
         if due {
             self.recycles.push_back(now);
+            if found {
+                self.suspects_stopped = Some(now);
+            }
         }
         due
     }
@@ -194,12 +217,16 @@ impl Watch {
         self.outage.get_or_insert(now);
         self.at_risk
             .retain(|job, _| held.iter().any(|h| h.job == *job));
-        if held.is_empty() {
-            return out;
-        }
-        if self
-            .paged
-            .is_none_or(|t| now.saturating_duration_since(t) >= UNREACHABLE_REPEAT)
+        // With no lock held: later, and less often (see the module docs).
+        let (after, repeat) = if held.is_empty() {
+            (IDLE_UNREACHABLE_AFTER, IDLE_UNREACHABLE_REPEAT)
+        } else {
+            (UNREACHABLE_AFTER, UNREACHABLE_REPEAT)
+        };
+        if age >= after
+            && self
+                .paged
+                .is_none_or(|t| now.saturating_duration_since(t) >= repeat)
         {
             self.paged = Some(now);
             out.push(Action::Unreachable {
@@ -244,15 +271,25 @@ impl Watch {
 /// The page text for `a`.
 pub(crate) fn describe(a: &Action, margin: u64) -> String {
     match a {
+        Action::Unreachable { secs, locks: 0, .. } => format!(
+            "PAGE: CHAIN-UNREACHABLE — no successful chain read for {secs}s; no lock is held, so \
+             nothing is at stake, but the miner claims no job until a read succeeds again. Check \
+             this host's link and the RPC endpoint ([chain] rpc_url); on Windows a worker found \
+             holding this host's network is stopped (WORKERS-RECYCLED). If it goes on, restart \
+             the miner"
+        ),
         Action::Unreachable {
             secs,
             locks,
             earliest,
         } => format!(
             "PAGE: CHAIN-UNREACHABLE — no successful chain read for {secs}s while holding {locks} \
-             lock(s) (earliest cutoff {}); they can be neither fulfilled nor released until it \
-             returns, and each is slashed in full at its cutoff plus grace. Check this host's link \
-             and the RPC endpoint ([chain] rpc_url)",
+             lock(s) (earliest cutoff {}: its slash opens then; the grace is already in it); they \
+             can be neither fulfilled nor released until the chain answers, and each still held at \
+             its cutoff is slashed in full. Check this host's link and the RPC endpoint ([chain] \
+             rpc_url). A restart with the same endpoint gains nothing. If the endpoint stays down, \
+             move to a working one early: `zkminer stop --keep-locks`, change [chain] rpc_url, \
+             start again (a start may prove the held locks again, which takes their proving time)",
             if *earliest == 0 {
                 "unknown".to_string()
             } else {
@@ -311,33 +348,126 @@ pub(crate) fn describe_recycle(
     )
 }
 
-/// The page for a look that found no worker holding sockets (or could not read them: `error`),
-/// after `secs` without a chain read with `locks` held; `idle` idle workers were stopped.
+/// The page for a look that found no worker holding sockets, after `secs` without a chain read
+/// with `locks` held; `idle` idle workers were stopped. With `error`, for a look that could not
+/// read the workers' sockets at all: nothing is known, and nothing was stopped.
 pub(crate) fn describe_no_suspects(
     secs: u64,
     locks: usize,
     idle: usize,
     error: Option<&str>,
 ) -> String {
-    let found = match error {
-        None => "no worker holds network sockets, so the link or the RPC endpoint ([chain] \
-                 rpc_url) is down"
+    match error {
+        None => format!(
+            "PAGE: CHAIN-UNREACHABLE — no chain read for {secs}s with {locks} lock(s) held, and \
+             no worker holds network sockets, so the link or the RPC endpoint ([chain] rpc_url) \
+             is down. No proof was stopped; {idle} idle worker(s) were (each starts again when \
+             next needed)"
+        ),
+        Some(e) => format!(
+            "PAGE: CHAIN-UNREACHABLE — no chain read for {secs}s with {locks} lock(s) held, and \
+             the workers' sockets could not be read ({e}), so it is not known whether a worker \
+             holds this host's network. No worker was stopped; the look is repeated"
+        ),
+    }
+}
+
+/// The page when this host has no ephemeral TCP port left (`why`: the miner's own bind's error),
+/// by what was done (`stop`, with how many workers it stopped).
+pub(crate) fn describe_ports_exhausted(
+    secs: u64,
+    locks: usize,
+    stop: &Stop,
+    stopped: usize,
+    why: &str,
+) -> String {
+    let done = match stop {
+        Stop::Suspects => format!(
+            "The workers whose processes hold sockets past the limits were stopped ({stopped}, \
+             busy or not; a proof stopped so is retried without counting an attempt)"
+        ),
+        Stop::All => format!(
+            "Its workers' only-bound sockets could not be counted, so every prover worker was \
+             stopped, busy or not ({stopped}; a proof stopped so is retried without counting an \
+             attempt)"
+        ),
+        Stop::Idle | Stop::Nothing => "No worker of the miner holds them, so no proof was \
+             stopped: another program of this PC does"
             .to_string(),
-        Some(e) => format!("the workers' sockets could not be read ({e})"),
     };
     format!(
-        "PAGE: CHAIN-UNREACHABLE — no chain read for {secs}s with {locks} lock(s) held, and \
-         {found}. No proof was stopped; {idle} idle worker(s) were (each starts again when next \
-         needed)"
+        "PAGE: PORTS-EXHAUSTED — no chain read for {secs}s with {locks} lock(s) held, and this host \
+         has no ephemeral TCP port free (a bind of the miner's own failed: {why}), so no new \
+         connection can be opened, to the RPC or anywhere. {done}. `Get-NetTCPConnection -State \
+         Bound | Group-Object OwningProcess | Sort-Object Count` names the holder; end it, or \
+         restart the PC"
     )
+}
+
+/// Whether `e`, from binding a TCP socket to port 0, says the host's ephemeral ports are gone
+/// (`WSAEADDRINUSE`, `WSAENOBUFS`), which no link outage does.
+fn is_port_exhaustion(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(10048 | 10055))
+}
+
+/// The miner's own probe of the host's ephemeral TCP ports: one socket bound to 127.0.0.1:0 (the
+/// same pool as every address's, measured; never listening, so no firewall prompt), closed at
+/// once. `Some(error)` when Windows has no port to give it.
+fn ports_exhausted() -> Option<std::io::Error> {
+    let probe = tokio::net::TcpSocket::new_v4()
+        .and_then(|s| s.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))));
+    probe.err().filter(is_port_exhaustion)
+}
+
+/// What a look stops. The workers found holding sockets (`found`), busy or not, in any case. With
+/// the ports gone (`exhausted`) and none of ours holding sockets: nothing, where the only-bound
+/// sockets were counted (`counted`: another program holds the ports, and stopping proofs frees none
+/// of them, W8-FR F4); every worker where they could not be (it cannot be told). Else the idle ones.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    All,
+    Suspects,
+    Idle,
+    Nothing,
+}
+
+fn what_to_stop(exhausted: bool, found: bool, counted: bool) -> Stop {
+    match (exhausted, found, counted) {
+        (_, true, _) => Stop::Suspects,
+        (true, false, true) => Stop::Nothing,
+        (true, false, false) => Stop::All,
+        (false, false, _) => Stop::Idle,
+    }
 }
 
 /// What a recycle stopped: the workers found holding sockets, or (none found) the idle ones; or
 /// workers found holding sockets that the gap since the last recycle held back.
 enum Stopped {
+    /// The host's ephemeral ports were gone (why): what was decided, and how many workers it
+    /// stopped (`None`: the gap since the last such stop held it back).
+    PortsExhausted(Stop, Option<usize>, String),
     Suspects(Vec<SlotSockets>),
-    Idle(usize, Option<String>),
+    Idle(usize),
     HeldBack(Vec<SlotSockets>),
+    /// The workers' sockets could not be read (why): nothing was stopped, and no recycle is on
+    /// record.
+    Unread(String),
+}
+
+/// The workers a look found holding more sockets than a prover does, or why the look could not
+/// tell. A table that cannot be read says nothing about who holds the network: it is not a look
+/// that found nobody.
+fn suspects_of(
+    survey: std::io::Result<Vec<SlotSockets>>,
+    limits: &Limits,
+) -> Result<Vec<SlotSockets>, String> {
+    match survey {
+        Ok(all) => Ok(zkminer_prover::netwatch::suspects(&all, limits)
+            .into_iter()
+            .cloned()
+            .collect()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The outage recycle, off the runtime (it reads the system's socket tables and ends processes):
@@ -345,14 +475,37 @@ enum Stopped {
 /// workers when none is. `None` when nothing was done (and nobody held sockets).
 fn recycle(now: Instant, watch: &std::sync::Mutex<Watch>) -> Option<Stopped> {
     let pool = zkminer_prover::engine::worker_pool()?;
+    // Evidence too, as sockets found are (the suspect gap): the tables do not list a socket that
+    // is only bound, so a worker holding every port may show none (W10-n-resources-1).
     let limits = Limits::from_env();
-    let survey = pool.worker_sockets();
-    let suspects: Vec<SlotSockets> = match &survey {
-        Ok(all) => zkminer_prover::netwatch::suspects(all, &limits)
-            .into_iter()
-            .cloned()
-            .collect(),
-        Err(_) => Vec::new(),
+    if let Some(why) = ports_exhausted() {
+        // Who holds them: the workers' sockets, only-bound ones included where they are counted.
+        let suspects = suspects_of(pool.worker_sockets(), &limits);
+        let counted = suspects.is_ok() && zkminer_prover::netwatch::bound_sockets_counted();
+        let holders = suspects.unwrap_or_default();
+        let stop = what_to_stop(true, !holders.is_empty(), counted);
+        if stop == Stop::Nothing {
+            return Some(Stopped::PortsExhausted(stop, Some(0), why.to_string()));
+        }
+        let due = watch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recycle_now(now, true);
+        let stopped = due.then(|| match stop {
+            Stop::Suspects => {
+                let keys: Vec<String> = holders.iter().map(|s| s.slot.clone()).collect();
+                pool.stop_slots(&keys).len()
+            }
+            _ => pool.stop_all_slots().len(),
+        });
+        return Some(Stopped::PortsExhausted(stop, stopped, why.to_string()));
+    }
+    let suspects = match suspects_of(pool.worker_sockets(), &limits) {
+        Ok(suspects) => suspects,
+        // Not recorded as a recycle, and nothing stopped. Taken for "nobody holds sockets", it
+        // stopped the idle workers for nothing and, worse, put a recycle on record: a worker that
+        // the next look did find holding the network was then left running for the gap after it.
+        Err(why) => return Some(Stopped::Unread(why)),
     };
     let found = !suspects.is_empty();
     if !watch
@@ -369,10 +522,87 @@ fn recycle(now: Instant, watch: &std::sync::Mutex<Watch>) -> Option<Stopped> {
         Some(Stopped::Suspects(suspects))
     } else {
         let idle = pool.stop_idle_slots();
-        Some(Stopped::Idle(
-            idle.len(),
-            survey.err().map(|e| e.to_string()),
-        ))
+        Some(Stopped::Idle(idle.len()))
+    }
+}
+
+/// The age of the last successful refresh in awake time, as an idle miner's outage is judged. With
+/// no claim or lock on record the miner does not keep the PC awake, so it sleeps every night, and
+/// the wall clock the refresh is stamped on counts the sleep (as Windows' `Instant` does): at the
+/// first tick after a wake, before the refresh's round trip could land, the last refresh looked as
+/// old as the sleep, and a sleep of 10 minutes paged CHAIN-UNREACHABLE and stopped every idle
+/// worker. So a refresh is aged from when the watch first saw it, on awake time
+/// (`zkminer_prover::slept::AwakeMark`), and the age it had then is at most the awake time since
+/// the tick before (it landed after that one: the PC may have slept before this tick saw it).
+/// Never more than its wall age. With a lock held the wall age is judged, as before.
+#[derive(Debug, Default)]
+struct RefreshAge {
+    /// The refresh last seen, its age when first seen, and the awake time then.
+    seen: Option<(chrono::DateTime<chrono::Utc>, Duration, Duration)>,
+    /// The awake time at the tick before.
+    previous: Option<Duration>,
+}
+
+impl RefreshAge {
+    /// The awake age of the refresh stamped `last`, `wall` old on the wall clock now; `awake` is the
+    /// awake time since the watch started, now. Never refreshed: `awake`, the time since then.
+    fn idle_age(
+        &mut self,
+        last: Option<chrono::DateTime<chrono::Utc>>,
+        wall: Option<Duration>,
+        awake: Duration,
+    ) -> Duration {
+        let previous = self.previous.replace(awake);
+        let (Some(last), Some(wall)) = (last, wall) else {
+            return awake;
+        };
+        let (when_seen, awake_then) = match self.seen {
+            Some((seen, age, then)) if seen == last => (age, then),
+            _ => {
+                let age = previous.map_or(wall, |p| wall.min(awake.saturating_sub(p)));
+                self.seen = Some((last, age, awake));
+                (age, awake)
+            }
+        };
+        (when_seen + awake.saturating_sub(awake_then)).min(wall)
+    }
+}
+
+/// How long ago the last state refresh landed, counted on awake time from when this watch first saw
+/// it: the wall age the watch judges ([`RefreshAge`] for an idle miner) is never below it. Its
+/// wall-clock stamp alone misleads twice: one stamped ahead of a clock stepped back read as age 0
+/// until the clock caught up (no CHAIN-UNREACHABLE, no LOCK-AT-RISK, a false "reachable again"),
+/// and after the PC slept the first tick read the sleep as an outage before any refresh could land
+/// (workers stopped, a recycle recorded that held back a real one).
+struct SeenAge {
+    seen: Option<chrono::DateTime<chrono::Utc>>,
+    /// Its wall-clock age when first seen (never below zero).
+    base: Duration,
+    mark: zkminer_prover::slept::AwakeMark,
+}
+
+impl SeenAge {
+    fn new() -> Self {
+        Self {
+            seen: None,
+            base: Duration::ZERO,
+            mark: zkminer_prover::slept::AwakeMark::now(),
+        }
+    }
+
+    /// The age of the refresh stamped `last`, read at `wall_now`.
+    fn age(
+        &mut self,
+        last: Option<chrono::DateTime<chrono::Utc>>,
+        wall_now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<Duration> {
+        let last = last?;
+        if self.seen != Some(last) {
+            self.seen = Some(last);
+            self.base = (wall_now - last).to_std().unwrap_or(Duration::ZERO);
+            self.mark = zkminer_prover::slept::AwakeMark::now();
+        }
+        Some(self.base.saturating_add(self.mark.elapsed()))
     }
 }
 
@@ -387,14 +617,24 @@ pub(crate) fn spawn(
         let watch = Arc::new(std::sync::Mutex::new(Watch::new(Instant::now())));
         // When workers held back by the recycle gap were last logged.
         let mut held_back_noted: Option<Instant> = None;
+        // When a look that could not read the workers' sockets was last paged.
+        let mut unread_noted: Option<Instant> = None;
+        let awake = zkminer_prover::slept::AwakeMark::now();
+        let mut refresh_age = RefreshAge::default();
+        let mut seen_age = SeenAge::new();
         let mut tick = tokio::time::interval(TICK);
+        // One look after a stall (a sleep of the PC), then every TICK from it.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let age = state
-                .read()
-                .await
-                .last_refresh
-                .map(|t| (chrono::Utc::now() - t).to_std().unwrap_or(Duration::ZERO));
+            let last = state.read().await.last_refresh;
+            // The wall age, never below the age on awake time since the refresh was first seen: a
+            // refresh stamped ahead of a clock stepped back still ages ([`SeenAge`]).
+            let seen = seen_age.age(last, chrono::Utc::now());
+            let wall_age = last
+                .map(|t| (chrono::Utc::now() - t).to_std().unwrap_or(Duration::ZERO))
+                .map(|w| seen.map_or(w, |s| w.max(s)));
+            let idle_age = refresh_age.idle_age(last, wall_age, awake.elapsed());
             let held: Vec<HeldLock> = {
                 let j = journal.lock().unwrap_or_else(|p| p.into_inner());
                 j.entries
@@ -404,6 +644,12 @@ pub(crate) fn spawn(
                         cutoff: e.lock_deadline,
                     })
                     .collect()
+            };
+            // An idle miner's outage on awake time ([`RefreshAge`]).
+            let age = if held.is_empty() {
+                Some(idle_age)
+            } else {
+                wall_age
             };
             let chain_now = zkminer_chain::client::chain_now();
             let now = Instant::now();
@@ -415,7 +661,7 @@ pub(crate) fn spawn(
                 && watch
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .recycle_look_due(now, age, !held.is_empty(), workers_running);
+                    .recycle_look_due(now, age, workers_running);
             if look {
                 let w = watch.clone();
                 let done = tokio::task::spawn_blocking(move || recycle(now, &w))
@@ -424,14 +670,52 @@ pub(crate) fn spawn(
                     .flatten();
                 let secs = age.map_or(0, |a| a.as_secs());
                 match done {
+                    Some(Stopped::PortsExhausted(Stop::Nothing, _, why))
+                        if unread_noted.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= UNREACHABLE_REPEAT
+                        }) =>
+                    {
+                        unread_noted = Some(now);
+                        tracing::error!(
+                            "{}",
+                            describe_ports_exhausted(secs, held.len(), &Stop::Nothing, 0, &why)
+                        );
+                    }
+                    Some(Stopped::PortsExhausted(Stop::Nothing, _, _)) => {}
+                    Some(Stopped::PortsExhausted(stop, Some(n), why)) => tracing::error!(
+                        "{}",
+                        describe_ports_exhausted(secs, held.len(), &stop, n, &why)
+                    ),
+                    Some(Stopped::PortsExhausted(_, None, why))
+                        if held_back_noted.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= UNREACHABLE_REPEAT
+                        }) =>
+                    {
+                        held_back_noted = Some(now);
+                        tracing::warn!(
+                            "this host has no ephemeral TCP port free ({why}); the workers are not \
+                             stopped again yet (the last stop was less than {} min ago)",
+                            RECYCLE_GAP_FIRST.as_secs() / 60
+                        );
+                    }
                     Some(Stopped::Suspects(s)) => tracing::error!(
                         "{}",
                         describe_recycle(secs, held.len(), &s, &Limits::from_env())
                     ),
-                    Some(Stopped::Idle(n, e)) => tracing::error!(
-                        "{}",
-                        describe_no_suspects(secs, held.len(), n, e.as_deref())
-                    ),
+                    Some(Stopped::Idle(n)) => {
+                        tracing::error!("{}", describe_no_suspects(secs, held.len(), n, None))
+                    }
+                    Some(Stopped::Unread(why))
+                        if unread_noted.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= UNREACHABLE_REPEAT
+                        }) =>
+                    {
+                        unread_noted = Some(now);
+                        tracing::error!(
+                            "{}",
+                            describe_no_suspects(secs, held.len(), 0, Some(&why))
+                        );
+                    }
                     Some(Stopped::HeldBack(s))
                         if held_back_noted.is_none_or(|t| {
                             now.saturating_duration_since(t) >= UNREACHABLE_REPEAT
@@ -449,7 +733,10 @@ pub(crate) fn spawn(
                             slots.join("; ")
                         );
                     }
-                    Some(Stopped::HeldBack(_)) | None => {}
+                    Some(Stopped::HeldBack(_))
+                    | Some(Stopped::Unread(_))
+                    | Some(Stopped::PortsExhausted(_, None, _))
+                    | None => {}
                 }
             }
             let actions = watch
@@ -457,7 +744,15 @@ pub(crate) fn spawn(
                 .unwrap_or_else(|p| p.into_inner())
                 .step(now, age, &held, chain_now, margin);
             for a in actions {
-                let text = describe(&a, margin);
+                let mut text = describe(&a, margin);
+                // Windows' proxy setting, when it carries the chain requests or has changed since
+                // the miner started (the HTTP client keeps the one it read then).
+                if matches!(a, Action::Unreachable { .. }) {
+                    if let Some(note) = zkminer_chain::rpc_path::proxy::chain_unreachable_note() {
+                        text.push_str(". ");
+                        text.push_str(&note);
+                    }
+                }
                 match a {
                     Action::Restored { .. } => tracing::warn!("{text}"),
                     _ => tracing::error!("{text}"),
@@ -472,6 +767,26 @@ mod tests {
     use super::*;
 
     const MARGIN: u64 = 600;
+
+    /// A refresh stamped ahead of the clock (stepped back) ages from when it is seen, not from
+    /// when the clock catches up; one seen again keeps its age; a new one starts from its own.
+    #[test]
+    fn a_refresh_stamped_ahead_of_the_clock_still_ages() {
+        let now = chrono::Utc::now();
+        let mut a = SeenAge::new();
+        assert_eq!(a.age(None, now), None);
+        let ahead = now + chrono::Duration::hours(1);
+        let first = a.age(Some(ahead), now).unwrap();
+        assert!(first < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(a.age(Some(ahead), now).unwrap() >= Duration::from_millis(30));
+        let old = now - chrono::Duration::seconds(90);
+        let aged = a.age(Some(old), now).unwrap();
+        assert!(aged >= Duration::from_secs(90) && aged < Duration::from_secs(91));
+        let src = include_str!("chain_watch.rs");
+        assert!(src.contains("let seen = seen_age.age(last, chrono::Utc::now());"));
+        assert!(src.contains(".map(|w| seen.map_or(w, |s| w.max(s)));"));
+    }
 
     fn lock(b: u8, cutoff: u64) -> HeldLock {
         HeldLock {
@@ -529,11 +844,39 @@ mod tests {
         assert_eq!(unreachable_pages(&a), 1);
     }
 
+    /// With no lock held an outage costs only income, and it pages too: after ten minutes, then
+    /// hourly, with wording that says nothing is at stake.
     #[test]
-    fn nothing_pages_while_no_lock_is_held_or_before_the_first_minute() {
+    fn an_idle_miner_pages_an_outage_after_ten_minutes_then_hourly() {
         let t0 = Instant::now();
         let mut w = Watch::new(t0);
-        assert!(w.step(t0, Some(secs(600)), &[], 0, MARGIN).is_empty());
+        assert!(w.step(t0, Some(secs(599)), &[], 0, MARGIN).is_empty());
+        let a = w.step(t0 + secs(5), Some(secs(604)), &[], 0, MARGIN);
+        assert!(
+            matches!(a[..], [Action::Unreachable { locks: 0, .. }]),
+            "{a:?}"
+        );
+        let text = describe(&a[0], MARGIN);
+        assert!(text.starts_with("PAGE: CHAIN-UNREACHABLE — "), "{text}");
+        assert!(text.contains("nothing is at stake"), "{text}");
+        let mut n = 0;
+        for i in 1..700 {
+            n += unreachable_pages(&w.step(
+                t0 + secs(5 + i * 5),
+                Some(secs(604 + i * 5)),
+                &[],
+                0,
+                MARGIN,
+            ));
+        }
+        assert_eq!(n, 0, "not again within the hour");
+        let a = w.step(t0 + secs(3_605), Some(secs(4_204)), &[], 0, MARGIN);
+        assert_eq!(unreachable_pages(&a), 1);
+    }
+
+    #[test]
+    fn nothing_pages_before_the_first_minute() {
+        let t0 = Instant::now();
         // Never refreshed: counted from the watch's start.
         let mut w = Watch::new(t0);
         assert!(w
@@ -589,16 +932,17 @@ mod tests {
             .is_empty());
     }
 
+    /// A look is due after ten minutes without a chain read while workers run, locks held or not
+    /// (a miner a worker cut off holds none for long), rate limits or not.
     #[test]
-    fn a_look_is_due_after_ten_minutes_with_locks_held_and_workers_running_rate_limits_or_not() {
+    fn a_look_is_due_after_ten_minutes_with_workers_running_locks_or_not() {
         let t0 = Instant::now();
         let w = Watch::new(t0);
-        assert!(!w.recycle_look_due(t0, Some(secs(599)), true, true));
-        assert!(!w.recycle_look_due(t0, Some(secs(700)), false, true));
-        assert!(!w.recycle_look_due(t0, Some(secs(700)), true, false));
-        assert!(w.recycle_look_due(t0, Some(secs(700)), true, true));
+        assert!(!w.recycle_look_due(t0, Some(secs(599)), true));
+        assert!(!w.recycle_look_due(t0, Some(secs(700)), false));
+        assert!(w.recycle_look_due(t0, Some(secs(700)), true));
         // Never read: counted from the watch's start.
-        assert!(w.recycle_look_due(t0 + RECYCLE_AFTER, None, true, true));
+        assert!(w.recycle_look_due(t0 + RECYCLE_AFTER, None, true));
         // No rate-limit veto: the look takes no such input (review r7 LD-4/C7-7).
         let src = include_str!("chain_watch.rs");
         let body = &src[src.find("    pub(crate) fn recycle_look_due(").unwrap()..];
@@ -632,14 +976,148 @@ mod tests {
             assert!(w.recycle_now(t, false));
         }
         assert_eq!(w.recycle_gap(t, false), RECYCLE_GAP_MAX);
-        // Workers found holding sockets need only the first gap.
+        // Workers found holding sockets need only the first gap after the last such stop, and a
+        // recycle that found nobody does not hold them back.
         assert_eq!(w.recycle_gap(t, true), RECYCLE_GAP_FIRST);
-        assert!(!w.recycle_now(t + RECYCLE_GAP_FIRST - secs(1), true));
-        assert!(w.recycle_now(t + RECYCLE_GAP_FIRST, true));
+        assert!(w.recycle_now(t + secs(5), true));
+        let s = t + secs(5);
+        assert!(!w.recycle_now(s + RECYCLE_GAP_FIRST - secs(1), true));
+        assert!(w.recycle_now(s + RECYCLE_GAP_FIRST, true));
+        let t = s + RECYCLE_GAP_FIRST;
         // A day without one: back to the first gap.
         let later = t + RECYCLE_GAP_FIRST + RECYCLE_WINDOW;
         assert_eq!(w.recycle_gap(later, false), RECYCLE_GAP_FIRST);
         assert!(w.recycle_now(later, false));
+    }
+
+    /// An idle miner lets the PC sleep, and the wall clock the refresh is stamped on (as Windows'
+    /// `Instant`) counts the sleep. A 15-minute sleep with no lock held raises no page and stops no
+    /// worker: judged on awake time, the last refresh is seconds old at the wake, also when the PC
+    /// slept between a refresh landing and the tick that would have seen it, or before any
+    /// refresh. Judged on its wall age, as before, the same wake paged and looked; an outage as
+    /// long, awake, still does both.
+    #[test]
+    fn a_sleep_of_an_idle_miner_raises_no_page_and_stops_no_worker() {
+        let stamp = |s: i64| chrono::DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap();
+        let sleep = secs(15 * 60);
+        let t0 = Instant::now();
+        let quiet = |age: Duration, wake: Instant| {
+            let mut w = Watch::new(t0);
+            assert!(
+                w.step(wake, Some(age), &[], 0, MARGIN).is_empty(),
+                "{age:?}"
+            );
+            assert!(!w.recycle_look_due(wake, Some(age), true), "{age:?}");
+        };
+
+        // Slept after the watch saw the refresh (stamped at -2, seen at awake 0 and 5).
+        let mut ages = RefreshAge::default();
+        assert_eq!(
+            ages.idle_age(Some(stamp(-2)), Some(secs(2)), secs(0)),
+            secs(2)
+        );
+        assert_eq!(
+            ages.idle_age(Some(stamp(-2)), Some(secs(7)), secs(5)),
+            secs(7)
+        );
+        // Asleep at wall 6 for 15 min; the awake clock moved 1 s more before the sleep.
+        let wall = secs(6) + sleep + secs(2);
+        let age = ages.idle_age(Some(stamp(-2)), Some(wall), secs(6));
+        assert_eq!(age, secs(8));
+        quiet(age, t0 + sleep + secs(6));
+        // On the wall age: the page and the look.
+        let mut w = Watch::new(t0);
+        let wake = t0 + sleep + secs(6);
+        assert_eq!(
+            unreachable_pages(&w.step(wake, Some(wall), &[], 0, MARGIN)),
+            1
+        );
+        assert!(w.recycle_look_due(wake, Some(wall), true));
+
+        // A refresh landed at wall 3, and the PC slept at 4, before the tick at 5 saw it.
+        let mut ages = RefreshAge::default();
+        assert_eq!(
+            ages.idle_age(Some(stamp(-2)), Some(secs(2)), secs(0)),
+            secs(2)
+        );
+        let wall = sleep + secs(4) - secs(3);
+        let age = ages.idle_age(Some(stamp(3)), Some(wall), secs(4));
+        assert_eq!(
+            age,
+            secs(4),
+            "aged from the tick before, not from its stamp"
+        );
+        quiet(age, t0 + sleep + secs(4));
+
+        // No refresh yet, then the sleep.
+        let mut ages = RefreshAge::default();
+        let age = ages.idle_age(None, None, secs(3));
+        assert_eq!(age, secs(3));
+        quiet(age, t0 + sleep + secs(3));
+
+        // An outage of 15 min awake: the page and the look.
+        let mut ages = RefreshAge::default();
+        ages.idle_age(Some(stamp(-2)), Some(secs(2)), secs(0));
+        let age = ages.idle_age(Some(stamp(-2)), Some(sleep + secs(2)), sleep);
+        assert_eq!(age, sleep + secs(2));
+        let mut w = Watch::new(t0);
+        assert_eq!(
+            unreachable_pages(&w.step(t0 + sleep, Some(age), &[], 0, MARGIN)),
+            1
+        );
+        assert!(w.recycle_look_due(t0 + sleep, Some(age), true));
+        // Never more than its wall age (a wall clock stepped back reads it younger).
+        let mut ages = RefreshAge::default();
+        ages.idle_age(Some(stamp(-2)), Some(secs(2)), secs(0));
+        assert_eq!(
+            ages.idle_age(Some(stamp(-2)), Some(secs(1)), secs(60)),
+            secs(1)
+        );
+    }
+
+    /// The ephemeral ports gone stops every worker, busy or not, whatever the socket tables show;
+    /// else the ones found holding sockets, else the idle ones. The page names the cause and the
+    /// command that finds the holder; the miner's own probe binds here (the ports are not gone).
+    #[test]
+    fn exhausted_ports_stop_their_holders_only() {
+        // Ports gone: the holders among the workers; else nothing where only-bound sockets were
+        // counted (another program holds them: stopping proofs frees none); else, as it cannot be
+        // told, every worker.
+        assert_eq!(what_to_stop(true, true, true), Stop::Suspects);
+        assert_eq!(what_to_stop(true, true, false), Stop::Suspects);
+        assert_eq!(what_to_stop(true, false, true), Stop::Nothing);
+        assert_eq!(what_to_stop(true, false, false), Stop::All);
+        assert_eq!(what_to_stop(false, true, true), Stop::Suspects);
+        assert_eq!(what_to_stop(false, false, true), Stop::Idle);
+        for code in [10048, 10055] {
+            assert!(is_port_exhaustion(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!is_port_exhaustion(&std::io::Error::from_raw_os_error(
+            10013
+        )));
+        let page = describe_ports_exhausted(700, 2, &Stop::All, 3, "os error 10055");
+        assert!(page.starts_with("PAGE: PORTS-EXHAUSTED — "), "{page}");
+        assert!(page.contains("busy or not") && page.contains("Get-NetTCPConnection -State Bound"));
+        assert!(!page.contains("link or the RPC endpoint"), "{page}");
+        let elsewhere = describe_ports_exhausted(700, 2, &Stop::Nothing, 0, "os error 10055");
+        assert!(elsewhere.contains("no proof was stopped"), "{elsewhere}");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        assert!(rt.block_on(async { ports_exhausted() }).is_none());
+    }
+
+    /// A recycle that found nobody (a link that was down) does not hold back the stop of a worker
+    /// a later look finds holding sockets.
+    #[test]
+    fn a_no_suspect_recycle_does_not_hold_back_a_suspect_stop() {
+        let t0 = Instant::now();
+        let mut w = Watch::new(t0);
+        assert!(w.recycle_now(t0, false));
+        assert!(w.recycle_now(t0 + secs(5), true));
+        // But it is a recycle: the next that finds nobody waits its gap.
+        assert!(!w.recycle_now(t0 + secs(10), false));
     }
 
     #[test]
@@ -664,6 +1142,7 @@ mod tests {
             sockets: zkminer_prover::netwatch::Sockets {
                 tcp_established: 3,
                 tcp_other: 4_000,
+                tcp_bound: 0,
                 udp: 0,
             },
             busy: true,
@@ -684,6 +1163,43 @@ mod tests {
         assert_eq!(RECYCLE_ON_OUTAGE, cfg!(windows));
     }
 
+    /// A socket table that could not be read is not a look that found nobody: the look answers
+    /// "unknown" (nothing is stopped and no recycle goes on record, which would hold back the stop
+    /// of a worker found holding the network by the next look), and its page says so.
+    #[test]
+    fn an_unreadable_socket_table_is_unknown_not_no_suspects() {
+        use zkminer_prover::netwatch::Sockets;
+        let limits = Limits::DEFAULT;
+        assert_eq!(
+            suspects_of(Err(std::io::Error::other("denied")), &limits),
+            Err("denied".to_string())
+        );
+        assert_eq!(suspects_of(Ok(Vec::new()), &limits), Ok(Vec::new()));
+        let holding = SlotSockets {
+            slot: "risc0:cuda:0".to_string(),
+            pids: vec![7],
+            age: None,
+            sockets: Sockets {
+                tcp_established: limits.tcp + 1,
+                ..Sockets::default()
+            },
+            busy: true,
+        };
+        let quiet = SlotSockets {
+            slot: "sp1:cuda:0".to_string(),
+            sockets: Sockets::default(),
+            ..holding.clone()
+        };
+        assert_eq!(
+            suspects_of(Ok(vec![quiet, holding.clone()]), &limits),
+            Ok(vec![holding])
+        );
+        let page = describe_no_suspects(700, 2, 0, Some("denied"));
+        assert!(page.starts_with("PAGE: CHAIN-UNREACHABLE — "), "{page}");
+        assert!(page.contains("No worker was stopped"), "{page}");
+        assert!(!page.contains("is down"), "{page}");
+    }
+
     #[test]
     fn the_pages_say_what_is_at_stake() {
         let u = describe(
@@ -696,6 +1212,16 @@ mod tests {
         );
         assert!(u.starts_with("PAGE: CHAIN-UNREACHABLE — no successful chain read for 90s"));
         assert!(u.contains("neither fulfilled nor released"));
+        // The cutoff is the slash time (the journal's cutoff has the grace in it), and the page
+        // says what to do and what a restart buys.
+        assert!(
+            !u.contains("cutoff plus grace") && u.contains("slash opens then"),
+            "{u}"
+        );
+        assert!(
+            u.contains("stop --keep-locks") && u.contains("same endpoint gains nothing"),
+            "{u}"
+        );
         let r = describe(
             &Action::AtRisk {
                 job: B256::repeat_byte(1),

@@ -8,14 +8,15 @@ use alloy::{
         },
         Identity, Provider, ProviderBuilder, RootProvider,
     },
-    signers::local::PrivateKeySigner,
+    signers::{local::PrivateKeySigner, Signer as _},
 };
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use zkminer_config::ZkMinerConfig;
 
-/// Concrete provider type returned by ProviderBuilder::new().wallet().connect_http().
+/// Concrete provider type `connect` builds: alloy's recommended fillers (with the chain id set from
+/// the config, never asked of the endpoint) and the wallet.
 pub type HttpProvider = FillProvider<
     JoinFill<
         JoinFill<
@@ -58,10 +59,13 @@ pub struct ChainClient {
     /// First block of every HemiProve log scan — the deployment's `fromBlock` (no HemiProve log
     /// exists below it). 0 = no floor.
     pub scan_from_block: u64,
-    /// Key-wide fee ceiling (wei) for the fulfil and release ladders (handoff §10; config
-    /// `chain.fee_ceiling_gwei`). The per-nonce ratchet cap for those two paths is the larger of
-    /// this and `8 x` the nonce's seed.
+    /// Key-wide fee ceiling (wei; config `chain.fee_ceiling_gwei`, handoff §10): the most
+    /// `maxPriorityFeePerGas` any transaction this key signs carries, whatever the endpoint
+    /// reports. A fixed `gas_price_gwei` above it raises it to itself ([`fee_ceiling_wei`]).
     pub fee_ceiling: u128,
+    /// `[chain] assigned_job_callers`: the submitters whose unbound jobs assigned to this prover
+    /// are claimed while journal-bound jobs are turned off (the claim gate reads it).
+    pub assigned_job_callers: Arc<[Address]>,
     /// A watch-only client (see [`Self::new_watch_only`]): its transport refuses every send.
     watch_only: bool,
     /// Unix seconds of the last send the node refused for insufficient ETH (0 = none). Read by the
@@ -73,6 +77,9 @@ pub struct ChainClient {
     /// The base fee of the last header read for fees (wei, saturated; 0 = none yet): the fallback when
     /// a header read fails, instead of a fixed figure ~1e6 x the live base fee.
     last_base_fee: Arc<AtomicU64>,
+    /// The key's ETH balance as this client last read it, and when (see
+    /// [`Self::eth_balance_for_fees`]). Shared across clones.
+    eth_balance_seen: Arc<std::sync::Mutex<Option<(u128, std::time::Instant)>>>,
     /// Serializes nonce assignment across concurrent tx submissions from this
     /// account, so two in-flight jobs never grab the same nonce. Held only around
     /// nonce-fetch + send (not the receipt wait), so proofs still run in parallel.
@@ -97,10 +104,22 @@ pub struct ChainClient {
     /// §5.5): each accepted fulfil's estimated DA bytes and first-acceptance head, and the large
     /// fulfils replaced by a self-transfer awaiting a re-send. Shared across clones.
     da_book: Arc<std::sync::Mutex<crate::da::DaSendBook>>,
+    /// The DA backlog reader of this client and its clones ([`Self::backlog_reader`]).
+    backlog_reader: Arc<crate::da::BacklogReader>,
+    /// Locks whose fulfil was mined without settling them (keyed by jobId): what bounds the sends
+    /// made after such a revert (see [`crate::jobs::MAX_BLIND_FULFIL_RESENDS`]). Shared across
+    /// clones.
+    fulfil_reverts: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<alloy::primitives::B256, crate::jobs::FulfilReverts>,
+        >,
+    >,
     /// Short-TTL cache of ProgramRegistry metadata keyed by programId. Shared across clones.
     pub(crate) program_info_cache: Arc<std::sync::Mutex<ProgramInfoCache>>,
     /// Counts every JSON-RPC request sent to the endpoint (total + rolling minute).
     rpc_meter: Arc<crate::rpc_meter::RpcMeter>,
+    /// The pacer every request of this client (and its clones) goes through.
+    throttle: crate::rpc_meter::ThrottleLayer,
     /// jobId → submitting tx hash, written by the monitor as it parses
     /// JobSubmitted logs (the log already carries `transaction_hash`, so populating
     /// this costs ZERO extra requests). Read by the descriptor fast path
@@ -116,6 +135,48 @@ pub struct ChainClient {
     /// Gas this key's own transactions spent in this process ([`crate::gas::SpendBook`]). Shared
     /// across clones.
     spend: Arc<std::sync::Mutex<crate::gas::SpendBook>>,
+    /// Where each fulfil and release this key signs is recorded before it is broadcast
+    /// ([`SignedTxJournal`]); unset, nothing is. Shared across clones.
+    signed_journal: Arc<std::sync::OnceLock<Arc<dyn SignedTxJournal>>>,
+    /// The last fulfil and release of each lock the node took (or a previous run recorded and this
+    /// one took back): `(job, kind) -> (nonce, signed bytes)`. What the journal is set back to when
+    /// a later bid of the same kind is refused. Shared across clones.
+    accepted_sends: Arc<std::sync::Mutex<AcceptedSends>>,
+}
+
+/// The last send of each kind the node took for each lock: `(job, kind) -> (nonce, signed bytes)`.
+type AcceptedSends = std::collections::HashMap<
+    (alloy::primitives::B256, SignedKind),
+    (u64, alloy::primitives::Bytes),
+>;
+
+/// What the record of a lock's send at `nonce` becomes when the node refuses it outright: the
+/// bytes of the same kind it last took at that nonce, which are still what it holds there, or
+/// nothing (`None`: the record is withdrawn). A record left naming refused bytes would be sent
+/// again at the next start, maybe over another lock's send that has the nonce by then.
+pub(crate) fn record_after_refusal(
+    before: Option<&(u64, alloy::primitives::Bytes)>,
+    nonce: u64,
+) -> Option<&alloy::primitives::Bytes> {
+    before.filter(|(n, _)| *n == nonce).map(|(_, raw)| raw)
+}
+
+/// Which transaction of a lock this key signed (see [`SignedTxJournal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignedKind {
+    Fulfil,
+    Release,
+}
+
+/// Where the fulfils and releases this key signs are recorded, each before it is broadcast (the
+/// miner's job journal). A restart takes them back ([`ChainClient::adopt_recorded_send`]): it sends
+/// them again and re-bids from them at their nonces, instead of proving the job again or letting
+/// the nonce watchdog replace them as strangers. `raw` is the signed transaction (EIP-2718).
+pub trait SignedTxJournal: Send + Sync {
+    fn signed(&self, job: alloy::primitives::B256, kind: SignedKind, nonce: u64, raw: &[u8]);
+    /// The send of `kind` recorded for `job` at `nonce` was refused and nothing of it is held:
+    /// drop that record (one at another nonce stays).
+    fn withdrawn(&self, job: alloy::primitives::B256, kind: SignedKind, nonce: u64);
 }
 
 /// FIFO-bounded programId → ProgramInfo cache (see `ChainClient::program_info_cache`) with a TTL:
@@ -197,6 +258,8 @@ impl SubmitTxCache {
 #[derive(Debug, Default, Clone)]
 pub struct RefreshData {
     pub head: Option<u64>,
+    /// The two balances always fit a u128, which is what every caller keeps them in: a wider
+    /// answer (no real balance is one) reads as `None`, so narrowing them cannot panic.
     pub eth_balance: Option<alloy::primitives::U256>,
     pub hemi_balance: Option<alloy::primitives::U256>,
     pub stake: Option<crate::staking::StakeInfo>,
@@ -232,18 +295,77 @@ pub enum OwnedHealOutcome {
     RefusedNotOurs,
 }
 
-/// The best chain-time observation so far: the block timestamp that implies the LATEST chain time
-/// now, and the monotonic instant it was read. Every on-chain window (fulfil <= D+G, release < D+G)
-/// is judged by `block.timestamp`, not by this host's clock. A header from a lagging or
-/// load-balanced replica implies an EARLIER chain time and is ignored (only a header that moves the
-/// estimate forward replaces it), so one stale sample can never push the deadline guards late.
-static CHAIN_CLOCK: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
-    std::sync::Mutex::new(None);
+/// How many of the latest header observations the chain clock is read from.
+const CHAIN_CLOCK_WINDOW: usize = 5;
 
-/// The chain time implied by the best observation, if any.
+/// The chain's clock as the last few headers read imply it. Every on-chain window (fulfil <= D+G,
+/// release < D+G) is judged by `block.timestamp`, not by this host's clock.
+///
+/// Each observation (a block timestamp, and when it was read) implies a chain time now: the
+/// timestamp plus the time since. The estimate is the MEDIAN of the last [`CHAIN_CLOCK_WINDOW`]
+/// (the lower of two middle ones; none from a single header), so that no one header decides it:
+/// - a header from a lagging or load-balanced replica implies an EARLIER time; while the others are
+///   fresh it cannot push the deadline guards late;
+/// - a header stamped far AHEAD (a faulty endpoint, a party on the path) cannot push them early
+///   either. The estimate used to be the highest ever implied: one such header made every guard
+///   see no time left for the rest of the process, and held locks were released at the penalty
+///   instead of proven;
+/// - a host clock that really is behind the chain's is still corrected: every header says so, and
+///   from the second one on the estimate follows them.
+///
+/// Wrong headers leave with the window. An endpoint that stamps every header wrong is not what
+/// this guards against.
+#[derive(Debug)]
+struct ChainClock {
+    seen: std::collections::VecDeque<(u64, std::time::Instant)>,
+}
+
+impl ChainClock {
+    const fn new() -> Self {
+        Self {
+            seen: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn note(&mut self, block_timestamp: u64, at: std::time::Instant) {
+        self.seen.push_back((block_timestamp, at));
+        while self.seen.len() > CHAIN_CLOCK_WINDOW {
+            self.seen.pop_front();
+        }
+    }
+
+    /// The chain time at `now`, once two headers were read.
+    fn implied(&self, now: std::time::Instant) -> Option<u64> {
+        if self.seen.len() < 2 {
+            return None;
+        }
+        let mut implied: Vec<u64> = self
+            .seen
+            .iter()
+            .map(|(ts, at)| ts.saturating_add(now.saturating_duration_since(*at).as_secs()))
+            .collect();
+        implied.sort_unstable();
+        Some(implied[(implied.len() - 1) / 2])
+    }
+}
+
+static CHAIN_CLOCK: std::sync::Mutex<ChainClock> = std::sync::Mutex::new(ChainClock::new());
+
+/// How many headers the chain clock holds (it reads from two on).
+fn chain_clock_headers() -> usize {
+    CHAIN_CLOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .seen
+        .len()
+}
+
+/// The chain time the last headers imply, if any ([`ChainClock`]).
 fn observed_chain_now() -> Option<u64> {
-    let g = CHAIN_CLOCK.lock().unwrap_or_else(|p| p.into_inner());
-    g.map(|(ts, at)| ts.saturating_add(at.elapsed().as_secs()))
+    CHAIN_CLOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .implied(std::time::Instant::now())
 }
 
 /// The latest header read (its timestamp, and when it was read), whatever it implies: the chain's
@@ -252,23 +374,21 @@ fn observed_chain_now() -> Option<u64> {
 static LAST_HEADER: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
     std::sync::Mutex::new(None);
 
-/// Record a freshly-read block timestamp (kept only if it implies a later chain time than the
-/// current estimate — see [`CHAIN_CLOCK`]).
+/// Record a freshly-read block timestamp ([`ChainClock`]).
 pub fn note_chain_time(block_timestamp: u64) {
-    *LAST_HEADER.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some((block_timestamp, std::time::Instant::now()));
-    let mut g = CHAIN_CLOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let current = g.map(|(ts, at)| ts.saturating_add(at.elapsed().as_secs()));
-    if current.is_none_or(|c| block_timestamp > c) {
-        *g = Some((block_timestamp, std::time::Instant::now()));
-    }
+    let now = std::time::Instant::now();
+    *LAST_HEADER.lock().unwrap_or_else(|p| p.into_inner()) = Some((block_timestamp, now));
+    CHAIN_CLOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .note(block_timestamp, now);
 }
 
 fn wall_now() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
 }
 
-/// The current chain time, estimated from ABOVE: `max(wall clock, best observed header + elapsed)`.
+/// The current chain time, estimated from ABOVE: `max(wall clock, what the last headers imply)`.
 /// Use it for every decision to STOP or START something before an on-chain deadline (stop proving,
 /// stop fulfilling, start releasing): over-estimating the time there only gives up a little early,
 /// while under-estimating it lands a release after D+G (a 100% slash) or publishes a late seal.
@@ -277,7 +397,7 @@ pub fn chain_now() -> u64 {
     observed_chain_now().map_or(wall, |c| c.max(wall))
 }
 
-/// The current chain time, estimated from BELOW: `min(wall clock, best observed header + elapsed)`.
+/// The current chain time, estimated from BELOW: `min(wall clock, what the last headers imply)`.
 /// Use it only to decide that a deadline has ALREADY passed (skip a release that "would revert",
 /// drop a breadcrumb as dead): there an over-estimate abandons a lock that could still be saved.
 pub fn chain_now_floor() -> u64 {
@@ -294,8 +414,8 @@ pub fn chain_clock_skew_secs() -> Option<i64> {
     g.map(|(ts, at)| ts.saturating_add(at.elapsed().as_secs()) as i64 - wall_now() as i64)
 }
 
-/// Default key-wide fee ceiling for the fulfil and release ladders (handoff §10 example: 15-50
-/// HEMI jobs with 100 HEMI collateral at 50,000 HEMI/ETH -> ~3.6-4.7 gwei).
+/// Default key-wide fee ceiling, the most tip per gas any transaction of the key carries (handoff
+/// §10 example: 15-50 HEMI jobs with 100 HEMI collateral at 50,000 HEMI/ETH -> ~3.6-4.7 gwei).
 pub const DEFAULT_FEE_CEILING_GWEI: f64 = 4.0;
 
 /// How long one "insufficient funds" send refusal keeps the claim gate shut (re-armed by every
@@ -306,6 +426,232 @@ pub const FUNDS_SHORT_HOLD_SECS: u64 = 600;
 /// §1, §10). Every send states BOTH fee fields with at least this tip.
 pub const MIN_PRIORITY_FEE_WEI: u128 = 10_000_000; // 0.01 gwei
 
+/// The lowest fee ceiling in force: twice the minimum tip. Below it a fulfil at the minimum tip
+/// would leave the release that replaces it no 12.5% step inside the ceiling. Config validation
+/// refuses a lower `fee_ceiling_gwei`; this covers a config that was not validated.
+pub const MIN_FEE_CEILING_WEI: u128 = 2 * MIN_PRIORITY_FEE_WEI;
+
+/// The key-wide fee ceiling in wei: `[chain] fee_ceiling_gwei` (unset: the default), raised to a
+/// fixed `gas_price_gwei` (here in wei) above it: an operator who fixed a price asked for it.
+pub fn fee_ceiling_wei(fee_ceiling_gwei: Option<f64>, gas_price: Option<u128>) -> u128 {
+    ((fee_ceiling_gwei.unwrap_or(DEFAULT_FEE_CEILING_GWEI) * 1e9)
+        .round()
+        .max(1.0) as u128)
+        .max(gas_price.unwrap_or(0))
+        .max(MIN_FEE_CEILING_WEI)
+}
+
+/// What a fixed `[chain] gas_price_gwei` does to a fulfil's fee ladder, if it leaves it no step.
+/// A fixed price is every send's first tip, and a fulfil bids at most 64/81 of the ceiling (two
+/// 12.5% rungs under it, so its release can always out-bid it; [`crate::jobs::tip_limit`]), so
+/// from about 0.70 x the ceiling a fulfil can never be re-sent higher: from 0.79 x it is first
+/// sent at that top. From about 0.89 x it claims and releases (which may use the whole ceiling)
+/// have no step either, and a price at or above the ceiling also raises the ceiling to itself
+/// ([`fee_ceiling_wei`]). Said once at start and
+/// by `zkminer doctor`. Not refused: a miner that will not start leaves the locks it holds
+/// undriven, which costs more than a fee ladder with no steps.
+pub fn fixed_price_flat_ladder(
+    gas_price_gwei: Option<f64>,
+    fee_ceiling_gwei: Option<f64>,
+) -> Option<String> {
+    let price = gas_price_gwei?;
+    // As the client converts it.
+    let price_wei = (price * 1e9).round().max(0.0) as u128;
+    let configured = fee_ceiling_wei(fee_ceiling_gwei, None);
+    let ceiling = fee_ceiling_wei(fee_ceiling_gwei, Some(price_wei));
+    let top = crate::jobs::tip_limit(ceiling, crate::jobs::RELEASE_DISPLACE_RUNGS);
+    // A fulfil's first tip (the price, never under the tip floor), and whether the 12.5% more a
+    // re-send needs still fits under its top.
+    let first = price_wei.max(MIN_PRIORITY_FEE_WEI).min(top);
+    if first.saturating_add((first / 8).max(1)) <= top {
+        return None;
+    }
+    let gwei = |wei: u128| {
+        let text = format!("{:.3}", wei as f64 / 1e9);
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    let set = match fee_ceiling_gwei {
+        Some(c) => format!("{c}"),
+        None => format!("unset: the default, {DEFAULT_FEE_CEILING_GWEI}"),
+    };
+    let raised = price_wei >= configured;
+    // A claim's or a release's ladder: the same test under the ceiling itself.
+    let claim_first = price_wei.max(MIN_PRIORITY_FEE_WEI).min(ceiling);
+    let claims_flat = claim_first.saturating_add((claim_first / 8).max(1)) > ceiling;
+    Some(format!(
+        "[chain] gas_price_gwei ({price}) leaves a fulfil's fee ladder no step under [chain] \
+         fee_ceiling_gwei ({set}{}): a fulfil bids at most {} gwei, 64/81 of the ceiling (so that \
+         its release can always out-bid it), and is first sent at {} gwei, so it is never re-sent \
+         higher, and one that higher tips keep out of blocks is never out-bid by its own ladder, \
+         which can cost a lock.{} Remove gas_price_gwei (fees then follow the chain's base fee), or \
+         set fee_ceiling_gwei to at least twice the price ({} gwei)",
+        if raised { ", raised to the price" } else { "" },
+        gwei(top),
+        gwei(first),
+        if claims_flat {
+            format!(
+                " Claims and releases have no step either: they are first sent at {} gwei{}, and \
+                 an unmined claim is given up after its first rung (about 48 s).",
+                gwei(claim_first),
+                if raised { ", the ceiling itself" } else { "" }
+            )
+        } else {
+            String::new()
+        },
+        gwei(price_wei.saturating_mul(2))
+    ))
+}
+
+/// Say, once per process, what a fixed price that leaves a fulfil no fee step does
+/// ([`fixed_price_flat_ladder`]).
+fn warn_of_fixed_price_flat_ladder(gas_price_gwei: Option<f64>, fee_ceiling_gwei: Option<f64>) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if let Some(warning) = fixed_price_flat_ladder(gas_price_gwei, fee_ceiling_gwei) {
+        SAID.call_once(|| tracing::warn!("{warning}"));
+    }
+}
+
+/// Say, once per process, what about the configured endpoint lets someone other than its operator
+/// read or answer the miner's chain requests: a plain-http URL to another host, and a proxy (a
+/// variable, or Windows' own setting) that carries the requests. Neither is refused (a node on the
+/// LAN over http and a proxy are ordinary setups), but neither should be news. A node on this
+/// machine is never proxied (`crate::rpc_path::proxy`).
+fn warn_of_rpc_exposure(rpc_url: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if let Some(host) = zkminer_config::rpc_plain_http_host(rpc_url) {
+            tracing::warn!(
+                "[chain] rpc_url is plain http to another host ({host}): anyone on the network \
+                 path can read every request (the URL's key included) and answer in the \
+                 endpoint's place, and the miner acts on those answers. Use an https:// endpoint, \
+                 or a node on this machine."
+            );
+        }
+        crate::rpc_path::proxy::warn_at_start("[chain] rpc_url", rpc_url);
+    });
+}
+
+/// The environment variable whose proxy the HTTP client uses for `rpc_url`, if one is set
+/// (`set(name)`): `HTTP_PROXY` for an http URL, `HTTPS_PROXY` for an https one (either also in
+/// lower case), else `ALL_PROXY`. The name only: a proxy URL may carry a password. `NO_PROXY` may
+/// still exempt the host. Windows' own setting, which comes before `ALL_PROXY`, is read in
+/// `crate::rpc_path::proxy` (macOS's is followed by the client too, and not read).
+pub(crate) fn proxy_variable_for(
+    rpc_url: &str,
+    set: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    let url = rpc_url.trim_start().to_ascii_lowercase();
+    let names: [&'static str; 4] = if url.starts_with("https://") {
+        ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else if url.starts_with("http://") {
+        ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        return None;
+    };
+    names.into_iter().find(|name| set(name))
+}
+
+/// A 0-value self-transfer's gas.
+const SELF_TRANSFER_GAS: u64 = 21_000;
+/// The gap healer's lowest opening tip (see [`heal_bid`]).
+const HEAL_MIN_TIP_WEI: u128 = 2_000_000_000;
+
+/// The gap healer's bid at a nonce with recorded `state`, from a fresh quote: `(tip, max_fee,
+/// seed_max_fee)`, or `None` when no bid inside the limits can displace what this process last
+/// broadcast there.
+///
+/// It bids HIGH: the hole may be blocked by our own stuck low-fee transaction (an aborted send
+/// during a base-fee spike), or by one a previous run left, which only a strictly higher fee
+/// displaces: four times the quote, at least 2 gwei, and 12.5% over anything recorded at the nonce
+/// (the uncapped figures: a bid over a capped floor was +8% over the resident, under the node's
+/// +10% rule, and lost every time). Overpaying on a rare 21,000-gas recovery transaction is worth
+/// unwedging the key.
+///
+/// But never past the limits of every other send ([`crate::jobs::job_path_bid`]): the tip stays
+/// under the key's fee ceiling, the max fee under what the node admits. Each heal records its own
+/// bid and the next one must lift over it, so without a fixed limit this is a ratchet compounding
+/// 12.5% a minute for as long as the nonce stays unmined: over hours it put the key's whole
+/// balance into the tip of one self-transfer.
+pub(crate) fn heal_bid(
+    state: Option<crate::nonce::FeeFloorState>,
+    base_tip: u128,
+    base_max_fee: u128,
+    ceiling: u128,
+    affordable: u128,
+) -> Option<(u128, u128, u128)> {
+    use crate::jobs::JobBid;
+    let tip = base_tip.saturating_mul(4).max(HEAL_MIN_TIP_WEI);
+    // The externally-priced bid, BEFORE the lift over the nonce's record: it anchors the nonce's
+    // ratchet cap, and a floor-derived value there would let a bid raise its own cap.
+    let seed_max_fee = base_max_fee.saturating_mul(4).max(tip);
+    match crate::jobs::job_path_bid(state, tip, seed_max_fee, ceiling, 0, affordable) {
+        JobBid::Send(tip, max_fee) => Some((tip, max_fee, seed_max_fee)),
+        JobBid::Hold(..) | JobBid::Exhausted => None,
+    }
+}
+
+/// The self-transfer's bid where the healer knows what it competes with: over a transaction of ours
+/// recorded at the nonce (`state`), 12.5% over its fees at the going quote, which the node's
+/// replacement rule takes and the quote's max fee (2 x the base fee + tip) keeps mineable; at a nonce
+/// with nothing executable, the quote. No 2-gwei floor: that is [`heal_bid`]'s, for a resident this
+/// process cannot price. `(tip, max_fee, seed_max_fee)`, or `None` when no bid inside the limits can
+/// displace what is recorded.
+pub(crate) fn fill_bid(
+    state: Option<crate::nonce::FeeFloorState>,
+    base_tip: u128,
+    base_max_fee: u128,
+    ceiling: u128,
+    affordable: u128,
+) -> Option<(u128, u128, u128)> {
+    use crate::jobs::JobBid;
+    match crate::jobs::job_path_bid(state, base_tip, base_max_fee, ceiling, 0, affordable) {
+        JobBid::Send(tip, max_fee) => Some((tip, max_fee, base_max_fee)),
+        JobBid::Hold(..) | JobBid::Exhausted => None,
+    }
+}
+
+/// What a self-transfer at a nonce is for (see `ChainClient::heal_claimed_gap_at`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// Fill a gap: never over a live transaction of ours.
+    Gap,
+    /// Replace our own transaction on purpose (the DA nonce rule's large fulfil).
+    ReplaceOwn,
+}
+
+/// A transaction of this key, signed here and handed to the endpoint ([`ChainClient::sign_and_send`]).
+pub(crate) struct SignedSend {
+    pub(crate) hash: alloy::primitives::B256,
+    pub(crate) raw: alloy::primitives::Bytes,
+    /// The endpoint's answer. An error can have come after the node took the bytes (a timeout, a
+    /// reset connection, "already known"): see [`Self::refused`].
+    pub(crate) answer: std::result::Result<(), alloy::transports::TransportError>,
+}
+
+impl SignedSend {
+    /// Whether the node refused the transaction for a reason it names, or the endpoint turned the
+    /// request away for load (a 429), so that it was not taken. Anything else (a timeout, a reset
+    /// connection, "already known") may have come after the node took it: the transaction counts as
+    /// sent.
+    pub(crate) fn refused(&self) -> bool {
+        matches!(&self.answer, Err(e) if crate::staking::send_error_is_refusal(e)
+            || crate::rpc_meter::error_is_overload(e))
+    }
+
+    /// The node's refusal when it refused the transaction (see [`Self::refused`]); the send itself
+    /// otherwise: taken, or perhaps taken, which counts as sent.
+    pub(crate) fn unless_refused(
+        self,
+    ) -> std::result::Result<Self, alloy::transports::TransportError> {
+        if self.refused() {
+            return Err(self.answer.err().unwrap_or_else(|| {
+                alloy::transports::TransportErrorKind::custom_str("the node refused it")
+            }));
+        }
+        Ok(self)
+    }
+}
+
 /// The fee rule every zkminer send starts from (the reference daemons'): tip =
 /// `max(2 x eth_maxPriorityFeePerGas, 0.01 gwei)` and maxFee = `2 x baseFee + tip`. Per-attempt
 /// escalation and the per-nonce replacement floor build on these.
@@ -313,6 +659,44 @@ pub fn hemi_fees(base_fee: u128, suggested_tip: u128) -> (u128, u128) {
     let tip = suggested_tip.saturating_mul(2).max(MIN_PRIORITY_FEE_WEI);
     let max_fee = base_fee.saturating_mul(2).saturating_add(tip);
     (tip, max_fee)
+}
+
+/// `ChainClient::foreign_pending` from the counts read: the account's `mined` and `pending`
+/// transaction counts, and this process's first anchor (`None` before it has sent anything). What
+/// is unmined below the lower of the anchor and the pending count; a transaction the mempool
+/// dropped is in neither count, and stops counting.
+pub fn foreign_pending_range(
+    mined: u64,
+    pending: u64,
+    first_anchor: Option<u64>,
+) -> Option<(u64, u64)> {
+    let top = first_anchor.map_or(pending, |anchor| anchor.min(pending));
+    (top > mined).then_some((mined, top))
+}
+
+/// The endpoint did not answer the one chain-id read [`ChainClient::new`] makes (no route, a name
+/// that does not resolve yet, refused, timed out, a TLS, HTTP or JSON-RPC error): what waiting can
+/// fix, as after a boot or a logon before the network is up. Every other error of
+/// [`ChainClient::new`] is the configuration's (a URL or an address that does not parse, the network
+/// guard), or a chain id that differs from the configured one, which waiting cannot fix.
+#[derive(Debug)]
+pub struct ChainUnreachableAtStart(pub alloy::transports::TransportError);
+
+impl std::fmt::Display for ChainUnreachableAtStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Failed to query RPC chain_id at startup")
+    }
+}
+
+impl std::error::Error for ChainUnreachableAtStart {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Whether `e` (from [`ChainClient::new`]) is [`ChainUnreachableAtStart`].
+pub fn unreachable_at_start(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ChainUnreachableAtStart>().is_some()
 }
 
 impl ChainClient {
@@ -372,7 +756,18 @@ impl ChainClient {
         // First: a config that would let requesters reach this host's private network on a
         // production chain is refused before anything connects anywhere.
         config.validate_network()?;
+        // The system proxy setting the HTTP client is built with, for the outage page.
+        crate::rpc_path::proxy::note_start(&config.chain.rpc_url);
+        warn_of_rpc_exposure(&config.chain.rpc_url);
         let elf_fetcher = crate::programs::ElfFetcher::from_config(config)?;
+        // The chain every signature of this key is for is the CONFIGURED one, which the endpoint
+        // confirms once below. Left unset, alloy asks the endpoint for the id when the first
+        // transaction is sent and signs whatever it answers then: an endpoint that changes its
+        // answer after the check (or anyone on the path of a plain-http one) would get every
+        // transaction of the key signed for a chain of its choosing, where the same address may
+        // hold funds. Bound in the signer (a transaction naming another chain is not signed) and
+        // in the provider's chain-id filler below (no send asks).
+        let signer = signer.with_chain_id(Some(config.chain.chain_id));
         let wallet = EthereumWallet::from(signer.clone());
 
         let rpc_url = config.chain.rpc_url.parse().context("Invalid RPC URL")?;
@@ -389,12 +784,18 @@ impl ChainClient {
         // every call at the transport layer, beneath every caller, so a stalled
         // endpoint fails fast (Err, handled by the existing retry/poll paths) instead
         // of blocking forever. 45s is well above a healthy call yet finite.
-        let http_client = alloy::transports::http::reqwest::Client::builder()
+        // `localhost` is connected to as 127.0.0.1 (`crate::rpc_path`).
+        let http_client = crate::rpc_path::client_builder(&config.chain.rpc_url)
             // An explicit User-Agent: the public Hemi RPC answers HTTP 403 to some client UAs (a
             // blocklist, e.g. Python-urllib); identify ourselves rather than ride a library default.
             .user_agent(concat!("zkminer/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(45))
             .connect_timeout(std::time::Duration::from_secs(10))
+            // No redirect is followed: one would send the request again, a signed transaction
+            // included, to whatever host the answer names (the operator's own network included),
+            // and over http for an https endpoint. An endpoint behind a redirect is configured by
+            // its final URL.
+            .redirect(alloy::transports::http::reqwest::redirect::Policy::none())
             .build()
             .context("Failed to build HTTP client with timeouts")?;
         let http = alloy::transports::http::Http::with_client(http_client, rpc_url);
@@ -415,26 +816,50 @@ impl ChainClient {
         //    heartbeat). The interval still governs any future/one-off get_receipt()
         //    caller (e.g. the sp1_demo command). Do NOT reintroduce get_receipt() in the
         //    miner paths believing this interval makes it cheap — use await_receipt.
-        // The send guard goes OUTERMOST, so a refused send is neither paced nor counted.
+        // The send guard goes OUTERMOST, so a refused send is neither paced nor counted. For an
+        // endpoint on this machine (Windows), who listens there is checked before each request
+        // (`crate::rpc_path::listener`), under the pacer and over the meter: a request refused
+        // there is paced like any other and never counted as sent.
+        let listener_guard = crate::rpc_path::listener::ListenerGuard::for_url(
+            "[chain] rpc_url",
+            &config.chain.rpc_url,
+            &config.chain.rpc_listener_accounts,
+        )?;
+        let throttle = crate::rpc_meter::ThrottleLayer::with_lanes(
+            config
+                .chain
+                .max_requests_per_sec
+                .unwrap_or(if watch_only { 1 } else { 4 }),
+            // `with_lanes` holds the share to (0, 1] and ignores a non-finite one.
+            crate::rpc_meter::LaneConfig {
+                pre_claim_share: config
+                    .chain
+                    .preclaim_read_share
+                    .unwrap_or(crate::rpc_meter::LaneConfig::default().pre_claim_share),
+            },
+        );
         let rpc_client = alloy::rpc::client::ClientBuilder::default()
             .layer(crate::send_guard::SendGuardLayer::new(watch_only))
-            .layer(crate::rpc_meter::ThrottleLayer::with_lanes(
-                config
-                    .chain
-                    .max_requests_per_sec
-                    .unwrap_or(if watch_only { 1 } else { 4 }),
-                // `with_lanes` holds the share to (0, 1] and ignores a non-finite one.
-                crate::rpc_meter::LaneConfig {
-                    pre_claim_share: config
-                        .chain
-                        .preclaim_read_share
-                        .unwrap_or(crate::rpc_meter::LaneConfig::default().pre_claim_share),
-                },
+            .layer(throttle.clone())
+            .layer(crate::rpc_path::listener::ListenerGuardLayer::new(
+                listener_guard,
             ))
             .layer(crate::rpc_meter::MeterLayer::new(rpc_meter.clone()))
             .transport(http, false)
             .with_poll_interval(std::time::Duration::from_secs(12));
-        let provider = ProviderBuilder::new()
+        // alloy's recommended fillers (`ProviderBuilder::new()`), but for the chain id: filled from
+        // the config, where the default filler would read it from the endpoint at the first send.
+        let provider = ProviderBuilder::<_, _, alloy::network::Ethereum>::default()
+            .filler(JoinFill::new(
+                GasFiller,
+                JoinFill::new(
+                    BlobGasFiller::default(),
+                    JoinFill::new(
+                        NonceFiller::default(),
+                        ChainIdFiller::new(Some(config.chain.chain_id)),
+                    ),
+                ),
+            ))
             .wallet(wallet)
             .connect_client(rpc_client);
 
@@ -476,10 +901,18 @@ impl ChainClient {
         // Verify the RPC's chain_id matches what the config claims. Prevents
         // silent misconfiguration (e.g., testnet config pointed at mainnet RPC)
         // which would cause EIP-712 signatures to fail on-chain and wasted gas.
-        let rpc_chain_id = provider
-            .get_chain_id()
-            .await
-            .context("Failed to query RPC chain_id at startup")?;
+        // Only a check: what is signed is the configured id (above), not this answer.
+        // Its failure is typed: a start with locks on record waits for the endpoint to answer
+        // (`ChainUnreachableAtStart`), where every error above, and a chain id that differs, is
+        // the configuration's and ends the start.
+        let rpc_chain_id = provider.get_chain_id().await.map_err(|e| {
+            // The note on `localhost` keeps the typed error below it (anyhow downcasts through
+            // context), so a start with locks on record still waits for the endpoint.
+            anyhow::Error::new(ChainUnreachableAtStart(e)).context(format!(
+                "Failed to query RPC chain_id at startup{}",
+                crate::rpc_path::localhost_note(&config.chain.rpc_url)
+            ))
+        })?;
         if rpc_chain_id != config.chain.chain_id {
             anyhow::bail!(
                 "Chain ID mismatch: config says {}, RPC reports {}. \
@@ -504,14 +937,8 @@ impl ChainClient {
                 .unwrap_or(0)
         });
         // Never below a fixed gas price the operator configured.
-        let fee_ceiling = ((config
-            .chain
-            .fee_ceiling_gwei
-            .unwrap_or(DEFAULT_FEE_CEILING_GWEI)
-            * 1e9)
-            .round()
-            .max(1.0) as u128)
-            .max(gas_price.unwrap_or(0));
+        let fee_ceiling = fee_ceiling_wei(config.chain.fee_ceiling_gwei, gas_price);
+        warn_of_fixed_price_flat_ladder(config.chain.gas_price_gwei, config.chain.fee_ceiling_gwei);
 
         Ok(Self {
             provider: Arc::new(provider),
@@ -527,10 +954,12 @@ impl ChainClient {
             fulfill_gas_limit,
             scan_from_block,
             fee_ceiling,
+            assigned_job_callers: config.chain.assigned_job_callers.clone().into(),
             watch_only,
             funds_short_at: Arc::new(AtomicU64::new(0)),
             last_max_fee: Arc::new(AtomicU64::new(0)),
             last_base_fee: Arc::new(AtomicU64::new(0)),
+            eth_balance_seen: Arc::new(std::sync::Mutex::new(None)),
             tx_lock: Arc::new(tokio::sync::Mutex::new(())),
             head_block: Arc::new(AtomicU64::new(0)),
             program_info_cache: Arc::new(std::sync::Mutex::new(ProgramInfoCache::default())),
@@ -539,8 +968,13 @@ impl ChainClient {
             nonce_mgr: Arc::new(crate::nonce::NonceManager::new()),
             abandoned_fulfill_nonces: Arc::new(std::sync::Mutex::new(Default::default())),
             da_book: Arc::new(std::sync::Mutex::new(Default::default())),
+            backlog_reader: Arc::new(crate::da::BacklogReader::default()),
+            fulfil_reverts: Arc::new(std::sync::Mutex::new(Default::default())),
             rpc_meter,
+            throttle,
             spend: Arc::new(std::sync::Mutex::new(Default::default())),
+            signed_journal: Arc::new(std::sync::OnceLock::new()),
+            accepted_sends: Arc::new(std::sync::Mutex::new(AcceptedSends::new())),
         })
     }
 
@@ -581,12 +1015,45 @@ impl ChainClient {
     /// queues behind it unmined, and nothing would ever bid at that nonce. Record the abandonment
     /// evidence the gap watchdog acts on: a tx that mines in the next block or two is pruned before the
     /// watchdog's persistence gate passes, and one that does not is displaced.
-    async fn note_inherited_pending(&self, pending: u64) {
+    ///
+    /// The mined count is read a few times: one failed read (a 429 in the start-up burst) used to
+    /// leave every such transaction unmarked for the whole run, a stuck one then holding every later
+    /// transaction of the key with nothing to displace it. The anchor's count stays recorded as
+    /// still to be marked ([`crate::nonce::NonceManager::sync_if_unsynced`]) until a read succeeds:
+    /// still unread here (or this cut short), the marks are made at the gap watchdog's next look,
+    /// which reads that count anyway.
+    async fn note_inherited_pending(&self) {
+        for attempt in 1..=3u32 {
+            match self.provider.get_transaction_count(self.address).await {
+                Ok(mined) => {
+                    if let Some(pending) = self.nonce_mgr.take_deferred_inherited() {
+                        self.mark_inherited(mined, pending);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::debug!("mined count for the inherited nonces failed ({e:#})");
+                    if attempt < 3 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+        tracing::warn!(
+            "the transactions a previous run left pending could not be counted at the first send \
+             (the endpoint did not answer); they are marked at the next nonce check"
+        );
+    }
+
+    /// Mark the nonces `[mined, pending)` a previous run left pending (see
+    /// [`Self::note_inherited_pending`]).
+    fn mark_inherited(&self, mined: u64, pending: u64) {
         const MAX_INHERITED: u64 = 64;
-        let Ok(mined) = self.provider.get_transaction_count(self.address).await else {
-            return;
-        };
         for n in mined..pending.min(mined.saturating_add(MAX_INHERITED)) {
+            // A fulfil or release of ours the journal recorded (taken back at start): ours, live.
+            if self.nonce_mgr.live_send(n).is_some() {
+                continue;
+            }
             tracing::warn!(
                 "nonce {n} was left pending by a previous run — displaced if it stays stuck"
             );
@@ -601,28 +1068,85 @@ impl ChainClient {
     /// call exactly one of [`commit_nonce`](Self::commit_nonce) (mined),
     /// [`abort_nonce`](Self::abort_nonce) (definitively did not land — recycle the gap),
     /// or hand it to `release_job` (fulfill→release displacement).
+    ///
+    /// Cancel-safe: the nonce is reserved by the last, synchronous step, so a caller whose future is
+    /// dropped at an await here has reserved nothing (a reservation lost after it was taken would be
+    /// a hole below every later send). The previous run's pending nonces are marked before it, and
+    /// if that is cut short the gap watchdog marks them at its next look.
     pub async fn reserve_nonce(&self) -> Result<u64> {
         // Fast path: already synced.
         if let Some(n) = self.nonce_mgr.try_reserve() {
             return Ok(n);
         }
         // Unsynced → fetch the chain nonce and anchor. Loop to resolve a race where a
-        // concurrent task anchors first (then our anchor returns None → retry try_reserve).
+        // concurrent task anchors first (then our anchor returns false → retry try_reserve).
         loop {
-            let chain = self
-                .provider
-                .get_transaction_count(self.address)
-                .pending()
-                .await
-                .context("Failed to fetch nonce")?;
-            if let Some(n) = self.nonce_mgr.anchor_if_unsynced(chain) {
-                self.note_inherited_pending(chain).await;
-                return Ok(n);
+            let chain = self.anchor_count().await?;
+            if self.nonce_mgr.sync_if_unsynced(chain) {
+                self.note_inherited_pending().await;
             }
             if let Some(n) = self.nonce_mgr.try_reserve() {
                 return Ok(n);
             }
         }
+    }
+
+    /// The pending count the allocator anchors at: an answer the endpoint gives twice in a row.
+    ///
+    /// The allocator only ever moves up, so one wrong answer above the account's nonce (a faulty
+    /// replica, a party on the path) would put every later transaction of the run at a nonce the
+    /// chain never reaches, with nothing in the process to bring it back; one below it would aim
+    /// the first send at a transaction a previous run left pending. Honest answers agree, but for
+    /// the moment a transaction lands between two reads.
+    async fn anchor_count(&self) -> Result<u64> {
+        let read = || async {
+            self.provider
+                .get_transaction_count(self.address)
+                .pending()
+                .await
+                .context("Failed to fetch nonce")
+        };
+        let mut last = read().await?;
+        for _ in 0..3 {
+            let again = read().await?;
+            if again == last {
+                return Ok(again);
+            }
+            last = again;
+        }
+        anyhow::bail!(
+            "the endpoint's answers for {}'s pending nonce do not agree; not anchoring on one of them",
+            self.address
+        )
+    }
+
+    /// The nonces (`[from, to)`) of this account's transactions still unmined that this process
+    /// did not send: below its first anchor ([`crate::nonce::NonceManager::first_anchor`]), or,
+    /// before it has sent anything, every one the pending count shows. A previous run's (or another
+    /// process's) transaction still in the mempool, a stake whose receipt a restart cut off among
+    /// them. `None`: none. A lagging replica's low mined count reads as one more: fails closed, as
+    /// does a count that cannot be read.
+    ///
+    /// Bounded by the pending count read now, not by the anchor alone: a transaction below the
+    /// anchor that the mempool DROPPED is in neither count, and with the anchor as the bound the
+    /// check stayed shut for the rest of the run, unless something was mined at that nonce.
+    pub async fn foreign_pending(&self) -> Result<Option<(u64, u64)>> {
+        let mined = self
+            .provider
+            .get_transaction_count(self.address)
+            .await
+            .context("Failed to read the mined nonce")?;
+        let pending = self
+            .provider
+            .get_transaction_count(self.address)
+            .pending()
+            .await
+            .context("Failed to read the pending nonce")?;
+        Ok(foreign_pending_range(
+            mined,
+            pending,
+            self.nonce_mgr.first_anchor(),
+        ))
     }
 
     /// Whether `nonce` is currently a recycled gap. Exposed for tests that must assert an
@@ -697,6 +1221,12 @@ impl ChainClient {
     /// a strictly-higher replacement. See [`crate::nonce::NonceManager::fee_floor_state`].
     pub fn nonce_fee_floor_state(&self, nonce: u64) -> Option<crate::nonce::FeeFloorState> {
         self.nonce_mgr.fee_floor_state(nonce)
+    }
+
+    /// The max cost the node counts for our pending transactions other than the one at `nonce`
+    /// (see [`crate::nonce::NonceManager::pending_max_cost`]).
+    pub(crate) fn pending_max_cost_except(&self, nonce: u64) -> u128 {
+        self.nonce_mgr.pending_max_cost(nonce)
     }
 
     /// Recycle a reserved nonce as a gap, so the next reservation refills it and the
@@ -831,13 +1361,44 @@ impl ChainClient {
         // evicted, the nonce becomes a permanent on-chain gap `freed` no longer holds →
         // the whole signer wedges. The mined frontier can only advance monotonically as
         // txs actually mine, so pruning against it never forgets a live gap.
-        let chain = self
+        let read_mined = || async {
+            self.provider
+                .get_transaction_count(self.address)
+                .await
+                .context("Failed to re-sync nonce")
+        };
+        let chain = read_mined().await?;
+        // At or below everything this process handed out: the usual answer. It can only prune.
+        let Some(next) = self.nonce_mgr.peek_next().filter(|next| chain > *next) else {
+            self.nonce_mgr.resync(chain);
+            return Ok(chain);
+        };
+        // Above it: transactions sent from elsewhere took those nonces (a stake from another
+        // process), or the answer is wrong. The allocator never comes down, so one wrong answer
+        // here put every later claim, fulfil and release at a nonce the chain never reaches, for
+        // the rest of the run. Follow it only if the endpoint repeats it and its own pending
+        // count agrees (a node's pending count is never below its mined one).
+        let again = read_mined().await?;
+        let pending = self
             .provider
             .get_transaction_count(self.address)
+            .pending()
             .await
-            .context("Failed to re-sync nonce")?;
-        self.nonce_mgr.resync(chain);
-        Ok(chain)
+            .context("Failed to re-sync nonce (pending count)")?;
+        if again >= chain && pending >= chain {
+            self.nonce_mgr.resync(chain);
+            return Ok(chain);
+        }
+        // Not repeated: only what every answer agrees on, and nothing above what was handed out.
+        let agreed = chain.min(again).min(pending).min(next);
+        tracing::warn!(
+            "nonce re-sync: the endpoint answered a mined count of {chain} for {} (the allocator is \
+             at {next}), then {again} with {pending} pending — not following an answer it does \
+             not repeat",
+            self.address
+        );
+        self.nonce_mgr.resync(agreed);
+        Ok(agreed)
     }
 
     /// The lowest nonce with no EXECUTABLE tx, if we have handed out anything strictly above
@@ -851,7 +1412,7 @@ impl ChainClient {
             Some(n) => n,
             None => return Ok(None),
         };
-        if next <= mined + 1 {
+        if next <= mined.saturating_add(1) {
             return Ok(None); // nothing handed out past the frontier: no pending read needed
         }
         // `.max(mined)` because pending can never legitimately trail mined; a load-balanced
@@ -863,7 +1424,7 @@ impl ChainClient {
             .await
             .context("gap-check: pending nonce")?
             .max(mined);
-        Ok((next > pending + 1).then_some(pending))
+        Ok((next > pending.saturating_add(1)).then_some(pending))
     }
 
     /// Detect and heal a nonce GAP that has wedged the signer. A hole at the mined frontier
@@ -906,6 +1467,10 @@ impl ChainClient {
             .get_transaction_count(self.address)
             .await
             .context("gap-check: mined nonce")?;
+        // The previous run's pending transactions, if the first send could not count them.
+        if let Some(pending) = self.nonce_mgr.take_deferred_inherited() {
+            self.mark_inherited(mined, pending);
+        }
         let next = match self.nonce_mgr.peek_next() {
             Some(n) => n,
             None => return Ok((None, mined)),
@@ -927,7 +1492,13 @@ impl ChainClient {
         //     A real one-nonce wedge can therefore stay invisible for many minutes.
         //     `recently_aborted` is the same evidence class (we abandoned a tx
         //     there) but sticky, and it is pruned the moment the nonce mines.
-        if self.nonce_mgr.is_freed(mined) || self.nonce_mgr.recently_aborted(mined, ABORT_MEMORY) {
+        // Only with something handed out above it: a lone recycled nonce at the frontier blocks
+        // nothing, and the next reservation takes it first. Filling it would pay a self-transfer
+        // (and the brain's receipt wait) for a signer that is not wedged.
+        if next > mined.saturating_add(1)
+            && (self.nonce_mgr.is_freed(mined)
+                || self.nonce_mgr.recently_aborted(mined, ABORT_MEMORY))
+        {
             return Ok((Some(mined), mined));
         }
         // (A) A hole ANYWHERE at or above the mined frontier — not just AT it.
@@ -947,7 +1518,16 @@ impl ChainClient {
         //
         // When `pending == mined` this is exactly the old `next > mined + 1` test, so the
         // previous behaviour is preserved verbatim.
+        //
+        // But the count is the answering node's own pool. Behind a load balancer whose replicas
+        // do not share pools, or a provider that relays sends straight to the sequencer, a read
+        // can answer `pending == mined` while our transactions at `mined` and above are live, and
+        // the "hole" is then our own oldest transaction. A nonce that carries a live send of ours
+        // is no hole: it is sent again, never replaced (`vouch_for_own_send`).
         if let Some(h) = self.pending_hole(mined).await? {
+            if self.vouch_for_own_send(h).await {
+                return Ok((None, mined));
+            }
             return Ok((Some(h), mined));
         }
         Ok((None, mined))
@@ -1147,9 +1727,15 @@ impl ChainClient {
             );
             return Ok(OwnedHealOutcome::RefusedNotOurs);
         }
-        // `claim_gap` returned true above, so we definitively own this one.
+        // Ours either way (taken out of `freed`, or unresolved: no second owner), but only a nonce
+        // taken out of `freed` is recycled into it again if the fill is refused. An unresolved one
+        // stays unresolved: recycled, a new owner could reserve it while the shutdown and release
+        // gates still read it as abandoned, and fill it over that owner's send.
         Ok(
-            match self.heal_claimed_gap_at(hole, true, receipt_budget).await? {
+            match self
+                .heal_claimed_gap_at(hole, claimed, receipt_budget, Fill::Gap)
+                .await?
+            {
                 true => OwnedHealOutcome::Filled,
                 false => OwnedHealOutcome::Unconfirmed,
             },
@@ -1160,8 +1746,27 @@ impl ChainClient {
         let owned = self.nonce_mgr.claim_gap(hole);
         // The watchdog runs in a live process with no deadline pressure, so it keeps the
         // original budget and this path is byte-for-byte unchanged.
-        self.heal_claimed_gap_at(hole, owned, HEAL_RECEIPT_BUDGET)
+        self.heal_claimed_gap_at(hole, owned, HEAL_RECEIPT_BUDGET, Fill::Gap)
             .await
+    }
+
+    /// Whether nothing executable sits at `hole` as the endpoint counts it (`pending <= hole`). An
+    /// unreadable count is not "empty".
+    async fn hole_reads_empty(&self, hole: u64) -> bool {
+        self.provider
+            .get_transaction_count(self.address)
+            .pending()
+            .await
+            .is_ok_and(|p| p <= hole)
+    }
+
+    /// Whether the transaction this process last recorded at `nonce` is known to the endpoint by its
+    /// hash (no record: nothing to ask).
+    async fn recorded_resident_known(&self, nonce: u64) -> bool {
+        match self.nonce_mgr.sent_tx(nonce) {
+            Some(sent) => self.transaction_known(sent.hash).await,
+            None => false,
+        }
     }
 
     /// The fill itself. The caller has already claimed `hole` out of the allocator.
@@ -1181,156 +1786,167 @@ impl ChainClient {
         hole: u64,
         owned: bool,
         receipt_budget: std::time::Duration,
+        fill: Fill,
     ) -> Result<bool> {
         // `hole` is the lowest nonce with no executable tx. It is USUALLY the MINED
         // frontier, but need not be: a hole above the frontier blocks everything above it
         // just as effectively, and is the case the detector was previously blind to.
         let next = self.nonce_mgr.peek_next().unwrap_or(hole);
+        // A hole is a nonce this process handed out. One at or above `next` was read off a wrong
+        // count: a self-transfer there would sit at a nonce the chain may never reach.
+        if hole >= next && self.nonce_mgr.peek_next().is_some() {
+            anyhow::bail!(
+                "heal: nonce {hole} was never handed out (the allocator is at {next}); not filling it"
+            );
+        }
+        // A live transaction of ours at the nonce is never replaced by a gap fill, whatever the
+        // count that nominated it said: it is sent again instead (only the DA rule replaces its
+        // own large fulfil on purpose).
+        if fill == Fill::Gap && self.vouch_for_own_send(hole).await {
+            tracing::info!("nonce {hole} carries a live transaction of ours — not filling it");
+            return Ok(false);
+        }
         tracing::warn!(
             "nonce {hole} wedging the signer (next={next}) — filling/displacing with a self-transfer"
         );
         let (base_tip, base_max_fee) = self.base_fees().await;
-        // Use a HIGH fee: the hole may be blocked by our own stuck LOW-fee tx (an aborted
-        // batch tx during a base-fee spike), which can only be displaced by a strictly
-        // higher fee. Overpaying on a rare recovery tx is well worth unwedging the signer.
-        let tip = base_tip.saturating_mul(4).max(2_000_000_000); // >= 2 gwei
-        let max_fee = base_max_fee.saturating_mul(4).max(tip);
-        // The externally-priced bid, BEFORE the floor lift below. This anchors the ratchet
-        // cap; using the lifted value would let a floor-derived bid raise its own ceiling.
-        let seed_max_fee = max_fee;
-        // The blocker may be OUR OWN tx broadcast at this nonce above 4x base (the retry
-        // ladder can reach that). A flat 4x would then be rejected "replacement
-        // underpriced" and heal would fail silently every tick.
-        //
-        // Lift over the UNCAPPED high-water. Reading the CAPPED floor here is what made
-        // this heal a guaranteed loser: the job paths' exhausted steady state settles at
-        // ~1.0415x cap, so a bid of over(cap) = 1.125x cap is only +8.0% over the
-        // resident -- under geth's +10% replacement threshold, so every attempt is
-        // rejected "replacement transaction underpriced" and the nonce stays wedged
-        // indefinitely.
-        //
-        // BOUNDED. This heal writes its OWN lifted bid back as the new high-water
-        // (`note_broadcast` below) while `seed_max_fee` stays frozen at 4x base, so the
-        // cap stops moving and each heal would otherwise lift over the previous heal:
-        // a self-referential ratchet compounding x9/8 every 60s. Firing every 60s over
-        // hours, it would reach ~1 ETH of priority fee on a single
-        // 21k self-transfer and then freeze the high-water above what the signer can
-        // afford -- leaving the nonce unreservable, undetectable and unhealable, i.e. the
-        // permanent signer wedge the cap exists to prevent.
-        //
-        // So: lift over the UNCAPPED high-water (reading the CAPPED floor is what made
-        // this heal a guaranteed loser), but clamp to a hard ceiling.
-        // Clamp BOTH members so `tip <= max_fee` is preserved.
-        let over = |v: u128| v.saturating_add((v / 8).max(1));
-        let mut ceiling_reached = false;
-        let (tip, max_fee) = match self.nonce_mgr.fee_floor_state(hole) {
-            Some(st) => {
-                // The fulfil and release ladders climb to the key-wide fee ceiling, so a heal must be
-                // able to out-bid a resident up there too.
-                let ceiling = over(over(st.cap.max(self.fee_ceiling)));
-                let (bt, bm) = st.broadcast;
-                let want_max = max_fee.max(over(bm)).min(ceiling).max(max_fee);
-                let want_tip = tip.max(over(bt)).min(ceiling).max(tip).min(want_max);
-                // A merely-larger bid is NOT enough: nodes require a MARGIN over the
-                // resident (geth 10%, some 12.5%). Once the clamp binds, the bid keeps
-                // creeping toward the ceiling while the resident creeps with it, and the
-                // ratio decays below the threshold -- at which point every send is
-                // rejected "replacement underpriced" again. That is the same under-margin
-                // failure in a bounded disguise, and `want_max <= bm` does not catch it: with a
-                // 64 gwei cap the third heal bids 81.000 against a 74.193 resident, which
-                // is larger but only +9.18%.
+        // What the node will admit for the transfer: bounds its max fee, which follows the base fee
+        // the endpoint reports.
+        let affordable =
+            crate::jobs::affordable_max_fee(self.eth_balance_for_fees().await, SELF_TRANSFER_GAS);
+        let state = self.nonce_mgr.fee_floor_state(hole);
+        // The bid. Over a transaction of ours recorded at the nonce, 12.5% over its fees at the
+        // going quote displaces it; a nonce with nothing executable at it (as the endpoint counts)
+        // takes the going fee. Only a resident this process has no record of, and so cannot price,
+        // gets the high opening bid — and a nonce believed empty that turns out occupied (the
+        // replacement is refused as underpriced) gets it at once.
+        let mut open_high = state.is_none() && !self.hole_reads_empty(hole).await;
+        let (signed, tip, max_fee, seed_max_fee) = loop {
+            let bid = if open_high {
+                heal_bid(state, base_tip, base_max_fee, self.fee_ceiling, affordable)
+            } else {
+                fill_bid(state, base_tip, base_max_fee, self.fee_ceiling, affordable)
+            };
+            let Some((tip, max_fee, seed_max_fee)) = bid else {
+                // Before refusing, ASK THE CHAIN whether a resident still exists here.
                 //
-                // `over()` IS the 12.5% margin used everywhere else here, so require it.
-                if want_max < over(bm) {
-                    ceiling_reached = true;
+                // The refusal is derived from local memory only (the fees this process recorded at
+                // the nonce), so once it is true it stays true. If our own transactions there were
+                // accepted and then LOST from the mempool (eviction over a multi-hour wedge, an RPC
+                // node restart, a load-balanced replica), the nonce is EMPTY and a plain bid would
+                // be accepted instantly. Refusing there is terminal until a process restart, and
+                // the operator message would say the exact opposite of the truth: eviction is what
+                // makes it permanent, not what resolves it.
+                let pending = self
+                    .provider
+                    .get_transaction_count(self.address)
+                    .pending()
+                    .await
+                    .unwrap_or(u64::MAX);
+                // The count is one replica's pool, which may not hold our transaction: a reset is
+                // made only when the transaction recorded at the nonce is not known by its hash
+                // either.
+                if pending <= hole && !self.recorded_resident_known(hole).await {
+                    // No executable tx at `hole`: the ladder is stale. Reset it so this heal starts
+                    // from the quote again.
+                    tracing::warn!(
+                        "heal at nonce {hole}: ceiling reached but the chain shows NO resident \
+                         (pending={pending}) — our earlier heal was evicted. Resetting the fee \
+                         ladder and retrying at base."
+                    );
+                    self.nonce_mgr.reset_fee_floor(hole);
+                    return Box::pin(self.heal_claimed_gap_at(hole, owned, receipt_budget, fill))
+                        .await;
                 }
-                (want_tip, want_max)
-            }
-            None => (tip, max_fee),
-        };
-        if ceiling_reached {
-            // Before refusing, ASK THE CHAIN whether a resident still exists here.
-            //
-            // `ceiling_reached` is derived from local memory only. On a fixed-gas config
-            // every input to it is frozen, so once it is true it can never become false
-            // on its own -- and if our own heal transactions were accepted and then LOST
-            // from the mempool (eviction over a multi-hour wedge, an RPC node restart, a
-            // load-balanced replica), the nonce is EMPTY and a plain 4x-base bid would be
-            // accepted instantly. Refusing there is terminal until a process restart, and
-            // the operator message would say the exact opposite of the truth: eviction is
-            // what makes it permanent, not what resolves it.
-            let pending = self
-                .provider
-                .get_transaction_count(self.address)
-                .pending()
-                .await
-                .unwrap_or(u64::MAX);
-            if pending <= hole {
-                // No executable tx at `hole`: the ladder is stale. Reset it so the next
-                // heal starts cheap, and fall through to send at the un-lifted 4x base.
-                tracing::warn!(
-                    "heal at nonce {hole}: ceiling reached but the chain shows NO resident \
-                     (pending={pending}) — our earlier heal was evicted. Resetting the fee \
-                     ladder and retrying at base."
+                let st = self.nonce_fee_floor_state(hole);
+                tracing::error!(
+                    "HEAL_CEILING_REACHED at nonce {hole}: cannot out-bid the resident within \
+                     the fee ceiling (broadcast={:?}, ceiling={} wei of tip, pending={pending}) — \
+                     refusing to send rather than spending on a transaction the node will reject. \
+                     Re-arming the claim gate; the resident must mine, or be replaced by an \
+                     operator-sent transaction at this nonce with a higher fee ([chain] \
+                     fee_ceiling_gwei sets how high this key bids).",
+                    st.map(|s| s.broadcast),
+                    self.fee_ceiling,
                 );
-                self.nonce_mgr.reset_fee_floor(hole);
-                return Box::pin(self.heal_claimed_gap_at(hole, owned, receipt_budget)).await;
-            }
-            let st = self.nonce_fee_floor_state(hole);
-            tracing::error!(
-                "HEAL_CEILING_REACHED at nonce {hole}: cannot out-bid the resident within \
-                 the heal ceiling (broadcast={:?} cap={:?}, pending={pending}) — refusing \
-                 to send rather than spending on a transaction the node will reject. \
-                 Re-arming the claim gate; the resident must mine, or be replaced by an \
-                 operator-sent transaction at this nonce with a higher fee.",
-                st.map(|s| s.broadcast.1),
-                st.map(|s| s.cap),
+                self.nonce_mgr.note_undisplaceable(hole);
+                return Err(anyhow::anyhow!("heal: ceiling reached at nonce {hole}"));
+            };
+            tracing::warn!(
+                "heal bid at nonce {hole}: tip={tip} max_fee={max_fee} \
+                 (21k self-transfer costs ~{} wei)",
+                max_fee.saturating_mul(21_000)
             );
-            self.nonce_mgr.note_undisplaceable(hole);
-            return Err(anyhow::anyhow!("heal: ceiling reached at nonce {hole}"));
-        }
-        tracing::warn!(
-            "heal bid at nonce {hole}: tip={tip} max_fee={max_fee} \
-             (21k self-transfer costs ~{} wei)",
-            max_fee.saturating_mul(21_000)
-        );
-        let tx = alloy::rpc::types::TransactionRequest::default()
-            .to(self.address)
-            .value(alloy::primitives::U256::ZERO)
-            .nonce(hole)
-            .gas_limit(21_000)
-            .max_priority_fee_per_gas(tip)
-            .max_fee_per_gas(max_fee);
-        let send = {
-            let _guard = self.tx_lock.lock().await;
-            self.provider.send_transaction(tx).await
-        };
-        let pending_tx = match send {
-            Ok(p) => p,
-            Err(e) => {
-                // Send failed → the tx never entered the mempool, so the nonce would leak as
-                // a hole. Recycle it ONLY if we actually took it out of `freed`.
-                //
-                // Unconditional `abort` here inserted into `freed` a nonce a sibling task may
-                // own — `claim_gap` had already returned false — and `reserve_locked` hands the
-                // lowest freed out FIRST, so the next reserver would be issued a nonce with a
-                // live tx on it and `fees_over_floor` would let it out-bid and evict that tx.
-                // That breaks the allocator's founding invariant (two tasks never share a
-                // nonce), which is what makes same-nonce keep-and-escalate safe everywhere
-                // else. `note_unresolved` keeps the gap VISIBLE to the detector next tick
-                // without offering it to a reserver.
-                if owned {
-                    self.nonce_mgr.abort(hole);
-                } else {
-                    self.nonce_mgr.note_unresolved(hole);
+            let tx = alloy::rpc::types::TransactionRequest::default()
+                .to(self.address)
+                .value(alloy::primitives::U256::ZERO)
+                .nonce(hole)
+                .gas_limit(21_000)
+                .max_priority_fee_per_gas(tip)
+                .max_fee_per_gas(max_fee);
+            let send = {
+                let _guard = self.tx_lock.lock().await;
+                self.sign_and_send(tx).await
+            };
+            let e = match send {
+                // Taken, or an answer that may have come after the node took it (a timeout,
+                // "already known"): counted as sent, its nonce in use.
+                Ok(s) if !s.refused() => {
+                    if let Err(e) = &s.answer {
+                        tracing::warn!(
+                            "heal at nonce {hole}: the send did not answer cleanly ({}); it may \
+                             have reached the node, so it is treated as sent (tx {:?})",
+                            crate::programs::sanitize_log(&format!("{e:#}")),
+                            s.hash
+                        );
+                    }
+                    break (s, tip, max_fee, seed_max_fee);
                 }
-                return Err(anyhow::anyhow!("heal: send self-transfer failed: {e:#}"));
+                Ok(s) => format!(
+                    "{:#}",
+                    s.answer
+                        .err()
+                        .map_or_else(|| anyhow::anyhow!("refused"), anyhow::Error::new)
+                ),
+                Err(e) => format!("{e:#}"),
+            };
+            if !open_high
+                && state.is_none()
+                && e.to_ascii_lowercase()
+                    .contains("replacement transaction underpriced")
+            {
+                // Believed empty, but something is there: open high.
+                open_high = true;
+                continue;
             }
+            // Not sent → the tx never entered the mempool, so the nonce would leak as
+            // a hole. Recycle it ONLY if we actually took it out of `freed`.
+            //
+            // Unconditional `abort` here inserted into `freed` a nonce a sibling task may
+            // own — `claim_gap` had already returned false — and `reserve_locked` hands the
+            // lowest freed out FIRST, so the next reserver would be issued a nonce with a
+            // live tx on it and `fees_over_floor` would let it out-bid and evict that tx.
+            // That breaks the allocator's founding invariant (two tasks never share a
+            // nonce), which is what makes same-nonce keep-and-escalate safe everywhere
+            // else. `note_unresolved` keeps the gap VISIBLE to the detector next tick
+            // without offering it to a reserver.
+            if owned {
+                self.nonce_mgr.abort(hole);
+            } else {
+                self.nonce_mgr.note_unresolved(hole);
+            }
+            return Err(anyhow::anyhow!(
+                "heal: send self-transfer failed: {}",
+                crate::programs::sanitize_log(&e)
+            ));
         };
         // Successive heals must out-bid the previous heal at this nonce, not repeat it.
         self.nonce_mgr
             .note_broadcast(hole, tip, max_fee, seed_max_fee);
-        let tx_hash = *pending_tx.tx_hash();
+        self.note_signed_send(hole, &signed);
+        // A self-transfer climbs its own ladder should it stay unmined (`rebid_stuck_transfers`).
+        self.nonce_mgr.note_transfer(hole);
+        let tx_hash = signed.hash;
         // A fill ABOVE the mined frontier CANNOT mine until every nonce below it does,
         // so waiting for its receipt is a guaranteed 30s burn for an answer we already know.
         // That matters on the shutdown path, where this now runs (it did not before) and the
@@ -1407,6 +2023,15 @@ impl ChainClient {
     /// Stash the abandoned fulfill nonce for `job_id` so `release_job` can displace the
     /// stuck fulfill at the SAME nonce. Called by `fulfill_job` on give-up.
     pub fn stash_abandoned_nonce(&self, job_id: alloy::primitives::B256, nonce: u64) {
+        // A more urgent lock's release took the nonce: it is that release's now, neither this job's
+        // to resume nor a gap to recycle.
+        if self
+            .nonce_mgr
+            .taken_by(nonce)
+            .is_some_and(|by| by != job_id)
+        {
+            return;
+        }
         let displaced = self
             .abandoned_fulfill_nonces
             .lock()
@@ -1444,6 +2069,146 @@ impl ChainClient {
             .contains_key(&job_id)
     }
 
+    /// Record that `nonce` carries a HELD fulfil of `job` (at its tip limit, or under a base fee its
+    /// max fee cannot reach), whose own release is due at `release_point` (chain unix seconds).
+    pub fn note_nonce_held(
+        &self,
+        nonce: u64,
+        job: alloy::primitives::B256,
+        release_point: Option<u64>,
+    ) {
+        self.nonce_mgr
+            .note_held(nonce, crate::nonce::Held { job, release_point });
+    }
+
+    /// The fulfil at `nonce` is no longer held.
+    pub fn clear_nonce_held(&self, nonce: u64) {
+        self.nonce_mgr.clear_held(nonce);
+    }
+
+    /// The job whose release took `nonce` from a held fulfil, if one did.
+    pub fn nonce_taken_by(&self, nonce: u64) -> Option<alloy::primitives::B256> {
+        self.nonce_mgr.taken_by(nonce)
+    }
+
+    /// The nonce the release of `job`, out at `nonce` and unconfirmed, takes instead: the mined
+    /// frontier, when it is below `nonce` and carries another lock's HELD fulfil whose own release
+    /// point is later than this lock's (`release_point`, chain unix seconds). A sender's transactions
+    /// mine in nonce order, so whatever this release bids it waits behind that fulfil, which (held)
+    /// is not climbing and would be displaced only by its own release, at its own, later, release
+    /// point: this lock would be slashed first. The lock nearest its cutoff goes first: release points
+    /// sit the same margin before the cutoffs. The release out-bids the held fulfil there (a fulfil
+    /// stops two 12.5% rungs under the fee ceiling, a release may use it all), and the fulfil's own
+    /// loop sees its nonce taken and goes on at a fresh one (its stash, where it waits between
+    /// rounds, is dropped: its next round starts at a fresh nonce too).
+    pub async fn take_held_frontier(
+        &self,
+        job: alloy::primitives::B256,
+        nonce: u64,
+        release_point: u64,
+    ) -> Option<u64> {
+        let mined = self
+            .provider
+            .get_transaction_count(self.address)
+            .await
+            .ok()?;
+        if mined >= nonce {
+            return None;
+        }
+        let held = self.nonce_mgr.held_at(mined)?;
+        if held.job == job || held.release_point.is_some_and(|p| p <= release_point) {
+            return None;
+        }
+        if !self.nonce_mgr.take_held(mined, job) {
+            return None;
+        }
+        {
+            let mut stash = self
+                .abandoned_fulfill_nonces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if stash.get(&held.job) == Some(&mined) {
+                stash.remove(&held.job);
+            }
+        }
+        tracing::warn!(
+            "the release of {job} at nonce {nonce} waits behind the held fulfil of {} at nonce \
+             {mined}, whose lock's release is due later: the release takes that nonce (the nearest \
+             cutoff goes first), and that fulfil goes on at a fresh nonce",
+            held.job
+        );
+        Some(mined)
+    }
+
+    /// The base fee of the last header read for fees (wei, 0 before the first).
+    pub(crate) fn last_base_fee(&self) -> u128 {
+        self.last_base_fee.load(Ordering::Relaxed) as u128
+    }
+
+    /// Raise every self-transfer of ours (a DA filler, a gap fill) still unmined at a nonce below
+    /// `below` a block after it was last sent: it carries nothing, but every later transaction of
+    /// the key waits behind it, and sent once at the going fee it stayed there for as long as blocks
+    /// were full at a higher tip. Each raise is 12.5% over what is out at the going quote, inside the
+    /// fee ceiling (at the ceiling it stays as it is). Returns how many were sent again.
+    pub async fn rebid_stuck_transfers(&self, below: u64) -> usize {
+        /// About a block: a transfer is given one before it is raised.
+        const UNMINED_FOR: std::time::Duration = std::time::Duration::from_secs(14);
+        let Ok(mined) = self.provider.get_transaction_count(self.address).await else {
+            return 0;
+        };
+        let mut raised = 0;
+        for (nonce, at) in self.nonce_mgr.transfers_in(mined, below) {
+            if at.elapsed() < UNMINED_FOR {
+                continue;
+            }
+            match self.rebid_transfer(nonce).await {
+                Ok(true) => raised += 1,
+                Ok(false) => {}
+                Err(e) => tracing::debug!("raising our self-transfer at nonce {nonce}: {e:#}"),
+            }
+        }
+        raised
+    }
+
+    /// One step of a stuck self-transfer's own ladder (see [`Self::rebid_stuck_transfers`]).
+    /// `Ok(false)`: no higher bid fits inside the ceiling.
+    async fn rebid_transfer(&self, nonce: u64) -> Result<bool> {
+        let (base_tip, base_max_fee) = self.base_fees().await;
+        let affordable =
+            crate::jobs::affordable_max_fee(self.eth_balance_for_fees().await, SELF_TRANSFER_GAS);
+        let Some((tip, max_fee, seed_max_fee)) = fill_bid(
+            self.nonce_mgr.fee_floor_state(nonce),
+            base_tip,
+            base_max_fee,
+            self.fee_ceiling,
+            affordable,
+        ) else {
+            return Ok(false);
+        };
+        let tx = alloy::rpc::types::TransactionRequest::default()
+            .to(self.address)
+            .value(alloy::primitives::U256::ZERO)
+            .nonce(nonce)
+            .gas_limit(SELF_TRANSFER_GAS)
+            .max_priority_fee_per_gas(tip)
+            .max_fee_per_gas(max_fee);
+        let sent = {
+            let _guard = self.tx_lock.lock().await;
+            self.sign_and_send(tx).await
+        };
+        let s = sent?.unless_refused()?;
+        tracing::info!(
+            "our self-transfer at nonce {nonce} was still unmined after a block — raised it to \
+             tip={tip} max_fee={max_fee} ({:?})",
+            s.hash
+        );
+        self.nonce_mgr
+            .note_broadcast(nonce, tip, max_fee, seed_max_fee);
+        self.note_signed_send(nonce, &s);
+        self.nonce_mgr.note_transfer(nonce);
+        Ok(true)
+    }
+
     // ── The DA nonce rule (witness-construction-jobs §5.5) ──────────────────────────────────
     //
     // Hemi's sequencer leaves a transaction above the batcher's per-transaction DA cap out of its
@@ -1458,11 +2223,344 @@ impl ChainClient {
         self.da_book.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The one DA backlog reader of this client and its clones (see
+    /// [`crate::da::BacklogReader`]). Everything that reads the backlog through this endpoint (the
+    /// claim gates, the session uploader, every fulfil) takes it from here, so each unposted
+    /// block's receipts are fetched once for all of them, and a fulfil that needs a reading finds
+    /// the window the others already read.
+    pub fn backlog_reader(&self) -> Arc<crate::da::BacklogReader> {
+        self.backlog_reader.clone()
+    }
+
+    /// Requests dispatched and waiting in each lane of this client's pacer
+    /// ([`crate::rpc_meter::Lane`]).
+    pub fn rpc_lane_stats(&self) -> crate::rpc_meter::LaneStats {
+        self.throttle.lane_stats()
+    }
+
+    /// This key's mined fulfil reverts by job (see [`crate::jobs::FulfilReverts`]). Never hold
+    /// the guard across an `.await`.
+    pub(crate) fn fulfil_reverts(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<alloy::primitives::B256, crate::jobs::FulfilReverts>,
+    > {
+        self.fulfil_reverts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Whether `nonce` is the highest nonce this process has handed out: no transaction of ours can
     /// be pending above it. Call it under [`Self::tx_lock`] right before the send — a sibling that
     /// reserves later sends after us, behind the lock.
     pub fn nonce_is_highest_reserved(&self, nonce: u64) -> bool {
         self.nonce_mgr.peek_next() == Some(nonce.saturating_add(1))
+    }
+
+    /// Fill (a gas estimate when the request carries no limit), sign and broadcast `request` from
+    /// this key. `Err`: nothing left the process (the fill failed — an estimate that reverted, say —
+    /// or the transaction could not be signed). `Ok`: the signed bytes were handed to the endpoint,
+    /// whatever it answered; the caller decides from [`SignedSend::answer`] what it means.
+    pub(crate) async fn sign_and_send(
+        &self,
+        request: alloy::rpc::types::TransactionRequest,
+    ) -> std::result::Result<SignedSend, alloy::contract::Error> {
+        let (hash, raw) = self.sign(request).await?;
+        let answer = self.provider.send_raw_transaction(&raw).await.map(|_| ());
+        Ok(SignedSend { hash, raw, answer })
+    }
+
+    /// Record every fulfil and release this key signs, before it is broadcast (once per process).
+    pub fn set_signed_journal(&self, journal: Arc<dyn SignedTxJournal>) {
+        let _ = self.signed_journal.set(journal);
+    }
+
+    /// [`Self::send_call`] for a lock's fulfil or release: the signed transaction is recorded
+    /// ([`SignedTxJournal`]) before it is broadcast, so that a restart finds it whatever the
+    /// broadcast came to.
+    pub(crate) async fn send_call_journaled(
+        &self,
+        nonce: u64,
+        request: alloy::rpc::types::TransactionRequest,
+        job: alloy::primitives::B256,
+        kind: SignedKind,
+    ) -> std::result::Result<alloy::primitives::B256, alloy::contract::Error> {
+        let (hash, raw) = self.sign(request).await?;
+        let journal = self.signed_journal.get();
+        if let Some(j) = journal {
+            j.signed(job, kind, nonce, &raw);
+        }
+        if let Err(e) = self.broadcast_recorded(nonce, hash, raw.clone()).await {
+            // Refused outright: the record goes back to what the node took before at this nonce
+            // for the lock, or goes. An ambiguous answer (a timeout) keeps it: the send may have
+            // landed.
+            if crate::staking::send_error_is_refusal(&e) {
+                if let Some(j) = journal {
+                    let before = self
+                        .accepted_sends
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&(job, kind))
+                        .cloned();
+                    match record_after_refusal(before.as_ref(), nonce) {
+                        Some(prev) => j.signed(job, kind, nonce, prev),
+                        None => j.withdrawn(job, kind, nonce),
+                    }
+                }
+            }
+            return Err(e.into());
+        }
+        self.accepted_sends
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((job, kind), (nonce, raw));
+        Ok(hash)
+    }
+
+    /// Take back, at start and before the first send, a fulfil or release of `job` a previous run
+    /// of this miner signed at `nonce` (`raw`, from the job journal). It must be this key's, for
+    /// this chain, to the router, at that nonce. It is sent again (the node may have dropped it
+    /// while the miner was down); its fees are recorded at the nonce, so a re-bid lifts over them;
+    /// it is kept as a live send of ours, so the nonce watchdog sends it again rather than replace
+    /// it as a stranger's; and the allocator starts above it. With `resume`, the lock's next fulfil
+    /// or release goes on at that nonce (it out-bids or re-publishes it there instead of queueing
+    /// behind it). `Ok(false)`: it mined, or the node refuses it: nothing to take back.
+    pub async fn adopt_recorded_send(
+        &self,
+        job: alloy::primitives::B256,
+        kind: SignedKind,
+        nonce: u64,
+        raw: &[u8],
+        resume: bool,
+    ) -> Result<bool> {
+        use alloy::consensus::transaction::SignerRecoverable as _;
+        use alloy::consensus::Transaction as _;
+        use alloy::eips::eip2718::Decodable2718 as _;
+        let envelope = alloy::consensus::TxEnvelope::decode_2718(&mut &raw[..])
+            .context("the recorded transaction does not decode")?;
+        let signer = envelope
+            .recover_signer()
+            .context("the recorded transaction's signature does not recover")?;
+        anyhow::ensure!(
+            signer == self.address
+                && envelope.nonce() == nonce
+                && envelope.to() == Some(self.hemi_prove)
+                && envelope.chain_id() == Some(self.chain_id),
+            "the recorded transaction is not this key's to the router at nonce {nonce}"
+        );
+        // A lock that ended while the miner was down (fulfilled, released, slashed, reopened) needs
+        // nothing more: sent again, its fulfil or release would only mine as a revert. An
+        // unreadable record says nothing, and the bytes go again.
+        if let Ok((rec, at)) = self.read_job_record(job, None).await {
+            if rec.prover != self.address || rec.status != crate::jobs::JOB_STATUS_LOCKED {
+                tracing::info!(
+                    "the transaction recorded for {job} at nonce {nonce} is not sent again: the \
+                     lock is no longer ours (status {} at block {at})",
+                    rec.status
+                );
+                return Ok(false);
+            }
+        }
+        let raw = alloy::primitives::Bytes::copy_from_slice(raw);
+        if let Err(e) = self.provider.send_raw_transaction(&raw).await {
+            let msg = format!("{e:#}").to_ascii_lowercase();
+            let held = msg.contains("already known") || msg.contains("known transaction");
+            if !held && (msg.contains("nonce too low") || crate::staking::send_error_is_refusal(&e))
+            {
+                tracing::info!(
+                    "the transaction recorded for {job} at nonce {nonce} is not taken back: {}",
+                    crate::programs::sanitize_log(&msg)
+                );
+                return Ok(false);
+            }
+        }
+        let tip = envelope.max_priority_fee_per_gas().unwrap_or_default();
+        let max_fee = envelope.max_fee_per_gas();
+        self.nonce_mgr.note_broadcast(nonce, tip, max_fee, max_fee);
+        self.nonce_mgr
+            .note_signed(nonce, *envelope.tx_hash(), Some(raw.clone()));
+        self.nonce_mgr.raise_next(nonce.saturating_add(1));
+        self.nonce_mgr.note_adopted(nonce);
+        self.accepted_sends
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((job, kind), (nonce, raw.clone()));
+        if resume {
+            self.stash_abandoned_nonce(job, nonce);
+        }
+        tracing::info!(
+            "took back the transaction a previous run sent for {job} at nonce {nonce} ({:?})",
+            envelope.tx_hash()
+        );
+        Ok(true)
+    }
+
+    /// Fill (a gas estimate when the request carries no limit) and sign `request` from this key:
+    /// its hash and its signed bytes. Nothing is sent.
+    async fn sign(
+        &self,
+        mut request: alloy::rpc::types::TransactionRequest,
+    ) -> std::result::Result<
+        (alloy::primitives::B256, alloy::primitives::Bytes),
+        alloy::contract::Error,
+    > {
+        use alloy::eips::eip2718::Encodable2718 as _;
+        use alloy::network::TransactionBuilder as _;
+        if request.from.is_none() {
+            request.set_from(self.address);
+        }
+        let filled = self.provider.fill(request).await?;
+        let envelope = filled.try_into_envelope().map_err(|e| {
+            alloy::contract::Error::TransportError(
+                alloy::transports::TransportErrorKind::custom_str(&format!(
+                    "the transaction could not be signed ({e})"
+                )),
+            )
+        })?;
+        Ok((
+            *envelope.tx_hash(),
+            alloy::primitives::Bytes::from(envelope.encoded_2718()),
+        ))
+    }
+
+    /// A job path's send at `nonce` through [`Self::sign_and_send`], answered as a contract call's
+    /// send is: the hash when the node took the transaction (its signed bytes then recorded at the
+    /// nonce, see [`Self::note_signed_send`]), the error otherwise, for the path to classify as it
+    /// always has.
+    pub(crate) async fn send_call(
+        &self,
+        nonce: u64,
+        request: alloy::rpc::types::TransactionRequest,
+    ) -> std::result::Result<alloy::primitives::B256, alloy::contract::Error> {
+        let (hash, raw) = self.sign(request).await?;
+        self.broadcast_recorded(nonce, hash, raw).await?;
+        Ok(hash)
+    }
+
+    /// Broadcast our signed `raw` at `nonce`, its bytes recorded as our send there BEFORE it goes
+    /// out: an answer that is lost (a timeout) may still have put it in the pool, and until the
+    /// next rung the gap watchdog must find it ours, to send again, never to replace. A refusal
+    /// puts back what was recorded at the nonce before (an earlier bid the node still holds), or
+    /// nothing.
+    async fn broadcast_recorded(
+        &self,
+        nonce: u64,
+        hash: alloy::primitives::B256,
+        raw: alloy::primitives::Bytes,
+    ) -> std::result::Result<(), alloy::transports::TransportError> {
+        let before = self.nonce_mgr.sent_tx(nonce);
+        self.nonce_mgr.note_signed(nonce, hash, Some(raw.clone()));
+        let answer = self.provider.send_raw_transaction(&raw).await.map(|_| ());
+        if let Err(e) = &answer {
+            if crate::staking::send_error_is_refusal(e) {
+                match before {
+                    Some(b) => self.nonce_mgr.note_signed(nonce, b.hash, b.raw),
+                    None => self.nonce_mgr.forget_sent(nonce),
+                }
+            }
+        }
+        answer
+    }
+
+    /// Record a transaction of ours the node took at `nonce` (or may have): what the gap watchdog
+    /// sends again, instead of replacing it, should a replica's pending count not show it.
+    pub(crate) fn note_signed_send(&self, nonce: u64, sent: &SignedSend) {
+        self.nonce_mgr
+            .note_signed(nonce, sent.hash, Some(sent.raw.clone()));
+    }
+
+    /// [`Self::note_signed_send`] for bytes signed elsewhere.
+    pub(crate) fn note_signed_raw(
+        &self,
+        nonce: u64,
+        hash: alloy::primitives::B256,
+        raw: alloy::primitives::Bytes,
+    ) {
+        self.nonce_mgr.note_signed(nonce, hash, Some(raw));
+    }
+
+    /// Record the hash of a transaction of ours at `nonce` whose signed bytes were not kept.
+    pub fn note_sent_hash(&self, nonce: u64, hash: alloy::primitives::B256) {
+        self.nonce_mgr.note_signed(nonce, hash, None);
+    }
+
+    /// The transaction this process last broadcast at `nonce` and has not given up (see
+    /// [`crate::nonce::NonceManager::live_send`]).
+    pub fn live_send(&self, nonce: u64) -> Option<crate::nonce::SentTx> {
+        self.nonce_mgr.live_send(nonce)
+    }
+
+    /// Whether the endpoint knows the transaction `hash` (pooled or mined). Asked twice: behind a
+    /// load balancer one replica may not have it while another does, and any that has it settles it.
+    /// An unreadable answer counts as known: the question is whether there is evidence it is gone.
+    async fn transaction_known(&self, hash: alloy::primitives::B256) -> bool {
+        for _ in 0..2 {
+            match self.provider.get_transaction_by_hash(hash).await {
+                Ok(Some(_)) | Err(_) => return true,
+                Ok(None) => {}
+            }
+        }
+        false
+    }
+
+    /// Whether `nonce` holds a live transaction of ours though the endpoint's pending count shows
+    /// nothing executable there (a replica that never saw it: behind a load balancer each replica
+    /// pools what it was sent, and a relaying provider pools nothing). Such a nonce is no hole: its
+    /// signed bytes are sent again (a node that has it answers "already known"; one that lost it
+    /// takes it back), and it is never replaced. With only its hash kept, a replica that knows it
+    /// settles it. `false` (healable) only on evidence about that transaction itself: the node
+    /// refused it outright, or no replica knows its hash.
+    async fn vouch_for_own_send(&self, nonce: u64) -> bool {
+        let Some(sent) = self.nonce_mgr.live_send(nonce) else {
+            return false;
+        };
+        let Some(raw) = sent.raw else {
+            let known = self.transaction_known(sent.hash).await;
+            if known {
+                tracing::info!(
+                    "nonce {nonce}: our transaction {:?} is known to the endpoint though its \
+                     pending count does not show it — not replacing it",
+                    sent.hash
+                );
+            }
+            return known;
+        };
+        match self.provider.send_raw_transaction(&raw).await {
+            Ok(_) => {
+                tracing::info!(
+                    "nonce {nonce}: the endpoint's pending count did not show our transaction {:?} \
+                     — sent it again instead of replacing it",
+                    sent.hash
+                );
+                true
+            }
+            Err(e) => {
+                let msg = format!("{e:#}").to_ascii_lowercase();
+                // Something at least as high sits at the nonce, or it mined: no hole either way.
+                if msg.contains("replacement transaction underpriced")
+                    || msg.contains("already known")
+                    || msg.contains("known transaction")
+                    || msg.contains("nonce too low")
+                {
+                    return true;
+                }
+                if crate::staking::send_error_is_refusal(&e) {
+                    // The node will not hold it (funds, a base fee above its max fee): it fills
+                    // nothing, and the nonce is a hole only a new transaction can fill.
+                    tracing::warn!(
+                        "nonce {nonce}: our transaction {:?} is refused when sent again ({}); the \
+                         nonce may be filled",
+                        sent.hash,
+                        crate::programs::sanitize_log(&msg)
+                    );
+                    self.nonce_mgr.forget_sent(nonce);
+                    return false;
+                }
+                // No answer: no evidence it is gone.
+                true
+            }
+        }
     }
 
     /// Use up a nonce this task reserved but must not spend on a large fulfil (siblings already hold
@@ -1472,15 +2570,26 @@ impl ChainClient {
     /// The nonce is spent on success; on a refused send it is recycled.
     pub async fn fill_reserved_nonce(&self, nonce: u64) -> Result<alloy::primitives::B256> {
         let (base_tip, base_max_fee) = self.base_fees().await;
-        let over = |v: u128| v.saturating_add((v / 8).max(1));
-        let (tip, max_fee) = match self.nonce_mgr.fee_floor_state(nonce) {
-            Some(st) => (
-                base_tip.max(over(st.broadcast.0)),
-                base_max_fee.max(over(st.broadcast.1)),
-            ),
-            None => (base_tip, base_max_fee),
+        let (tip, max_fee) = match crate::jobs::job_path_bid(
+            self.nonce_mgr.fee_floor_state(nonce),
+            base_tip,
+            base_max_fee,
+            self.fee_ceiling,
+            0,
+            u128::MAX,
+        ) {
+            crate::jobs::JobBid::Send(tip, max_fee) => (tip, max_fee),
+            // What this key last sent at the nonce (a recycled one) is within one step of the fee
+            // ceiling: nothing can replace it, and it spends the nonce itself when it mines.
+            crate::jobs::JobBid::Hold(..) | crate::jobs::JobBid::Exhausted => {
+                self.nonce_mgr.note_undisplaceable(nonce);
+                self.nonce_mgr.note_unresolved(nonce);
+                anyhow::bail!(
+                    "DA nonce rule: nonce {nonce} holds a transaction of this key at the fee \
+                     ceiling; a filler cannot replace it"
+                )
+            }
         };
-        let max_fee = max_fee.max(tip);
         let tx = alloy::rpc::types::TransactionRequest::default()
             .to(self.address)
             .value(alloy::primitives::U256::ZERO)
@@ -1490,18 +2599,40 @@ impl ChainClient {
             .max_fee_per_gas(max_fee);
         let sent = {
             let _guard = self.tx_lock.lock().await;
-            self.provider.send_transaction(tx).await
+            self.sign_and_send(tx).await
         };
         match sent {
-            Ok(p) => {
+            // Taken, or an answer that may have come after the node took it ("already known", a
+            // timeout): the nonce is in use. Recycling it would have the next reservation draw it
+            // again and replace our own filler.
+            Ok(s) if !s.refused() => {
+                if let Err(e) = &s.answer {
+                    tracing::warn!(
+                        "DA nonce rule: the filler send at nonce {nonce} did not answer cleanly \
+                         ({}); it may have reached the node, so it is treated as sent",
+                        crate::programs::sanitize_log(&format!("{e:#}"))
+                    );
+                }
                 self.nonce_mgr
                     .note_broadcast(nonce, tip, max_fee, base_max_fee);
+                self.note_signed_send(nonce, &s);
+                // Sent once at the going fee, it must still climb should blocks fill up at a
+                // higher tip: every later nonce of the key waits behind it.
+                self.nonce_mgr.note_transfer(nonce);
                 tracing::info!(
                     "DA nonce rule: nonce {nonce} sits below other reserved nonces — spent it on a \
                      self-transfer ({:?}) so the large fulfil goes out as the highest pending nonce",
-                    p.tx_hash()
+                    s.hash
                 );
-                Ok(*p.tx_hash())
+                Ok(s.hash)
+            }
+            Ok(s) => {
+                self.nonce_mgr.abort(nonce);
+                let e = s.answer.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                anyhow::bail!(
+                    "DA nonce rule: filler self-transfer at nonce {nonce} refused: {}",
+                    crate::programs::sanitize_log(&e)
+                )
             }
             Err(e) => {
                 self.nonce_mgr.abort(nonce);
@@ -1523,7 +2654,9 @@ impl ChainClient {
         tracing::warn!(
             "DA nonce rule: replacing our unmined transaction at nonce {nonce} with a self-transfer"
         );
-        self.heal_nonce_gap_at(nonce).await
+        let owned = self.nonce_mgr.claim_gap(nonce);
+        self.heal_claimed_gap_at(nonce, owned, HEAL_RECEIPT_BUDGET, Fill::ReplaceOwn)
+            .await
     }
 
     /// Base EIP-1559 fees used to SEED per-attempt fee escalation on tx re-broadcasts.
@@ -1627,13 +2760,21 @@ impl ChainClient {
 
     /// Read the latest block header and record its timestamp (see [`chain_now`]). Best-effort: a
     /// failed read keeps the previous skew.
+    ///
+    /// The chain clock takes no single header's word ([`ChainClock`]), so while it has fewer than
+    /// two, this reads the header twice: a host clock that is behind the chain's is then corrected
+    /// by the first refresh of a process, before its first deadline decision, as it was when one
+    /// header was enough. (Two requests: a one-off wrong answer is not repeated.)
     pub async fn refresh_chain_time(&self) {
-        if let Ok(Some(b)) = self
-            .provider
-            .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
-            .await
-        {
-            note_chain_time(b.header.timestamp);
+        let reads = if chain_clock_headers() < 2 { 2 } else { 1 };
+        for _ in 0..reads {
+            if let Ok(Some(b)) = self
+                .provider
+                .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
+                .await
+            {
+                note_chain_time(b.header.timestamp);
+            }
         }
     }
 
@@ -1697,7 +2838,38 @@ impl ChainClient {
             .get_balance(self.address)
             .await
             .context("Failed to get ETH balance")?;
+        self.note_eth_balance(balance);
         Ok(balance)
+    }
+
+    fn note_eth_balance(&self, wei: alloy::primitives::U256) {
+        *self
+            .eth_balance_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((
+            u128::try_from(wei).unwrap_or(u128::MAX),
+            std::time::Instant::now(),
+        ));
+    }
+
+    /// The key's ETH balance for sizing what the node will admit for a send
+    /// ([`crate::jobs::affordable_max_fee`]): the last read when it is under a minute old (the
+    /// miner's refresh reads it every 15 s, so a claim adds no request), else read now. `None`:
+    /// unreadable.
+    pub(crate) async fn eth_balance_for_fees(&self) -> Option<u128> {
+        const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+        let seen = *self
+            .eth_balance_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match seen {
+            Some((wei, at)) if at.elapsed() < MAX_AGE => Some(wei),
+            _ => self
+                .get_eth_balance()
+                .await
+                .ok()
+                .map(|b| u128::try_from(b).unwrap_or(u128::MAX)),
+        }
     }
 
     /// Get current block number.
@@ -1746,7 +2918,10 @@ impl ChainClient {
         // Degrade per field: a reverting sub-call only drops its own value (guaranteed by the
         // allowFailure=true above), so the rest of the snapshot still applies (block/balances
         // survive a stake read failure, etc.). Only a total RPC failure (the `?`) skips the tick.
-        let head = blk.ok().map(|b| b.to::<u64>());
+        // The endpoint's words are 256 bits wide: one that does not fit the field it is kept in
+        // is a failed read of that field (`Uint::to` panics on it, which ended the refresh task
+        // for the rest of the run).
+        let head = blk.ok().and_then(|b| u64::try_from(b).ok());
         if let Some(h) = head {
             self.set_head_block(h);
         }
@@ -1773,13 +2948,270 @@ impl ChainClient {
             first_fulfillment_at: st.firstFulfillmentAt.to::<u64>(),
             last_fulfillment_at: st.lastFulfillmentAt.to::<u64>(),
         });
+        // Both balances are kept as u128 by every caller.
+        let fits_u128 = |v: &alloy::primitives::U256| u128::try_from(*v).is_ok();
+        let (eth, hemi) = (eth.ok().filter(fits_u128), hemi.ok().filter(fits_u128));
+        if let Some(wei) = eth {
+            self.note_eth_balance(wei);
+        }
         Ok(RefreshData {
             head,
-            eth_balance: eth.ok(),
-            hemi_balance: hemi.ok(),
+            eth_balance: eth,
+            hemi_balance: hemi,
             stake,
             stats,
         })
+    }
+}
+
+#[cfg(test)]
+mod fee_ceiling_tests {
+    use super::*;
+
+    const GWEI: u128 = 1_000_000_000;
+
+    /// The ceiling is the configured one, a fixed gas price above it, and never under twice the
+    /// minimum tip; the quoted tip every send starts from never passes it.
+    #[test]
+    fn the_fee_ceiling_follows_the_config_and_bounds_the_quoted_tip() {
+        assert_eq!(fee_ceiling_wei(None, None), 4 * GWEI);
+        assert_eq!(fee_ceiling_wei(Some(6.5), None), 6_500_000_000);
+        assert_eq!(fee_ceiling_wei(Some(1.0), Some(5 * GWEI)), 5 * GWEI);
+        assert_eq!(fee_ceiling_wei(Some(6.0), Some(GWEI)), 6 * GWEI);
+        assert_eq!(fee_ceiling_wei(Some(0.001), None), MIN_FEE_CEILING_WEI);
+        // A fixed price that leaves a fulfil no fee step is said, naming both settings. Under the
+        // default 4-gwei ceiling a fulfil bids at most 64/81 of it (3.16 gwei), so from a price
+        // 12.5% under that (about 2.81) a re-send would pass it.
+        let top = crate::jobs::tip_limit(4 * GWEI, crate::jobs::RELEASE_DISPLACE_RUNGS);
+        assert_eq!(top, 3_160_493_824);
+        assert_eq!(fixed_price_flat_ladder(None, None), None);
+        assert_eq!(fixed_price_flat_ladder(None, Some(1.0)), None);
+        assert_eq!(fixed_price_flat_ladder(Some(1.0), None), None);
+        assert_eq!(
+            fixed_price_flat_ladder(Some(2.8), None),
+            None,
+            "a step left"
+        );
+        assert_eq!(fixed_price_flat_ladder(Some(5.0), Some(10.0)), None);
+        for (price, ceiling) in [
+            (Some(2.82), None),
+            (Some(3.5), None),
+            (Some(4.0), None),
+            (Some(5.0), None),
+            (Some(2.0), Some(2.0)),
+            (Some(7.0), Some(8.0)),
+        ] {
+            let said = fixed_price_flat_ladder(price, ceiling).expect("said");
+            assert!(
+                said.contains("gas_price_gwei") && said.contains("fee_ceiling_gwei"),
+                "{said}"
+            );
+        }
+        // Under the ceiling: the fulfil is first sent at its top, 0.79 x the ceiling, not raised.
+        let said = fixed_price_flat_ladder(Some(3.5), None).unwrap();
+        assert!(
+            said.contains("(3.5)") && said.contains("the default, 4"),
+            "{said}"
+        );
+        assert!(said.contains("first sent at 3.16 gwei"), "{said}");
+        assert!(
+            !said.contains("raised") && !said.contains("Claims"),
+            "{said}"
+        );
+        // Just under its top: first sent at the price itself, with no room for 12.5% more.
+        let said = fixed_price_flat_ladder(Some(2.82), None).unwrap();
+        assert!(said.contains("first sent at 2.82 gwei"), "{said}");
+        assert!(!said.contains("Claims"), "{said}");
+        // From 8/9 of the ceiling (3.56 gwei) a claim has no step either, also under it.
+        let said = fixed_price_flat_ladder(Some(3.6), None).unwrap();
+        assert!(
+            said.contains("Claims and releases have no step either")
+                && said.contains("they are first sent at 3.6 gwei, and"),
+            "{said}"
+        );
+        assert!(!said.contains("raised"), "{said}");
+        // At or above the ceiling: it is raised, a fulfil goes at 0.79 x the price, a claim at the
+        // ceiling.
+        let said = fixed_price_flat_ladder(Some(5.0), None).unwrap();
+        assert!(
+            said.contains("raised to the price") && said.contains("first sent at 3.951 gwei"),
+            "{said}"
+        );
+        assert!(
+            said.contains("Claims and releases") && said.contains("(10 gwei)"),
+            "{said}"
+        );
+        let said = fixed_price_flat_ladder(Some(2.5), Some(1.0)).unwrap();
+        assert!(
+            said.contains("(2.5)") && said.contains("(1, raised"),
+            "{said}"
+        );
+        for ceiling in [MIN_FEE_CEILING_WEI, 4 * GWEI] {
+            for suggested in [0, 1, ceiling / 2, ceiling, u128::MAX] {
+                // `base_fees`' clamp of the endpoint's suggestion.
+                let (tip, max_fee) = hemi_fees(254, suggested.min(ceiling / 2));
+                assert!(
+                    tip <= ceiling && tip <= max_fee,
+                    "{suggested} under {ceiling}"
+                );
+            }
+        }
+    }
+
+    /// A heal opens at four times the quote and at least 2 gwei, inside the ceiling whatever the
+    /// quote, with a max fee the node admits.
+    #[test]
+    fn a_heal_opens_high_but_inside_the_ceiling() {
+        // A quiet chain: the 2-gwei opening.
+        assert_eq!(
+            heal_bid(None, 10_000_000, 10_000_500, 4 * GWEI, u128::MAX),
+            Some((2 * GWEI, 2 * GWEI, 2 * GWEI))
+        );
+        // A high quote: the ceiling, and four times the quoted max fee.
+        let (tip, max_fee, _) = heal_bid(None, 3 * GWEI, 50 * GWEI, 4 * GWEI, u128::MAX).unwrap();
+        assert_eq!((tip, max_fee), (4 * GWEI, 200 * GWEI));
+        // A ceiling under the 2-gwei opening is still the ceiling.
+        let (tip, _, _) = heal_bid(None, 10_000_000, 10_000_500, GWEI, u128::MAX).unwrap();
+        assert_eq!(tip, GWEI);
+        // A reported base fee far above what the balance admits.
+        let bid = heal_bid(None, 3 * GWEI, 50_000 * GWEI, 4 * GWEI, 40_000 * GWEI).unwrap();
+        assert_eq!((bid.0, bid.1), (4 * GWEI, 40_000 * GWEI));
+    }
+
+    /// Each heal records its bid and the next one lifts over it. This feeds each bid back, as
+    /// `heal_claimed_gap_at` does, under a base fee that rises 1.5 x a heal: every tip is inside
+    /// the ceiling, every lift clears the node's replacement margin, and the series ends by
+    /// refusing, not by bidding on. (It used to compound 12.5% a minute up to twice 8 x a seed
+    /// the endpoint's base fee set.)
+    #[test]
+    fn repeated_heals_stop_at_the_ceiling() {
+        let m = crate::nonce::NonceManager::new();
+        m.anchor_if_unsynced(11_589);
+        let ceiling = 4 * GWEI;
+        let quote = |base_fee: u128| (MIN_PRIORITY_FEE_WEI, 2 * base_fee + MIN_PRIORITY_FEE_WEI);
+        let (mut base_fee, mut sent, mut last_tip) = (1_000u128, 0u32, 0u128);
+        for _ in 0..200 {
+            let (base_tip, base_max_fee) = quote(base_fee);
+            let Some((tip, max_fee, seed)) = heal_bid(
+                m.fee_floor_state(11_589),
+                base_tip,
+                base_max_fee,
+                ceiling,
+                u128::MAX,
+            ) else {
+                break;
+            };
+            assert!(tip <= ceiling && max_fee >= tip, "{tip} against {ceiling}");
+            assert!(tip >= last_tip + last_tip / 8, "{last_tip} -> {tip}");
+            m.note_broadcast(11_589, tip, max_fee, seed);
+            (last_tip, sent, base_fee) = (tip, sent + 1, base_fee * 3 / 2);
+        }
+        // 2 gwei, then 12.5% steps while they fit under 4 gwei.
+        assert_eq!(sent, 6, "the series ends by refusing");
+        let (base_tip, base_max_fee) = quote(base_fee);
+        assert_eq!(
+            heal_bid(
+                m.fee_floor_state(11_589),
+                base_tip,
+                base_max_fee,
+                ceiling,
+                u128::MAX
+            ),
+            None
+        );
+        // The dearest heal: a 21,000-gas transfer at the ceiling is 0.000084 ETH of tip.
+        assert!(last_tip * 21_000 <= 84_000 * GWEI);
+    }
+
+    /// Where the healer knows what it competes with, it pays what replacing it needs: 12.5% over a
+    /// transaction of ours recorded at the nonce, at the going quote (no 2-gwei floor: a DA-rule
+    /// replacement of a large fulfil paid ~155 times that), and the quote alone at an empty nonce.
+    #[test]
+    fn a_fill_over_a_recorded_send_or_into_an_empty_nonce_pays_the_going_fee() {
+        let m = crate::nonce::NonceManager::new();
+        m.anchor_if_unsynced(500);
+        // Our large fulfil, out at a Hemi-typical 0.0115 gwei.
+        m.note_broadcast(500, 11_500_000, 11_500_000, 11_500_000);
+        let (tip, max_fee, _) = fill_bid(
+            m.fee_floor_state(500),
+            10_000_000,
+            10_000_600,
+            4 * GWEI,
+            u128::MAX,
+        )
+        .unwrap();
+        assert!(
+            (11_500_000 + 11_500_000 / 8..20_000_000).contains(&tip),
+            "{tip}: not just over the record"
+        );
+        assert!(max_fee >= 11_500_000 + 11_500_000 / 8 && max_fee >= tip);
+        // An empty nonce: the quote.
+        assert_eq!(
+            fill_bid(None, 10_000_000, 10_000_600, 4 * GWEI, u128::MAX),
+            Some((10_000_000, 10_000_600, 10_000_600))
+        );
+        // Still inside the ceiling and what the balance admits.
+        let (tip, max_fee, _) = fill_bid(None, 9 * GWEI, 50 * GWEI, 4 * GWEI, 30 * GWEI).unwrap();
+        assert_eq!((tip, max_fee), (4 * GWEI, 30 * GWEI));
+        // And the high opening stays for a resident with no record of ours.
+        assert_eq!(
+            heal_bid(None, 10_000_000, 10_000_500, 4 * GWEI, u128::MAX).map(|b| b.0),
+            Some(2 * GWEI)
+        );
+    }
+}
+
+#[cfg(test)]
+mod rpc_exposure_tests {
+    use super::proxy_variable_for;
+
+    /// The proxy variable in force is named as the HTTP client picks it: by the URL's scheme, the
+    /// scheme's own variable before `ALL_PROXY`, and none when none is set.
+    #[test]
+    fn the_proxy_variable_that_carries_the_rpc_traffic_is_named() {
+        let with = |vars: &'static [&'static str]| move |name: &str| vars.contains(&name);
+        let (http, https) = ("http://10.0.0.5:8545", "HTTPS://rpc.example.com/v1/KEY");
+        assert_eq!(proxy_variable_for(http, with(&[])), None);
+        assert_eq!(
+            proxy_variable_for(http, with(&["HTTP_PROXY", "ALL_PROXY"])),
+            Some("HTTP_PROXY")
+        );
+        assert_eq!(proxy_variable_for(http, with(&["HTTPS_PROXY"])), None);
+        assert_eq!(
+            proxy_variable_for(http, with(&["all_proxy"])),
+            Some("all_proxy")
+        );
+        assert_eq!(
+            proxy_variable_for(https, with(&["HTTP_PROXY", "https_proxy"])),
+            Some("https_proxy")
+        );
+        assert_eq!(
+            proxy_variable_for(https, with(&["ALL_PROXY"])),
+            Some("ALL_PROXY")
+        );
+        assert_eq!(
+            proxy_variable_for("ws://node:8546", with(&["ALL_PROXY"])),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod refused_record_tests {
+    use super::record_after_refusal;
+    use alloy::primitives::Bytes;
+
+    /// A refused re-bid leaves the record at the bid the node took before at that nonce; a refused
+    /// first send at a nonce (nothing taken there, or only at another nonce) withdraws it.
+    #[test]
+    fn a_refused_send_leaves_the_record_at_what_the_node_holds() {
+        let taken = (100, Bytes::from_static(&[1, 2]));
+        assert_eq!(
+            record_after_refusal(Some(&taken), 100),
+            Some(&Bytes::from_static(&[1, 2]))
+        );
+        assert_eq!(record_after_refusal(Some(&taken), 101), None);
+        assert_eq!(record_after_refusal(None, 100), None);
     }
 }
 
@@ -1808,32 +3240,111 @@ mod fee_rule_tests {
 }
 
 #[cfg(test)]
+mod foreign_pending_tests {
+    use super::foreign_pending_range;
+
+    /// Unmined transactions this process did not send: below its first anchor, as far as the
+    /// pending count still shows them. One the mempool dropped stops counting; before this process
+    /// has sent anything, everything pending counts.
+    #[test]
+    fn a_dropped_transaction_below_the_anchor_stops_counting() {
+        // Nothing sent yet: what is pending.
+        assert_eq!(foreign_pending_range(10, 12, None), Some((10, 12)));
+        assert_eq!(foreign_pending_range(10, 10, None), None);
+        // Anchored at 12 with two of ours sent since (pending 14): 10 and 11 are not ours.
+        assert_eq!(foreign_pending_range(10, 14, Some(12)), Some((10, 12)));
+        // 11 mined.
+        assert_eq!(foreign_pending_range(11, 14, Some(12)), Some((11, 12)));
+        // 10 and 11 dropped: ours at 12 and 13 cannot be pending past the gap, and the count reads
+        // the mined one.
+        assert_eq!(foreign_pending_range(10, 10, Some(12)), None);
+        // All mined, ours too.
+        assert_eq!(foreign_pending_range(14, 14, Some(12)), None);
+        // A lagging replica's mined count: still shut.
+        assert_eq!(foreign_pending_range(9, 14, Some(12)), Some((9, 12)));
+    }
+}
+
+#[cfg(test)]
 mod chain_clock_tests {
     use super::*;
 
-    /// One test owns the process-wide clock (tests run concurrently; splitting this would race).
+    /// One header stamped a day ahead (a faulty endpoint, a party on the path) does not move the
+    /// clock the deadline guards read: before, every guard saw no time left for the rest of the
+    /// run, and held locks were released at the penalty instead of proven. (On the process-wide
+    /// clock: other tests only ever note headers at or behind the wall clock.)
     #[test]
-    fn a_lagging_header_never_moves_the_chain_clock_back() {
-        let wall = wall_now();
-        // A fresh header 3 s "ahead" of this host (a host clock running slow).
-        note_chain_time(wall + 3);
-        let after_fresh = chain_now();
+    fn one_far_future_header_does_not_move_the_chain_clock() {
+        note_chain_time(wall_now() + 86_400);
         assert!(
-            after_fresh >= wall + 3,
-            "the upper estimate follows a header ahead of the wall clock"
+            chain_now() < wall_now() + 3_600,
+            "one header moved the chain clock {} s ahead",
+            chain_now() - wall_now()
+        );
+    }
+
+    /// No one header decides the chain clock: not one stamped far ahead (nor two in a row), not a
+    /// stale one from a lagging replica; a host clock that is really behind the chain's is still
+    /// corrected, from the second header on.
+    #[test]
+    fn the_chain_clock_is_the_median_of_the_last_headers() {
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + std::time::Duration::from_secs(secs);
+        let base = 1_800_000_000u64;
+        let mut c = ChainClock::new();
+        assert_eq!(c.implied(at(0)), None);
+        // One header alone moves nothing, however it is stamped.
+        c.note(base + 86_400, at(0));
+        assert_eq!(c.implied(at(1)), None);
+        // Honest headers follow (each stamped with the time it is read at): the far one never
+        // decides, and neither does a second one after it.
+        for secs in [12, 24, 36, 48] {
+            c.note(base + secs, at(secs));
+            assert_eq!(c.implied(at(secs)), Some(base + secs), "at {secs}");
+        }
+        c.note(base + 86_400, at(50));
+        c.note(base + 90_000, at(52));
+        assert_eq!(c.implied(at(52)), Some(base + 52));
+        // Between headers the estimate runs on.
+        assert_eq!(c.implied(at(100)), Some(base + 100));
+        // Wrong headers leave with the window.
+        for secs in [60, 72, 84, 96, 108] {
+            c.note(base + secs, at(secs));
+        }
+        assert!(c.seen.iter().all(|(ts, _)| *ts < base + 1_000));
+
+        // Stale headers (a replica five minutes behind) among fresh ones do not pull it back.
+        let mut c = ChainClock::new();
+        for (secs, behind) in [
+            (1_000, 0),
+            (1_012, 300),
+            (1_024, 0),
+            (1_036, 300),
+            (1_048, 0),
+        ] {
+            c.note(base + secs - behind, at(secs));
+        }
+        assert_eq!(c.implied(at(1_048)), Some(base + 1_048));
+
+        // A host clock five minutes behind the chain's: every header says so, and from the second
+        // one the estimate is the chain's time.
+        let mut c = ChainClock::new();
+        c.note(base + 300, at(0));
+        c.note(base + 312, at(12));
+        assert_eq!(c.implied(at(20)), Some(base + 320));
+    }
+
+    /// The two estimates stay on their sides of the wall clock whatever headers were read.
+    #[test]
+    fn the_estimates_stay_on_their_sides_of_the_wall_clock() {
+        let before = wall_now();
+        assert!(
+            chain_now() >= before,
+            "the upper estimate is never below the wall clock"
         );
         assert!(
             chain_now_floor() <= wall_now(),
-            "the lower estimate never exceeds the wall clock"
+            "the lower one never above it"
         );
-        // A lagging replica's header, 300 s behind: ignored.
-        note_chain_time(wall.saturating_sub(300));
-        assert!(
-            chain_now() >= after_fresh,
-            "a stale header must not pull the deadline guards' clock back"
-        );
-        // The upper estimate is never below the wall clock.
-        assert!(chain_now() >= wall_now().min(chain_now()));
-        assert!(chain_now() >= wall);
     }
 }

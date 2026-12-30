@@ -24,11 +24,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
-use crate::winpipe::{OwnedReadHalf, OwnedWriteHalf};
+use crate::winpipe::OwnedReadHalf;
 use alloy_primitives::{Address, B256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(unix)]
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zkminer_witness::envelope::MethodSet;
@@ -437,8 +437,14 @@ async fn closed_or_pipelined(rd: &OwnedReadHalf) -> bool {
     }
 }
 
-/// Writes one result frame. A spooled body is read back on the blocking pool, a chunk at a time.
-async fn write_result(wr: &mut OwnedWriteHalf, o: &Outcome) -> io::Result<()> {
+/// Writes one result frame. A spooled body is read back on the blocking pool, a chunk at a time;
+/// one in memory is written in pieces of the same size. On Windows one write of a whole body is
+/// taken at once into the pipe driver's own buffer whether or not the builder reads (the job pipe
+/// queues it as one overlapped write and says it was written): the result then counted as taken,
+/// its byte permit went, and up to `maxResponseBytes` per hostile builder stayed held outside
+/// every budget. In pieces, the next one waits for the last to be read, and the caller's
+/// `partial_frame_secs` deadline closes the pipe of a builder that stops reading.
+async fn write_result<W: AsyncWrite + Unpin>(wr: &mut W, o: &Outcome) -> io::Result<()> {
     let body_len = match &o.body {
         Body::Empty => 0,
         Body::Bytes(b) => b.len() as u64,
@@ -452,7 +458,11 @@ async fn write_result(wr: &mut OwnedWriteHalf, o: &Outcome) -> io::Result<()> {
     wr.write_all(&head).await?;
     match &o.body {
         Body::Empty => {}
-        Body::Bytes(b) => wr.write_all(b).await?,
+        Body::Bytes(b) => {
+            for piece in b.chunks(SPOOL_READ_CHUNK) {
+                wr.write_all(piece).await?;
+            }
+        }
         Body::Spool(f) => {
             let mut off = 0u64;
             while off < body_len {
@@ -607,4 +617,70 @@ async fn serve_fetch(b: &Arc<Broker>, job: &Arc<Job>, payload: &[u8]) -> Outcome
                 Failure::Own
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// A writer that takes its first `room` writes whole, whatever their size (as Windows' pipe
+    /// driver takes one queued write of any length), and then none: a reader that stopped.
+    struct Stalls {
+        room: usize,
+        writes: Vec<usize>,
+    }
+
+    impl AsyncWrite for Stalls {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.writes.len() >= self.room {
+                return Poll::Pending;
+            }
+            self.writes.push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A result held in memory goes out in pieces: when the builder stops reading, the write of the
+    /// next piece waits (so the caller's deadline ends the job and its permit lives until then).
+    /// Written whole, it was taken at once and counted as read.
+    #[tokio::test]
+    async fn a_result_in_memory_is_written_in_pieces() {
+        let o = Outcome {
+            status: FetchStatus::Ok,
+            body: Body::Bytes(vec![7; 1 << 20]),
+            failure: None,
+            _permit: None,
+        };
+        let mut stalled = Stalls {
+            room: 2,
+            writes: Vec::new(),
+        };
+        let wrote = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            write_result(&mut stalled, &o),
+        )
+        .await;
+        assert!(wrote.is_err(), "the write ended though nothing read it");
+        assert_eq!(stalled.writes, [FRAME_HEADER_BYTES + 1, SPOOL_READ_CHUNK]);
+        // Read as it comes: all of it, a piece at most a chunk.
+        let mut read = Stalls {
+            room: usize::MAX,
+            writes: Vec::new(),
+        };
+        write_result(&mut read, &o).await.unwrap();
+        assert!(read.writes[1..].iter().all(|&n| n <= SPOOL_READ_CHUNK));
+        assert_eq!(read.writes[1..].iter().sum::<usize>(), 1 << 20);
+    }
 }

@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use zkminer_witness_sandbox::{Cgroup, CgroupSpec};
+use zkminer_witness_sandbox::{Cgroup, CgroupSpec, SandboxError};
 
 /// The prefix of the cgroups this module makes for workers below a delegated root.
 pub const WORKER_CGROUP_PREFIX: &str = "zkminer-worker-";
@@ -281,8 +281,16 @@ impl Prepared {
 }
 
 /// Before a worker is spawned: the reaper and the mount watch running (an error means no worker may
-/// start), and, below a delegated root, a cgroup of its own with `memory_max` as its ceiling.
+/// start), and, below a delegated root, a cgroup of its own with `memory_max` as its ceiling. No
+/// worker at all while a secret of the miner lies where a worker's confinement lets it read (the
+/// miner's start-up check, `PAGE: SECRETS-IN-WORKER-REACH`): every worker runs guests. That
+/// refusal is a decline (`WORKER_DECLINED`): it holds for the run, so a slot it refuses is no
+/// healthy one to respawn, and a lock held for its backend waits for its release point
+/// (`BACKEND-UNAVAILABLE`) instead of spending its attempts on spawns that cannot succeed.
 pub(crate) fn prepare(memory_max: Option<u64>) -> Result<Option<Prepared>, String> {
+    if let Some(why) = zkminer_witness_sandbox::confine::guest_workers_refused() {
+        return Err(refused_text(&why));
+    }
     ensure_reaper()?;
     start_mount_watch()?;
     let Some(root) = delegated_root() else {
@@ -305,6 +313,14 @@ pub(crate) fn prepare(memory_max: Option<u64>) -> Result<Option<Prepared>, Strin
         .map_err(|e| format!("the worker's cgroup below {}: {e}", root.display()))?;
     let procs = zkminer_witness_sandbox::cgroup_procs_fd(&cgroup).map_err(|e| e.to_string())?;
     Ok(Some(Prepared { cgroup, procs }))
+}
+
+/// The spawn error for workers the miner refuses (`refuse_guest_workers`): a decline.
+fn refused_text(why: &str) -> String {
+    format!(
+        "{} no worker that runs guests is started: {why}",
+        zkminer_prover_protocol::types::WORKER_DECLINED
+    )
 }
 
 /// After the spawn: the worker in its own cgroup, made by [`prepare`].
@@ -418,6 +434,16 @@ pub(crate) fn end(pid: u32) {
     }
 }
 
+/// Kills everything in live worker `pid`'s cgroup, if it has one (`cgroup.kill`, which reaches every
+/// process in it whatever its process group), and leaves it registered: for a worker ended from
+/// outside its handle (`crate::stop::end`, which holds the pid unreaped meanwhile). Its handle
+/// then reaps it, which ends the registration ([`end`]).
+pub(crate) fn kill_cgroup(pid: u32) {
+    if let Some(dir) = lock(&LIVE).get(&pid).and_then(|l| l.dir.as_ref()) {
+        let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+    }
+}
+
 /// Kills every live worker: its cgroup, else its process group (or itself). Their handles see the
 /// death and respawn them.
 fn kill_all() -> usize {
@@ -506,6 +532,33 @@ fn send(reaper: &mut Option<Reaper>, line: &str) -> Result<(), String> {
     restart(reaper)
 }
 
+/// The reason the mount watch last paged ([`mount_page`]), empty once the mounts are local again.
+static MOUNT_PAGED: Mutex<String> = Mutex::new(String::new());
+
+/// Why the mount watch ends the workers, for its page: the mounts that are not local, each named
+/// by its mount point, type and source, or that the table could not be read.
+fn mount_refusal(e: &SandboxError) -> String {
+    match e {
+        SandboxError::NotLocal(mounts) => format!(
+            "a filesystem the workers could reach is not local: {mounts}. A lookup there would \
+             reach another host or a user-space daemon, which a worker that runs guests must not. \
+             Unmount it, or run the miner where it is not mounted (as another user, for a FUSE \
+             mount without allow_other; in a container or a mount namespace that leaves it out)"
+        ),
+        e => format!(
+            "the mount table could not be read, so what the workers could reach is not known ({e})"
+        ),
+    }
+}
+
+/// The mount watch's page: `why` ([`mount_refusal`]) and what it cost.
+fn mount_page(why: &str, killed: usize) -> String {
+    format!(
+        "PAGE: MOUNT-NOT-LOCAL {why}. Killed {killed} worker(s); none runs a guest until then, \
+         and the miner looks again at every change of the mount table"
+    )
+}
+
 /// The miner's own mount watch (see the module docs), started once.
 fn start_mount_watch() -> Result<(), String> {
     static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
@@ -545,17 +598,24 @@ fn start_mount_watch() -> Result<(), String> {
                     sink.clear();
                     let reread = table.rewind().and_then(|()| table.read_to_end(&mut sink));
                     let verdict = match reread {
-                        Err(e) => Err(format!("reading the mount table: {e}")),
-                        Ok(_) => zkminer_witness_sandbox::localfs::check_mount_table()
-                            .map(|_| ())
-                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(SandboxError::Io(e)),
+                        Ok(_) => zkminer_witness_sandbox::localfs::check_mount_table().map(|_| ()),
                     };
-                    if let Err(e) = verdict {
-                        let n = kill_all();
-                        tracing::error!(
-                            "a filesystem the workers could reach is not local ({e}): killed \
-                             {n} worker(s); no guest runs until it is unmounted"
-                        );
+                    let mut paged = lock(&MOUNT_PAGED);
+                    match verdict {
+                        Ok(()) => paged.clear(),
+                        Err(e) => {
+                            let n = kill_all();
+                            let why = mount_refusal(&e);
+                            // A page for each reason, and whenever it cost a worker: on a busy
+                            // host the table changes often, and every change is judged again.
+                            if n > 0 || why != *paged {
+                                tracing::error!("{}", mount_page(&why, n));
+                                *paged = why;
+                            } else {
+                                tracing::debug!("the mount table changed; still: {why}");
+                            }
+                        }
                     }
                 })
                 .map(|_| ())
@@ -567,6 +627,21 @@ fn start_mount_watch() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The miner's own refusal of guest workers is a decline, which the dispatcher reads from the
+    /// spawn error's text: a slot it refuses is never a healthy one, and a held lock waits.
+    #[test]
+    fn a_refused_guest_worker_is_a_decline() {
+        let text = refused_text("the key file is within a worker's reach");
+        assert!(
+            text.starts_with(zkminer_prover_protocol::types::WORKER_DECLINED),
+            "{text}"
+        );
+        assert!(
+            text.contains("the key file is within a worker's reach"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn the_user_bus_is_found_where_busctl_looks() {
@@ -658,6 +733,32 @@ mod tests {
         );
         let _ = removed.kill();
         let _ = removed.wait();
+    }
+
+    /// The page names the mount that is why the workers were ended, and says what to do.
+    #[test]
+    fn the_mount_page_names_the_mount() {
+        let e = SandboxError::NotLocal(
+            "/home/eve/\\xff (fuse.sshfs from h:/): a FUSE filesystem, served by a user-space \
+             daemon"
+                .into(),
+        );
+        let page = mount_page(&mount_refusal(&e), 3);
+        assert!(page.starts_with("PAGE: MOUNT-NOT-LOCAL "), "{page}");
+        for part in [
+            "/home/eve/\\xff (fuse.sshfs from h:/)",
+            "Unmount it",
+            "Killed 3 worker(s)",
+        ] {
+            assert!(page.contains(part), "{part}: {page}");
+        }
+        let unread = SandboxError::Io(std::io::Error::other("gone"));
+        let unread = mount_page(&mount_refusal(&unread), 0);
+        assert!(
+            unread.contains("could not be read") && unread.contains("gone"),
+            "{unread}"
+        );
+        assert!(!page.contains("  ") && !unread.contains("  "));
     }
 
     #[test]

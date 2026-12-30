@@ -138,6 +138,13 @@ pub enum SkipReason {
     /// (device, failure class) apart from the simulation verdicts, never against the caller's
     /// simulation record.
     PostLockFailure,
+    /// A reason this release does not know: read from a record a later release wrote, after the
+    /// operator went back to this one. The record still reads, so its verdict is kept (never
+    /// deleted as unreadable) and holds until it expires as the most cautious one does: final,
+    /// never the caller's. This release never judges a job with it. (Reasons must stay unit
+    /// variants for this to hold.)
+    #[serde(other)]
+    Unknown,
 }
 
 impl SkipReason {
@@ -198,6 +205,8 @@ impl SkipReason {
         use Retry::*;
         use SkipReason::*;
         let (retry, blames_caller) = match self {
+            // A later release's reason: what its record says holds, and blames nobody here.
+            Unknown => (Never, false),
             // The job itself is malformed or exceeds what it declared: permanent, the caller's.
             EnvelopeMalformed
             | EnvelopeOutOfRange
@@ -295,6 +304,12 @@ pub struct BuilderOutcome {
     /// The miner itself saw this job's W pipe or broker channel fail (its own side, not the
     /// module's): an `INTERNAL` exit is then the operator's, even after the marker.
     pub miner_side_failure: bool,
+    /// The miner's own reading of the host while it ran says the host ran out of commit, by the
+    /// prove path's rule (Windows: `zkminer_prover::memory::LowWater`; free commit at
+    /// `HOST_SHORT_LOW_WATER_BYTES` and, unless the runner said the system refused a growth, a
+    /// fall of `HOST_SHORT_FALL_BYTES` or a Windows out-of-memory status; never set elsewhere):
+    /// see [`host_memory_failure`].
+    pub host_memory_short: bool,
 }
 
 /// Classifies a builder run (plan §9.2, §16). `None` means success.
@@ -308,6 +323,9 @@ pub fn builder_verdict(o: &BuilderOutcome) -> Option<SkipReason> {
     }
     if o.exit == Some(exit::INTERNAL) && !o.module_started {
         return Some(RunnerInternal);
+    }
+    if host_memory_failure(o) {
+        return Some(ProveResources);
     }
     let deadline = o.wall_clock_hit || o.exit == Some(exit::WALL_CLOCK);
     if o.operator_failure || (deadline && o.fetch_in_flight_at_end && o.in_flight_operator_wait) {
@@ -323,6 +341,36 @@ pub fn builder_verdict(o: &BuilderOutcome) -> Option<SkipReason> {
         return Some(BuilderSourceLagging);
     }
     Some(own)
+}
+
+/// Whether a failed run's memory gave out for want of the HOST's commit rather than the builder's
+/// cap: the job's own cap was not hit (`oom_killed` reads that), it ended as a host shortage would
+/// (the runner's `HOST_MEMORY`: a growth the module's cap allowed and the system refused; or a death,
+/// as an allocation of the runner's own failing aborts it), and the miner's own reading of the host
+/// says so (`host_memory_short`, the prove path's rule). The host's then: looked at again later,
+/// never the caller's. A `MEMORY` exit never is: the module's own cap refused it, which a module
+/// reaches at will.
+pub fn host_memory_failure(o: &BuilderOutcome) -> bool {
+    o.host_memory_short
+        && !o.oom_killed
+        && !o.wall_clock_hit
+        && (o.exit == Some(exit::HOST_MEMORY) || o.exit.is_none())
+}
+
+/// Whether a sleep of the machine during a builder run can account for how it ended: what a builder
+/// makes of a fetch the sleep timed out, or of a channel it broke (a non-zero return, a trap, the
+/// runner's `INTERNAL` once the module started), and, where the runner's own deadline counts a sleep
+/// (`deadline_counts_sleep`: Windows, whose `Instant` does), its wall clock. Never fuel, memory, a
+/// crash, an invalid module, an unknown import or an oversized witness, which no sleep changes. The
+/// caller also requires that the run did not have its whole time awake.
+pub fn a_sleep_can_explain(o: &BuilderOutcome, deadline_counts_sleep: bool) -> bool {
+    if o.oom_killed {
+        return false;
+    }
+    let deadline = o.wall_clock_hit || o.exit == Some(exit::WALL_CLOCK);
+    (deadline && deadline_counts_sleep)
+        || matches!(o.exit, Some(exit::NONZERO_RETURN | exit::TRAP))
+        || (o.exit == Some(exit::INTERNAL) && o.module_started)
 }
 
 /// A failed builder run's own verdict, whatever its fetches met.
@@ -343,15 +391,25 @@ fn own_verdict(o: &BuilderOutcome) -> SkipReason {
         };
     }
     match o.exit {
+        // The pre-pass and the compile judge the module's own bytes before it starts (and a compile
+        // can run past the deadline): the module's, wherever they come.
         Some(exit::INVALID_MODULE) => BuilderInvalidModule,
         Some(exit::UNKNOWN_IMPORT) => BuilderUnknownImport,
+        Some(exit::WALL_CLOCK) => BuilderWallClock,
+        // Before the module started, no builder code ran: any other end there is the runner's.
+        _ if !o.module_started => RunnerInternal,
         Some(exit::FUEL) => BuilderFuelExhausted,
         Some(exit::MEMORY) => BuilderMemoryExhausted,
+        // The system refused a growth, though the miner saw no host shortage: not the module's.
+        Some(exit::HOST_MEMORY) => RunnerInternal,
         Some(exit::NONZERO_RETURN) => BuilderNonZeroReturn,
         Some(exit::WITNESS_TOO_LARGE) => BuilderWitnessTooLarge,
-        Some(exit::WALL_CLOCK) => BuilderWallClock,
-        // Includes INTERNAL once the module started.
-        _ => BuilderTrap,
+        // A trap; the runner's INTERNAL once the module started (the module's doing); a panic of
+        // the runner while it ran the module.
+        Some(exit::TRAP | exit::INTERNAL | exit::PANIC) => BuilderTrap,
+        // A code no runner of this protocol exits with (`ipc::RUNNER_PROTOCOL_VERSION`; one of
+        // another is not run here): the host's, never the requester's.
+        _ => RunnerInternal,
     }
 }
 
@@ -427,6 +485,51 @@ pub struct VerdictRecord {
 mod tests {
     use super::*;
     use SkipReason::*;
+
+    /// A record a later release wrote, with a reason this one does not know, still reads (the
+    /// reason as `Unknown`: final, nobody's), so going back to this release keeps its verdict, a
+    /// post-lock one ("never locked again") or a tally, instead of dropping it as unreadable.
+    #[test]
+    fn a_reason_of_a_later_release_still_reads() {
+        let rec = VerdictRecord {
+            job_id: B256::repeat_byte(1),
+            reason: PostLockFailure,
+            attempts: 2,
+            recorded_at: 3,
+            expires_at: u64::MAX,
+            wasmtime_version: None,
+            count_of: Some(PostLockFailure),
+            simulation_failures: 0,
+            backoff_verdicts: 0,
+        };
+        let later = serde_json::to_string(&rec)
+            .unwrap()
+            .replace("\"PostLockFailure\"", "\"SomeLaterReason\"");
+        let back: VerdictRecord = serde_json::from_str(&later).unwrap();
+        assert_eq!(
+            back,
+            VerdictRecord {
+                reason: Unknown,
+                count_of: Some(Unknown),
+                ..rec
+            }
+        );
+        assert_eq!(
+            Unknown.verdict(),
+            Verdict {
+                retry: Retry::Never,
+                blames_caller: false
+            }
+        );
+        assert!(
+            !SkipReason::ALL.contains(&Unknown),
+            "never a judgement here"
+        );
+        // A known reason reads as itself.
+        let same: VerdictRecord =
+            serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        assert_eq!(same, rec);
+    }
 
     #[test]
     fn table_matches_section_16() {
@@ -517,6 +620,7 @@ mod tests {
                 module_started: true,
                 signal: None,
                 miner_side_failure: false,
+                host_memory_short: false,
             }
         };
         assert_eq!(
@@ -560,8 +664,13 @@ mod tests {
             builder_verdict(&o(Some(exit::TRAP), false, false, false, false)),
             Some(BuilderTrap)
         );
+        // A code no runner of this protocol exits with: the host's, never a trap.
         assert_eq!(
             builder_verdict(&o(Some(-5), false, false, false, false)),
+            Some(RunnerInternal)
+        );
+        assert_eq!(
+            builder_verdict(&o(Some(exit::PANIC), false, false, false, false)),
             Some(BuilderTrap)
         );
         assert_eq!(
@@ -667,7 +776,7 @@ mod tests {
             ..base
         };
         assert_eq!(builder_verdict(&lagging), Some(BuilderSourceLagging));
-        for trap in [exit::TRAP, exit::INTERNAL, -5] {
+        for trap in [exit::TRAP, exit::INTERNAL, exit::PANIC] {
             assert_eq!(
                 builder_verdict(&BuilderOutcome {
                     exit: Some(trap),
@@ -760,6 +869,202 @@ mod tests {
         for (o, want) in cases {
             assert_eq!(builder_verdict(&o), Some(want), "{o:?}");
             assert!(want.verdict().blames_caller, "{want:?}");
+        }
+    }
+
+    /// Before the module started no builder code ran: only the pre-pass and the compile (an
+    /// invalid module, an unknown import, a compile past the deadline) end a run on the module's
+    /// account there; every other code, a trap or a panic among them, is the runner's and blames no
+    /// one.
+    #[test]
+    fn an_exit_before_the_module_started_is_the_runners_but_for_the_pre_pass() {
+        let before = |code| BuilderOutcome {
+            exit: Some(code),
+            ..Default::default()
+        };
+        for (code, want) in [
+            (exit::INVALID_MODULE, BuilderInvalidModule),
+            (exit::UNKNOWN_IMPORT, BuilderUnknownImport),
+            (exit::WALL_CLOCK, BuilderWallClock),
+        ] {
+            assert_eq!(builder_verdict(&before(code)), Some(want), "{code}");
+        }
+        for code in [
+            exit::TRAP,
+            exit::FUEL,
+            exit::MEMORY,
+            exit::NONZERO_RETURN,
+            exit::WITNESS_TOO_LARGE,
+            exit::INTERNAL,
+            exit::PANIC,
+            1,
+            99,
+            -5,
+        ] {
+            let v = builder_verdict(&before(code)).unwrap();
+            assert_eq!(v, RunnerInternal, "{code}");
+            assert!(!v.verdict().blames_caller);
+        }
+    }
+
+    /// Once the module started, a code no runner of this protocol exits with (a later runner's, a
+    /// process another program ended) is the host's, never the requester's; this protocol's own
+    /// codes keep their verdicts.
+    #[test]
+    fn an_exit_code_this_protocol_never_gives_is_the_hosts() {
+        let after = |code| BuilderOutcome {
+            exit: Some(code),
+            module_started: true,
+            ..Default::default()
+        };
+        for code in [1, 2, 3, 19, 21, 99, 255, -5] {
+            let v = builder_verdict(&after(code)).unwrap();
+            assert_eq!(v, RunnerInternal, "{code}");
+            assert!(!v.verdict().blames_caller, "{code}");
+        }
+        for (code, want) in [
+            (exit::TRAP, BuilderTrap),
+            (exit::INTERNAL, BuilderTrap),
+            (exit::PANIC, BuilderTrap),
+            (exit::FUEL, BuilderFuelExhausted),
+            (exit::MEMORY, BuilderMemoryExhausted),
+            (exit::NONZERO_RETURN, BuilderNonZeroReturn),
+            (exit::WITNESS_TOO_LARGE, BuilderWitnessTooLarge),
+            (exit::WALL_CLOCK, BuilderWallClock),
+            (exit::INVALID_MODULE, BuilderInvalidModule),
+            (exit::UNKNOWN_IMPORT, BuilderUnknownImport),
+        ] {
+            assert_eq!(builder_verdict(&after(code)), Some(want), "{code}");
+        }
+    }
+
+    /// A growth the system refused (HOST_MEMORY), or a death, while the miner's reading says the
+    /// host ran out of commit is the host's (set aside, never the caller's). MEMORY is the module's
+    /// own cap, reached at will: the builder's whatever the host. The job's cap hit, or a refusal
+    /// the miner saw no shortage for, is judged as below.
+    #[test]
+    fn a_memory_failure_while_the_host_is_out_of_commit_is_the_hosts() {
+        let short = BuilderOutcome {
+            exit: Some(exit::HOST_MEMORY),
+            module_started: true,
+            host_memory_short: true,
+            ..Default::default()
+        };
+        assert_eq!(builder_verdict(&short), Some(ProveResources));
+        assert!(!ProveResources.verdict().blames_caller);
+        let died = BuilderOutcome {
+            exit: None,
+            signal: Some(0xC000_0409u32 as i32),
+            ..short
+        };
+        assert_eq!(builder_verdict(&died), Some(ProveResources));
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                module_started: false,
+                ..died
+            }),
+            Some(ProveResources)
+        );
+        // The module's own cap, however short the host: the builder's (review F1).
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                exit: Some(exit::MEMORY),
+                ..short
+            }),
+            Some(BuilderMemoryExhausted)
+        );
+        // The job's cap: the builder's.
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                oom_killed: true,
+                ..short
+            }),
+            Some(BuilderMemoryExhausted)
+        );
+        // The system refused, the miner saw no shortage: not blamed, not set aside for good.
+        let v = builder_verdict(&BuilderOutcome {
+            host_memory_short: false,
+            ..short
+        })
+        .unwrap();
+        assert_eq!(v, RunnerInternal);
+        assert!(!v.verdict().blames_caller);
+        // No memory failure: as before.
+        for (code, want) in [
+            (exit::TRAP, BuilderTrap),
+            (exit::FUEL, BuilderFuelExhausted),
+            (exit::NONZERO_RETURN, BuilderNonZeroReturn),
+        ] {
+            assert_eq!(
+                builder_verdict(&BuilderOutcome {
+                    exit: Some(code),
+                    ..short
+                }),
+                Some(want),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                exit: None,
+                wall_clock_hit: true,
+                ..short
+            }),
+            Some(BuilderWallClock)
+        );
+    }
+
+    /// What a sleep can account for: a builder's answer to a fetch it timed out or a channel it
+    /// broke (a non-zero return, a trap, INTERNAL once the module started), and the wall clock only
+    /// where the runner's deadline counts a sleep. Never an exhaustion, a crash or the module's
+    /// bytes.
+    #[test]
+    fn a_sleep_accounts_for_fetches_and_the_clock_but_no_exhaustion() {
+        let after = |code: Option<i32>| BuilderOutcome {
+            exit: code,
+            module_started: true,
+            ..Default::default()
+        };
+        for windows in [true, false] {
+            for code in [exit::NONZERO_RETURN, exit::TRAP, exit::INTERNAL] {
+                assert!(a_sleep_can_explain(&after(Some(code)), windows), "{code}");
+            }
+            for code in [
+                exit::FUEL,
+                exit::MEMORY,
+                exit::INVALID_MODULE,
+                exit::UNKNOWN_IMPORT,
+                exit::WITNESS_TOO_LARGE,
+                exit::OK,
+            ] {
+                assert!(!a_sleep_can_explain(&after(Some(code)), windows), "{code}");
+            }
+            let crash = BuilderOutcome {
+                signal: Some(11),
+                ..after(None)
+            };
+            assert!(!a_sleep_can_explain(&crash, windows));
+            assert!(!a_sleep_can_explain(
+                &BuilderOutcome {
+                    module_started: false,
+                    ..after(Some(exit::INTERNAL))
+                },
+                windows
+            ));
+            assert!(!a_sleep_can_explain(
+                &BuilderOutcome {
+                    oom_killed: true,
+                    ..after(Some(exit::TRAP))
+                },
+                windows
+            ));
+            let clock = after(Some(exit::WALL_CLOCK));
+            let outer = BuilderOutcome {
+                wall_clock_hit: true,
+                ..after(None)
+            };
+            assert_eq!(a_sleep_can_explain(&clock, windows), windows);
+            assert_eq!(a_sleep_can_explain(&outer, windows), windows);
         }
     }
 

@@ -3,10 +3,12 @@
 //! The server runs requester guests (every SP1 proof executes its guest there), so it is confined
 //! like the workers ([`crate::confine`]): Landlock, and seccomp without network. It cannot simply
 //! take [`Sockets::None`], though: it has to create its listening socket (and the CUDA driver one of
-//! its own) after it starts, and the path of that socket, under `/tmp`, is fixed by the SDK. Landlock
-//! cannot tell its own socket file from any other below `/tmp`, so a server allowed to `bind` for
-//! its whole life could put a listener of its own where another program of the user expects one (a
-//! terminal multiplexer's, say) and talk to whoever connects.
+//! its own) after it starts. Its worker keeps that socket in a private directory, the only place
+//! where the server's Landlock rules let it create a socket file (it was `/tmp`, where Landlock
+//! could not tell the server's own socket file from any other). A name that is no file is not
+//! Landlock's to refuse, though, so a server allowed to `bind` for its whole life could still put
+//! a listener of its own where another program of the user expects one and talk to whoever
+//! connects.
 //!
 //! So the server's socket calls go to a supervisor: this process, which starts it and stays its
 //! parent. Its filter ([`Sockets::Supervised`]) refuses `connect` and every socket but a Unix stream

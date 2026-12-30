@@ -38,24 +38,34 @@ pub struct PqConfig {
     pub pq_uploader_keys: Option<u32>,
     /// The tip a session transaction starts at (wei). The plan's mainnet start is 10^5; the default
     /// here is 10^8 (0.1 gwei), the lowest tip the Hemi testnet's public RPC accepts. At least 1.
+    /// Never above `[chain] fee_ceiling_gwei`, the most tip any transaction of the key carries: a
+    /// larger value is held to it (said at start), and hash jobs are priced at the tip used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_upload_tip_wei: Option<u64>,
     /// The fixed rung a session transaction moves to on its first escalation trigger, before the
-    /// 12.5% replacements (wei; default the plan's 10^7). Never below `pq_upload_tip_wei`.
+    /// 12.5% replacements (wei; default the plan's 10^7). Never below `pq_upload_tip_wei`, and,
+    /// like it, never above the fee ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_upload_fixed_tip_wei: Option<u64>,
     /// The least an uploader key is topped up at (wei). The floor in force is the larger of this
     /// and twice a worst-case session's cost at the live fees (App. E.2). Default 0.003 ETH.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_uploader_floor_wei: Option<u64>,
-    /// What the staked key tops an uploader key up to (wei): the most it funds one with (unless
-    /// twice a worst-case session costs more). Default 0.01 ETH.
+    /// What the staked key tops an uploader key up to (wei), or twice a worst-case session's cost
+    /// where that is more. Nothing sweeps that ETH back, so two bounds follow from this figure
+    /// (the larger of it and `pq_uploader_floor_wei`), whatever fees and balances the RPC reports:
+    /// one transfer never brings a key above 4 times it, and a key is sent at most 24 times it in
+    /// any 24 hours. The staked key also keeps the gas the fulfils of its held locks need. The
+    /// miner pages when one of these stops a top-up (`PQ-TOPUP-LIMIT`, `PQ-TOPUP-CAPPED`,
+    /// `PQ-TOPUP-RESERVE`, `PQ-TOPUP-UNSEEN`); raise this to raise both bounds. Default 0.01 ETH.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_uploader_top_up_wei: Option<u64>,
     /// Seconds before the deadline exit's point the withheld final chunk needs to go out at all
     /// (App. E.2 *Final chunk*). Default: max(10 blocks, 2 × the p95 inclusion latency of the last
     /// 20 session transactions) + the 120-s fulfil ladder, i.e. 240 s while transactions land in a
-    /// few blocks. Never below 2 blocks + the ladder (144 s).
+    /// few blocks. Never below 2 blocks + the ladder (144 s), at most [`MAX_FINAL_CHUNK_MARGIN_SECS`]
+    /// (a larger value is held to it, said at start);
+    /// the claim gate leaves the time above the default in each hash job's window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_final_chunk_margin_secs: Option<u64>,
 }
@@ -64,8 +74,12 @@ pub const DEFAULT_PQ_GAS_HEADROOM: f64 = 3.0;
 pub const DEFAULT_PQ_L1_FEE_HEADROOM: f64 = 3.0;
 pub const DEFAULT_PQ_CLAIM_HOLD_BYTES: u64 = 1_500_000;
 pub const DEFAULT_PQ_FULFIL_DA_CAP_BYTES: u64 = 7_113;
-/// 0.1 gwei.
-pub const DEFAULT_PQ_UPLOAD_TIP_WEI: u64 = 100_000_000;
+/// The lowest priority fee the Hemi testnet's public RPC (chain 743111) accepts, 0.1 gwei: below it
+/// a transaction is refused as underpriced. The figure the uploader's default tip was set to; the
+/// plan's mainnet start is lower (10^5 wei).
+pub const TESTNET_RPC_MIN_TIP_WEI: u64 = 100_000_000;
+/// A session transaction's starting tip: [`TESTNET_RPC_MIN_TIP_WEI`].
+pub const DEFAULT_PQ_UPLOAD_TIP_WEI: u64 = TESTNET_RPC_MIN_TIP_WEI;
 /// The plan's fixed rung, 0.01 gwei (zkminer-chain's `MIN_PRIORITY_FEE_WEI`).
 pub const DEFAULT_PQ_UPLOAD_FIXED_TIP_WEI: u64 = 10_000_000;
 /// 0.003 ETH: two worst-case sessions' gas limits at a 0.1-gwei tip.
@@ -74,6 +88,10 @@ pub const DEFAULT_PQ_UPLOADER_FLOOR_WEI: u64 = 3_000_000_000_000_000;
 pub const DEFAULT_PQ_UPLOADER_TOP_UP_WEI: u64 = 10_000_000_000_000_000;
 /// The most uploader keys a miner derives.
 pub const MAX_PQ_UPLOADER_KEYS: u32 = 64;
+
+/// The most `pq_final_chunk_margin_secs` may be: 15 minutes, above the most the default reaches
+/// (2 x a 300 s p95 latency + the 120 s ladder = 720 s).
+pub const MAX_FINAL_CHUNK_MARGIN_SECS: u64 = 900;
 
 impl PqConfig {
     pub fn gas_headroom(&self) -> f64 {
@@ -125,8 +143,25 @@ impl PqConfig {
     }
 
     /// The configured final-chunk margin, 0 for the plan's rule.
+    /// The final chunk's margin as used: at most [`MAX_FINAL_CHUNK_MARGIN_SECS`] (a larger value is
+    /// held to it, and said at start: [`Self::final_chunk_margin_warning`]; it never stops a start,
+    /// which would leave held locks undriven).
     pub fn final_chunk_margin_secs(&self) -> u64 {
-        self.pq_final_chunk_margin_secs.unwrap_or(0)
+        self.pq_final_chunk_margin_secs
+            .unwrap_or(0)
+            .min(MAX_FINAL_CHUNK_MARGIN_SECS)
+    }
+
+    /// What the start says of a `pq_final_chunk_margin_secs` above [`MAX_FINAL_CHUNK_MARGIN_SECS`].
+    pub fn final_chunk_margin_warning(&self) -> Option<String> {
+        let m = self.pq_final_chunk_margin_secs?;
+        (m > MAX_FINAL_CHUNK_MARGIN_SECS).then(|| {
+            format!(
+                "[prover] pq_final_chunk_margin_secs = {m} is above the most it may be \
+                 ({MAX_FINAL_CHUNK_MARGIN_SECS}): {MAX_FINAL_CHUNK_MARGIN_SECS} is used. Lower it, or \
+                 omit it for the default (240 s while transactions land in a few blocks)"
+            )
+        })
     }
 
     /// Refuse values out of their ranges (see each key).
@@ -177,6 +212,27 @@ impl PqConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The final chunk's margin is at most 15 minutes: a larger one turned the hash jobs the gate
+    /// claimed into deadline exits after their sessions were paid. One left in an older config is
+    /// held to it, never a refused start (held locks would go undriven).
+    #[test]
+    fn the_final_chunk_margin_is_bounded() {
+        let with = |m| PqConfig {
+            pq_final_chunk_margin_secs: Some(m),
+            ..PqConfig::default()
+        };
+        assert!(with(MAX_FINAL_CHUNK_MARGIN_SECS).validate().is_ok());
+        assert!(with(MAX_FINAL_CHUNK_MARGIN_SECS)
+            .final_chunk_margin_warning()
+            .is_none());
+        // Above it the start is not refused: the value is held to the bound and said.
+        let old = with(1_800);
+        assert!(old.validate().is_ok());
+        assert_eq!(old.final_chunk_margin_secs(), MAX_FINAL_CHUNK_MARGIN_SECS);
+        let w = old.final_chunk_margin_warning().unwrap();
+        assert!(w.contains("1800") && w.contains("900 is used"), "{w}");
+    }
 
     #[test]
     fn the_key_count_defaults_to_one_per_card_plus_one() {

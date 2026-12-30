@@ -41,11 +41,23 @@
 //! [`UnavailableKind::BadLayout`], the scan reports it as an anomaly), so nothing outside the root
 //! is ever read, changed or deleted.
 //!
+//! Nor is a tree walked beyond what the store makes: a walk that meets a directory nested more than
+//! eight deep (the store's own tree is five), an entry name longer than any the store makes (192),
+//! or an open, scan or removal that would read more entries than about three times the inode
+//! quota (or than what the store held when its caller last had it open, [`Store::open_holding`],
+//! where that is more), stops with [`UnavailableKind::BadLayout`] before reading it. The walks keep
+//! a list of the directories they are in, never recursion. Only another writer makes such a tree
+//! (a store whose root other accounts can write); walked whole, it could take the stack, the
+//! memory, or the store's lock for as long as it liked.
+//!
 //! On Windows the same layout and guarantees hold on NTFS or ReFS (local volumes only): every
 //! component is opened with `NtCreateFile` relative to its parent's handle and never through a
-//! symlink, junction or other reparse point; `.lock` is held with `LockFileEx`; renames never
-//! replace unless asked; files and directories are flushed with `FlushFileBuffers` where Linux
-//! fsyncs; mode 0444 is the read-only attribute and ACLs are inherited from the root;
+//! symlink, junction or other reparse point (a file Windows itself keeps WOF-compressed or
+//! deduplicated is still the file: it is read through its filter and verified as usual, and is
+//! unavailable, never corrupt, where no filter can serve it); `.lock` is held with `LockFileEx`;
+//! renames never replace unless asked; files and directories are flushed with `FlushFileBuffers`
+//! where Linux fsyncs; mode 0444 is the read-only attribute and ACLs are inherited from the root
+//! (which the miner makes, and checks to be, its account's alone);
 //! `require_dedicated_mount` means the root is its volume's root directory. The mapping and the
 //! remaining differences are documented in `fsutil/win.rs`.
 //!
@@ -76,16 +88,25 @@
 //!   verified reads of a version a readable pin names (or the last readable pin of a key whose
 //!   re-pin failed) ([`Store::read`], [`Store::open_w`],
 //!   [`Store::w_path`], [`Store::verify`]) and of a bundle's ELF ([`Store::open_bundle_elf`]),
-//!   which re-check every byte they return, so a held lock is still proven. A publish whose final fsync fails is renamed back
-//!   into `tmp/` and never indexed; a pin whose write fails leaves its key's pin unknown, protecting
-//!   every version of the key, while the pin it had stays readable.
+//!   which re-check every byte they return, so a held lock is still proven; and a post-lock
+//!   failure's verdicts, still written (best effort) and read ([`Store::put_verdict`],
+//!   [`Store::verdict`]), so the restart that clears the poison does not lock their job again. A
+//!   publish whose final fsync fails is renamed back into `tmp/` and never indexed; a pin whose
+//!   write fails leaves its key's pin unknown, protecting every version of the key, while the pin
+//!   it had stays readable.
 //!
 //! # Admission
 //!
 //! Quotas cover bytes and inodes of everything under the root, unpinned versions included: they
 //! are a cache, evicted lowest-value-first, but only when asked. Call [`Store::evict_to`] before
 //! [`Store::begin_bundle`], or use [`Store::begin_bundle_evicting`]. The free-space floor also
-//! counts bytes admitted to concurrent writers but not yet written.
+//! counts bytes admitted to concurrent writers but not yet written. What protects a held lock's
+//! stake (a pin, a post-lock failure's verdicts, a held lock's re-version by
+//! [`Store::begin_version_from`]) is never refused for the quota or the floor: only a full
+//! filesystem refuses it. Eviction frees inodes as well as bytes, so a store over a lowered
+//! `quota_inodes` (opened with [`Store::open_holding`]) comes back under it. Each caller's cached
+//! versions also stay within its share ([`Store::set_per_caller_bytes`]): a version that would pass
+//! it evicts that caller's own first ([`Store::begin_caller_bundle`], [`BundleWriter::finish`]).
 //!
 //! # Concurrency
 //!

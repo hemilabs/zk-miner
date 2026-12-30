@@ -554,7 +554,7 @@ pub type ChannelEnd = std::os::windows::io::OwnedHandle;
 #[cfg(windows)]
 pub async fn connector_end(config: &BrokerConfig, hooks: &Hooks) -> ChannelEnd {
     let connector = test_connector(config, hooks).await;
-    let (conn_miner, conn_broker) = crate::winpipe::pair().expect("pipe pair");
+    let (conn_miner, conn_broker) = crate::winpipe::connector_pair().expect("pipe pair");
     tokio::spawn(connector.serve(
         conn_miner,
         crate::fdpass::BrokerPeer::current().expect("this process"),
@@ -575,7 +575,7 @@ pub async fn spawn_broker_with_connector(
 ) {
     let peer = crate::fdpass::BrokerPeer::current().expect("this process");
     let connector = test_connector(&config, &hooks).await;
-    let (conn_miner, conn_broker) = crate::winpipe::pair().expect("pipe pair");
+    let (conn_miner, conn_broker) = crate::winpipe::connector_pair().expect("pipe pair");
     let session = tokio::spawn(connector.clone().serve(conn_miner, peer.clone()));
     let (miner, broker) = crate::winpipe::pair().expect("pipe pair");
     let task = tokio::spawn(crate::serve_with(config, broker, conn_broker, hooks));
@@ -709,12 +709,21 @@ pub fn config_text(dir: &std::path::Path, extra: &str) -> String {
     )
 }
 
-/// `p` for a TOML basic string (`"…"`): as displayed; on Windows with its backslashes escaped.
+/// `p` for a TOML basic string (`"…"`): as displayed, with backslashes, quotes and control
+/// characters escaped.
 pub fn toml_path(p: &std::path::Path) -> String {
-    #[cfg(windows)]
-    return p.display().to_string().replace('\\', "\\\\");
-    #[cfg(unix)]
-    return p.display().to_string();
+    let mut out = String::new();
+    for c in p.display().to_string().chars() {
+        match c {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -863,4 +872,17 @@ fn dns_answer(q: &[u8], table: &std::collections::HashMap<String, Vec<IpAddr>>) 
         }
     }
     Some(a)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A path with a backslash, a quote or a control character reads back as itself.
+    #[test]
+    fn toml_path_reads_back() {
+        for p in ["C:\\a\\b", "/tmp/x\"y", "/tmp/tab\tnl\n\u{7f}"] {
+            let text = format!("p = \"{}\"", super::toml_path(std::path::Path::new(p)));
+            let v: toml::Table = toml::from_str(&text).unwrap();
+            assert_eq!(v["p"].as_str(), Some(p), "{text}");
+        }
+    }
 }

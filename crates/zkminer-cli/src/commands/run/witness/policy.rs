@@ -218,6 +218,70 @@ pub(crate) fn carry(
     }
 }
 
+/// How long a witness job is set aside after a refusal for a condition that passes on its own
+/// ([`passes_on_its_own`]): the inline path's set-aside for a job it cannot claim now.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) const PASSING_SET_ASIDE_SECS: u64 = 600;
+
+/// Whether a refusal of `reason` by a gate before the claim that judged no run of the job's builder
+/// or guest (the descriptor read, the chain gates, the claim gate) is for a condition that passes
+/// on its own and costs a few reads to look at again: host RAM or commit in use, a price still
+/// rising, fees, free stake our own locks hold, an endpoint, the DA backlog, the retention store's
+/// room, an internal error. Such a refusal sets the job aside ([`passing_plan`]) rather than
+/// spending an attempt: after eight looks in about an hour it was final for 8 days, longer than any
+/// job lives, whatever the condition did meanwhile.
+///
+/// Named one by one, not every backoff reason: an ELF that could not be fetched
+/// (`ElfUnavailable`, refused at the static gates too) keeps its backoff and its end, since each
+/// look downloads it again, outside the day's fetch allowances (a requester whose ELF source keeps
+/// failing would have had it downloaded every ten minutes for the life of the job).
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn passes_on_its_own(reason: SkipReason) -> bool {
+    matches!(
+        reason,
+        SkipReason::ProveResources
+            | SkipReason::BelowReservation
+            | SkipReason::NotClaimable
+            | SkipReason::OperatorEndpoint
+            | SkipReason::FulfilDaTooLarge
+            | SkipReason::RetentionFull
+            | SkipReason::HostInternal
+    )
+}
+
+/// The verdict of a refusal that [`passes_on_its_own`]: no attempt, never final, looked at again
+/// in [`PASSING_SET_ASIDE_SECS`]; what the job's earlier verdicts counted (`stored`) carries on
+/// unchanged, as a deferral's does.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn passing_plan(
+    stored: Option<&zkminer_witness::verdict::VerdictRecord>,
+) -> (Carry, VerdictPlan) {
+    let carry = match stored {
+        Some(s) => Carry {
+            prior: s.attempts,
+            count_of: s
+                .count_of
+                .or((!counts_nothing(s.reason)).then_some(s.reason)),
+            simulation_failures: s.simulation_failures,
+            backoff_verdicts: s.backoff_verdicts,
+        },
+        None => Carry {
+            prior: 0,
+            count_of: None,
+            simulation_failures: 0,
+            backoff_verdicts: 0,
+        },
+    };
+    (
+        carry,
+        VerdictPlan {
+            attempts: carry.prior,
+            ttl_secs: PASSING_SET_ASIDE_SECS,
+            final_verdict: false,
+        },
+    )
+}
+
 /// [`verdict_plan`] on a [`Carry`]: also final once the job's failed simulations reach
 /// [`SIMULATION_FAILURE_LIMIT`].
 #[cfg(any(target_os = "linux", windows, test))]
@@ -884,6 +948,40 @@ pub(crate) fn caller_tally_key(caller: Address) -> B256 {
     )
 }
 
+/// A caller's post-lock failures that were this host's by the dispatcher's typing (or proofs the
+/// miner refused from its worker) are counted apart, and every this many of them is one of its
+/// post-lock failures: a worker a guest took over can make a failure read so, and with none
+/// counted a caller could have its locks released, at the release penalty, without limit.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) const HOST_FAILURES_PER_STRIKE: u8 = 2;
+
+/// The store key of a caller's tally of failures this host's by the dispatcher's typing
+/// ([`HOST_FAILURES_PER_STRIKE`]).
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn caller_outside_tally_key(caller: Address) -> B256 {
+    keccak256(
+        [
+            b"zkminer/witness/post-lock/caller-outside/v1".as_slice(),
+            caller.as_slice(),
+        ]
+        .concat(),
+    )
+}
+
+/// The store key marking that `job_id`'s witness lock was counted in the post-lock tallies: a lock
+/// counts once, however often it is driven again (its post-lock verdict lasts until the job is
+/// terminal, and no new lock of the job is taken, so one marker per job is one per lock).
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn post_lock_counted_key(job_id: B256) -> B256 {
+    keccak256(
+        [
+            b"zkminer/witness/post-lock/counted/v1".as_slice(),
+            job_id.as_slice(),
+        ]
+        .concat(),
+    )
+}
+
 /// The store key of one device's tally for one failure class. `device` is this host's own name for
 /// the card (its PCI bus id, or the slot), never anything a job supplies.
 #[cfg(any(target_os = "linux", windows, test))]
@@ -928,19 +1026,38 @@ pub(crate) fn device_tally_after(prior: u8, caller_counted: bool) -> u8 {
     }
 }
 
+/// What a new witness claim is planned and booked on (§16): `cards` less those whose slot (`slot`
+/// of it) is `quarantined` for witness proofs. A claim sized on a quarantined card, the only one
+/// fast enough for it, was claimed and booked there, its proof then refused there, and the lock
+/// released at a penalty nobody was counted for.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn claim_cards<T>(
+    cards: Vec<T>,
+    slot: impl Fn(&T) -> &str,
+    quarantined: &std::collections::HashSet<String>,
+) -> Vec<T> {
+    cards
+        .into_iter()
+        .filter(|c| !quarantined.contains(slot(c)))
+        .collect()
+}
+
 /// The cards (slot, its job po2) a held witness lock is proven on, each at its size
-/// ([`witness_prove_sizes`]): the cards not `quarantined` when any of them proves it, else every
-/// card. The quarantine applies to new locks only (§16): a lock held when its device was quarantined
-/// keeps proving there rather than wait out its window for a card it will never get.
+/// ([`witness_prove_sizes`]): the cards not `quarantined` that can finish it in the time left
+/// (`in_time`, by slot) when any of them proves it, else every card. The quarantine applies to new
+/// locks only (§16): a lock held when its device was quarantined keeps proving there rather than
+/// wait out its window for a card it will never get, or that cannot finish it: a healthy card too
+/// slow for the time left left the dispatcher no card at all, and the lock was released.
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn held_lock_prove_sizes(
     cards: &[(String, u8)],
     quarantined: &std::collections::HashSet<String>,
     executed: &[u32],
+    in_time: impl Fn(&str) -> bool,
 ) -> HashMap<String, u8> {
     let healthy: Vec<(String, u8)> = cards
         .iter()
-        .filter(|(s, _)| !quarantined.contains(s))
+        .filter(|(s, _)| !quarantined.contains(s) && in_time(s))
         .cloned()
         .collect();
     let sizes = witness_prove_sizes(&healthy, executed);
@@ -2202,18 +2319,19 @@ mod tests {
     /// prefers the cards not quarantined and keeps proving on a quarantined one otherwise.
     #[test]
     fn a_held_lock_keeps_proving_on_a_quarantined_card() {
+        let any = |_: &str| true;
         let one = vec![("gpu0".to_string(), 20u8)];
         let q: std::collections::HashSet<String> = ["gpu0".to_string()].into();
         assert_eq!(
-            held_lock_prove_sizes(&one, &q, &[20]).get("gpu0"),
+            held_lock_prove_sizes(&one, &q, &[20], any).get("gpu0"),
             Some(&20)
         );
         assert_eq!(
-            held_lock_prove_sizes(&one, &Default::default(), &[20]).get("gpu0"),
+            held_lock_prove_sizes(&one, &Default::default(), &[20], any).get("gpu0"),
             Some(&20)
         );
         let two = vec![("gpu0".to_string(), 20u8), ("gpu1".to_string(), 20u8)];
-        let sizes = held_lock_prove_sizes(&two, &q, &[20]);
+        let sizes = held_lock_prove_sizes(&two, &q, &[20], any);
         assert_eq!(
             sizes.keys().collect::<Vec<_>>(),
             vec!["gpu1"],
@@ -2222,15 +2340,126 @@ mod tests {
         // Only the quarantined card executes the bundle's po2 that fits: it proves there.
         let mixed = vec![("gpu0".to_string(), 20u8), ("gpu1".to_string(), 16u8)];
         assert_eq!(
-            held_lock_prove_sizes(&mixed, &q, &[20])
+            held_lock_prove_sizes(&mixed, &q, &[20], any)
                 .keys()
                 .collect::<Vec<_>>(),
             vec!["gpu0"]
         );
         assert!(
-            held_lock_prove_sizes(&mixed, &q, &[21]).is_empty(),
+            held_lock_prove_sizes(&mixed, &q, &[21], any).is_empty(),
             "never at an unexecuted size"
         );
+    }
+
+    /// The refusals before a claim that pass on their own are the backoff reasons; their plan
+    /// takes no attempt, is never final and carries the job's earlier counts on.
+    #[test]
+    fn a_passing_condition_takes_no_attempt_and_is_never_final() {
+        use SkipReason::*;
+        for r in [
+            ProveResources,
+            BelowReservation,
+            NotClaimable,
+            OperatorEndpoint,
+            FulfilDaTooLarge,
+            RetentionFull,
+            HostInternal,
+        ] {
+            assert!(passes_on_its_own(r), "{r:?}");
+            // A set-aside only ever replaces a backoff verdict.
+            assert!(matches!(r.verdict().retry, Retry::Backoff { .. }), "{r:?}");
+        }
+        // An ELF that could not be fetched is downloaded again at each look: it keeps its backoff
+        // and its end, as do the other backoff reasons the list does not name.
+        for r in [
+            ElfUnavailable,
+            VerifierSelectorMismatch,
+            ArtifactUnavailable,
+            BuilderSourceLagging,
+            RunnerCrashed,
+            GuestFailed,
+            NotAdmitted,
+            LimitsAboveHostMaxima,
+            JournalTooLarge,
+        ] {
+            assert!(!passes_on_its_own(r), "{r:?}");
+        }
+        let (carry, plan) = passing_plan(None);
+        assert_eq!(
+            plan,
+            VerdictPlan {
+                attempts: 0,
+                ttl_secs: PASSING_SET_ASIDE_SECS,
+                final_verdict: false
+            }
+        );
+        assert_eq!(carry.backoff_verdicts, 0);
+        let stored = zkminer_witness::verdict::VerdictRecord {
+            job_id: B256::ZERO,
+            reason: GuestFailed,
+            attempts: 1,
+            recorded_at: 0,
+            expires_at: 0,
+            wasmtime_version: None,
+            count_of: None,
+            simulation_failures: 1,
+            backoff_verdicts: 3,
+        };
+        let (carry, plan) = passing_plan(Some(&stored));
+        assert_eq!((plan.attempts, plan.final_verdict), (1, false));
+        assert_eq!(carry.count_of, Some(GuestFailed));
+        assert_eq!((carry.simulation_failures, carry.backoff_verdicts), (1, 3));
+    }
+
+    /// A job only the quarantined (fast) card can finish is not claimed: a new claim is planned on
+    /// the cards not quarantined, and the slow one cannot finish it (800 M cycles in an 1800 s
+    /// window: about 984 s on the fast card, 4060 s on the slow one, margin 1.5).
+    #[test]
+    fn a_job_only_a_quarantined_card_finishes_is_not_claimed() {
+        let card = |device: &str, cps: f64| CardPlan {
+            device: device.into(),
+            cps,
+            fixed_secs: 60,
+        };
+        let cards = vec![("fast", card("gpu0", 1.3e6)), ("slow", card("gpu1", 0.3e6))];
+        let q: std::collections::HashSet<String> = ["fast".to_string()].into();
+        let fits = |cards: Vec<(&str, CardPlan)>| {
+            let plans: Vec<CardPlan> = cards.into_iter().map(|(_, c)| c).collect();
+            eligible_cards(&plans, 1.5, 800_000_000, 0, 3600, |need| need <= 1800)
+                .into_iter()
+                .map(|c| c.device)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fits(cards.clone()), ["gpu0"], "the fast card alone fits it");
+        let claimable = claim_cards(cards, |(slot, _)| slot, &q);
+        assert_eq!(claimable.len(), 1);
+        assert!(
+            fits(claimable).is_empty(),
+            "no card a claim may take fits it"
+        );
+        assert_eq!(
+            claim_cards(vec!["fast".to_string(), "slow".to_string()], |s| s, &q),
+            ["slow"]
+        );
+    }
+
+    /// A held lock that only the quarantined (fast) card can finish in the time left is proven
+    /// there: preferring the healthy card, too slow for it, left the dispatcher (told to use only
+    /// the cards that finish in time) no card, and the lock was released after three attempts in
+    /// seconds, a release penalty nobody was counted for.
+    #[test]
+    fn a_held_lock_goes_to_the_quarantined_card_when_only_it_finishes_in_time() {
+        let cards = vec![("fast".to_string(), 20u8), ("slow".to_string(), 20u8)];
+        let q: std::collections::HashSet<String> = ["fast".to_string()].into();
+        let only_fast = |slot: &str| slot == "fast";
+        let sizes = held_lock_prove_sizes(&cards, &q, &[20], only_fast);
+        assert!(
+            sizes.keys().any(|s| only_fast(s)),
+            "the sizes given to the dispatcher meet the cards that finish in time: {sizes:?}"
+        );
+        // Both finish in time: the healthy one, as before.
+        let sizes = held_lock_prove_sizes(&cards, &q, &[20], |_| true);
+        assert_eq!(sizes.keys().collect::<Vec<_>>(), vec!["slow"]);
     }
 
     #[test]

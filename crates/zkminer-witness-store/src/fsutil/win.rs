@@ -7,12 +7,16 @@
 //!   one component, no separator, no `:` stream syntax) and with `FILE_OPEN_REPARSE_POINT`, so a
 //!   symlink, junction, mount point or any other reparse point is opened as itself, never
 //!   traversed; the opened object is then checked *through the handle* and refused when it carries
-//!   `FILE_ATTRIBUTE_REPARSE_POINT` (`ELOOP`, as `O_NOFOLLOW`). A component swapped for a junction
-//!   between two checks cannot redirect a walk: the walk never re-resolves a path. The root itself
-//!   is opened by path (`CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT`): as on Linux, the
-//!   components above the root are resolved by the system, the root itself must not be a reparse
-//!   point. A volume mounted on a folder is such a reparse point, so a store on a folder-mounted
-//!   volume is addressed by its drive letter or `\\?\Volume{GUID}\` path.
+//!   `FILE_ATTRIBUTE_REPARSE_POINT` (`ELOOP`, as `O_NOFOLLOW`). One exception, for files only: the
+//!   two reparse points Windows itself puts on an ordinary file to store it differently (WOF
+//!   compression, `IO_REPARSE_TAG_WOF`; data deduplication, `IO_REPARSE_TAG_DEDUP`) leave it a
+//!   regular file, read through its filter by a reopen of the same file id and verified like any
+//!   other (`stored_differently`). A component swapped for a junction between two checks cannot
+//!   redirect a walk: the walk never re-resolves a path. The root itself is opened by path
+//!   (`CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT`): as on Linux, the components above the
+//!   root are resolved by the system, the root itself must not be a reparse point. A volume mounted
+//!   on a folder is such a reparse point, so a store on a folder-mounted volume is addressed by its
+//!   drive letter or `\\?\Volume{GUID}\` path.
 //! - **Rename without replace** is `FileRenameInformationEx` without
 //!   `FILE_RENAME_REPLACE_IF_EXISTS`, relative to the destination directory's handle
 //!   (`STATUS_OBJECT_NAME_COLLISION` is `EEXIST`). Rename with replace adds
@@ -48,9 +52,13 @@
 //!   mandatory: nobody else can read or write `.lock` while it is held (nothing does).
 //! - **Random bytes**: `BCryptGenRandom` with the system-preferred RNG.
 //! - **Permissions**: the store's safety never depends on mode bits (they only keep published
-//!   files from being rewritten by accident), so ACLs are inherited from the root's, and the
-//!   operator secures the root directory. `fchmod` to a mode without write bits sets
-//!   `FILE_ATTRIBUTE_READONLY`, the Windows analogue of 0444 for the same purpose.
+//!   files from being rewritten by accident), so ACLs are inherited from the root's. Where Linux
+//!   makes every directory below the root mode 0700, the miner makes a root it creates (`zkminer
+//!   witness init-store`) with a protected DACL granting only its account, SYSTEM and
+//!   Administrators, and checks the root's ACL at every open and in `zkminer doctor` (a volume's
+//!   root gives Authenticated Users Modify on everything below it): `zkminer-cli`'s
+//!   `run::store_access`. `fchmod` to a mode without write bits sets `FILE_ATTRIBUTE_READONLY`,
+//!   the Windows analogue of 0444 for the same purpose.
 //! - **Mount point** (`require_dedicated_mount`): the root must be the root directory of its
 //!   volume (its volume-relative name is `\`). Crossing into another volume below the root needs a
 //!   mount-point reparse point, which the walk refuses, so no `st_dev` comparison is needed.
@@ -144,6 +152,10 @@ const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 /// `IsReparseTagNameSurrogate`: the reparse point stands for another name (symlink, junction).
 const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+/// `IO_REPARSE_TAG_DEDUP`: a file Windows Server data deduplication has optimised.
+const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+/// `IO_REPARSE_TAG_WOF`: a file the Windows Overlay Filter keeps compressed (`compact /exe`).
+const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
@@ -441,12 +453,14 @@ fn open_path_nofollow(path: &Path, access: u32) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(h as RawHandle) })
 }
 
-/// Reopens the file behind `h` by its 128-bit file id (`OpenFileById`), never following a
-/// reparse point, and checks that the new handle names the same file (it cannot be another: `h`
-/// keeps the id allocated). A handle opened by id is not opened *under* any directory, so it does
-/// not stop that directory or its ancestors from being renamed, which NTFS refuses while anything
-/// below a directory is open by name (even with `FILE_SHARE_DELETE`, unlike Linux).
-fn reopen_by_id(h: RawHandle, access: u32) -> io::Result<OwnedHandle> {
+/// Reopens the file behind `h` by its 128-bit file id (`OpenFileById`) and checks that the new
+/// handle names the same file (it cannot be another unless a reparse point was followed: `h` keeps
+/// the id allocated). A handle opened by id is not opened *under* any directory, so it does not
+/// stop that directory or its ancestors from being renamed, which NTFS refuses while anything below
+/// a directory is open by name (even with `FILE_SHARE_DELETE`, unlike Linux). `flags` is
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (never follow one), or 0 to open a file through the filter of its
+/// reparse point ([`through_filter`]).
+fn reopen_by_id(h: RawHandle, access: u32, flags: u32) -> io::Result<OwnedHandle> {
     let id: FILE_ID_INFO = info(h, FILE_ID_INFO_CLASS)?;
     let desc = FILE_ID_DESCRIPTOR {
         dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
@@ -463,7 +477,7 @@ fn reopen_by_id(h: RawHandle, access: u32) -> io::Result<OwnedHandle> {
             access | SYNCHRONIZE,
             FILE_SHARE_ALL,
             ptr::null(),
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS | flags,
         )
     };
     if r == INVALID_HANDLE_VALUE {
@@ -485,7 +499,19 @@ fn reopen_by_id(h: RawHandle, access: u32) -> io::Result<OwnedHandle> {
 /// evicts, deletes or publishes the version, as on Linux. Where the file system has no file ids
 /// (only under `allow_any_filesystem`), the by-name handle is kept.
 fn detach(h: OwnedHandle, access: u32) -> OwnedHandle {
-    reopen_by_id(h.as_raw_handle(), access).unwrap_or(h)
+    reopen_by_id(h.as_raw_handle(), access, FILE_FLAG_OPEN_REPARSE_POINT).unwrap_or(h)
+}
+
+/// A file Windows stores differently ([`stored_differently`]), reopened by its file id *through*
+/// its filter driver (without `FILE_FLAG_OPEN_REPARSE_POINT`), so reads return the file's bytes as
+/// any ordinary open sees them, not the stream behind the reparse point (which, for a compressed or
+/// deduplicated file, need not hold them). The reopened handle must name the same file
+/// ([`reopen_by_id`]): a link put in the reparse point's place meanwhile would name another and is
+/// refused (`EIO`). Without the filter (a deduplicated volume on a system without deduplication:
+/// `ERROR_CANT_ACCESS_FILE`, measured) the reopen fails with an I/O error, so the store says
+/// unavailable, never corrupt. There is no fallback to the by-name handle.
+fn through_filter(h: OwnedHandle, access: u32) -> io::Result<OwnedHandle> {
+    reopen_by_id(h.as_raw_handle(), access, 0)
 }
 
 /// Runs `op` again while it fails as if something had the entry open (`EACCES`, `EBUSY`): an
@@ -551,6 +577,12 @@ fn loop_error() -> io::Error {
     sys_error(errc::ELOOP, Some(ERROR_STOPPED_ON_SYMLINK as i32))
 }
 
+/// What a walk or a listing returns for a tree beyond its bounds (`super::Walk`): `ELOOP` (too
+/// many levels), which the store reads as a bad layout.
+pub(crate) fn refused_tree() -> io::Error {
+    sys_error(errc::ELOOP, None)
+}
+
 /// Fails with `ELOOP` when the opened object is a reparse point; returns its attributes.
 fn refuse_reparse(h: RawHandle) -> io::Result<u32> {
     let (attrs, _) = attr_tag(h)?;
@@ -560,10 +592,36 @@ fn refuse_reparse(h: RawHandle) -> io::Result<u32> {
     Ok(attrs)
 }
 
+/// The two reparse tags Windows itself puts on an ordinary file to store its bytes another way:
+/// WOF compression (`compact /c /exe`) and Windows Server data deduplication (files of 32 KB and
+/// more, optimised by a scheduled job). Such a file is still a regular file whose bytes its filter
+/// driver serves to any ordinary open, so the store reads it through the filter and verifies it as
+/// usual ([`through_filter`]) instead of calling it corrupt. Every other reparse point (a link, a
+/// cloud placeholder, HSM) stays refused.
+fn stored_differently(tag: u32) -> bool {
+    matches!(tag, IO_REPARSE_TAG_DEDUP | IO_REPARSE_TAG_WOF)
+}
+
+/// [`refuse_reparse`] for an entry opened as a file: `Ok(true)` when it is a file Windows stores
+/// differently ([`stored_differently`]), to be read through its filter; `ELOOP` for any other
+/// reparse point.
+fn refuse_reparse_file(h: RawHandle) -> io::Result<bool> {
+    let (attrs, tag) = attr_tag(h)?;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(false);
+    }
+    if kind_of(attrs, tag) == Kind::File {
+        return Ok(true);
+    }
+    Err(loop_error())
+}
+
 fn kind_of(attrs: u32, tag: u32) -> Kind {
     if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         if tag & REPARSE_TAG_NAME_SURROGATE != 0 {
             Kind::Symlink
+        } else if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 && stored_differently(tag) {
+            Kind::File
         } else {
             Kind::Other
         }
@@ -811,18 +869,23 @@ impl Dir {
         Ok(buf[0] == 2 && (buf[1] & 0xffff) == u32::from(b'\\'))
     }
 
-    /// Opens an existing file read-only without following a final reparse point (`ELOOP`).
-    /// Callers check the type with [`super::fstat_file`].
+    /// Opens an existing file read-only without following a final reparse point (`ELOOP`); a file
+    /// Windows stores differently (WOF compression, data deduplication) is read through its filter
+    /// ([`stored_differently`]). Callers check the type with [`super::fstat_file`].
     pub(crate) fn open_ro(&self, name: impl AsRef<OsStr>) -> io::Result<File> {
         let name = name.as_ref();
         faults::hit(Op::Open, || self.child(name))?;
         let w = cname(name)?;
         let h = nt_open(self.raw(), &w, FILE_GENERIC_READ, FILE_OPEN, 0)?;
-        refuse_reparse(h.as_raw_handle())?;
+        if refuse_reparse_file(h.as_raw_handle())? {
+            return through_filter(h, FILE_GENERIC_READ).map(File::from);
+        }
         Ok(File::from(detach(h, FILE_GENERIC_READ)))
     }
 
-    /// Opens (with `create`, creates) the lock file read-write, never through a reparse point.
+    /// Opens (with `create`, creates) the lock file read-write, never through a reparse point (one
+    /// Windows put there to store the file differently is the file itself: nothing is read from
+    /// it, only locked).
     pub(crate) fn open_lock(&self, name: impl AsRef<OsStr>, create: bool) -> io::Result<File> {
         let name = name.as_ref();
         if create {
@@ -832,7 +895,7 @@ impl Dir {
         let disposition = if create { FILE_OPEN_IF } else { FILE_OPEN };
         let access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
         let h = nt_open(self.raw(), &w, access, disposition, FILE_NON_DIRECTORY_FILE)?;
-        refuse_reparse(h.as_raw_handle())?;
+        refuse_reparse_file(h.as_raw_handle())?;
         Ok(File::from(detach(h, access)))
     }
 
@@ -984,8 +1047,10 @@ impl Dir {
 
     /// Every entry except `.` and `..`, with its type from the listing (a reparse point is a
     /// `Symlink` when it is a name surrogate, `Other` otherwise), through a fresh handle so this
-    /// listing has its own position.
-    pub(crate) fn entries(&self) -> io::Result<Vec<Entry>> {
+    /// listing has its own position. A directory of more than `max` entries, or with a name longer
+    /// than `max_name` UTF-16 units, is refused ([`refused_tree`]) when the listing meets it, so
+    /// neither is ever read whole.
+    pub(super) fn list(&self, max: u64, max_name: usize) -> io::Result<Vec<Entry>> {
         faults::hit(Op::Open, || self.path.clone())?;
         let h = nt_open(
             self.raw(),
@@ -1042,6 +1107,9 @@ impl Dir {
                 };
                 let dot = u16::from(b'.');
                 if name != [dot] && name != [dot, dot] {
+                    if out.len() as u64 >= max || name.len() > max_name {
+                        return Err(refused_tree());
+                    }
                     // With FILE_ATTRIBUTE_REPARSE_POINT set, EaSize holds the reparse tag.
                     out.push(Entry {
                         name: OsString::from_wide(&name),
@@ -1169,6 +1237,75 @@ pub(crate) fn clear_nonblock(_f: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Labels the open file `f` Medium, refusing read, write and execute up: no Low-integrity process
+/// of the user (a GPU worker) can open it with the access `LockFileEx` takes, so none can hold
+/// `.lock` while the miner does not and keep the store from opening, nor open it at all (read and
+/// write up alone leave it the execute rights, and a handle opened with them and no sharing keeps
+/// the store from opening the file). Through a second handle to the same file object
+/// (`ReOpenFile`, never a path), with the right a label needs.
+pub(crate) fn label_no_read_up(f: &File) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReOpenFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut core::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn SetKernelObjectSecurity(
+            handle: HANDLE,
+            information: u32,
+            descriptor: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const LABEL_SECURITY_INFORMATION: u32 = 0x10;
+    // SAFETY: a live handle; the new one is owned below.
+    let h = unsafe {
+        ReOpenFile(
+            f.as_raw_handle() as HANDLE,
+            WRITE_OWNER,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just opened.
+    let h = unsafe { OwnedHandle::from_raw_handle(h as _) };
+    let sddl: Vec<u16> = "S:(ML;;NWNRNX;;;ME)".encode_utf16().chain([0]).collect();
+    let mut sd = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated string; the descriptor is freed below.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a handle with WRITE_OWNER and a valid descriptor; Medium is at or below the caller's.
+    let ok = unsafe {
+        SetKernelObjectSecurity(h.as_raw_handle() as HANDLE, LABEL_SECURITY_INFORMATION, sd)
+    };
+    let err = (ok == 0).then(io::Error::last_os_error);
+    // SAFETY: from ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(sd) };
+    err.map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1235,6 +1372,38 @@ mod tests {
         ); // DIRECTORY_NOT_EMPTY
     }
 
+    /// What a listing or a stat calls an entry, by its attributes and reparse tag: a file Windows
+    /// stores differently (WOF compression, data deduplication) is a file; a name surrogate is a
+    /// link; every other reparse point, and either tag on a directory, is refused.
+    #[test]
+    fn kinds_by_reparse_tag() {
+        const RP: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
+        const DIR: u32 = FILE_ATTRIBUTE_DIRECTORY;
+        const ARCHIVE: u32 = 0x20;
+        assert_eq!(kind_of(ARCHIVE, 0), Kind::File);
+        assert_eq!(kind_of(DIR, 0), Kind::Dir);
+        for tag in [IO_REPARSE_TAG_WOF, IO_REPARSE_TAG_DEDUP] {
+            assert_eq!(kind_of(RP | ARCHIVE, tag), Kind::File, "{tag:#x}");
+            assert_eq!(kind_of(RP | DIR, tag), Kind::Other, "{tag:#x}");
+        }
+        // Symlink, junction (mount point), WSL symlink.
+        for tag in [0xA000_000C, 0xA000_0003, 0xA000_001D] {
+            assert_eq!(kind_of(RP, tag), Kind::Symlink, "{tag:#x}");
+            assert_eq!(kind_of(RP | DIR, tag), Kind::Symlink, "{tag:#x}");
+        }
+        // Cloud files, Azure File Sync, HSM, single-instance storage, a WSL FIFO, a third party's.
+        for tag in [
+            0x9000_001A,
+            0x8000_001E,
+            0xC000_0004,
+            0x8000_0007,
+            0x8000_0024,
+            0x0000_1234,
+        ] {
+            assert_eq!(kind_of(RP | ARCHIVE, tag), Kind::Other, "{tag:#x}");
+        }
+    }
+
     #[test]
     fn component_names() {
         for bad in ["", ".", "..", "a/b", "a\\b", "a:b", "a\0b"] {
@@ -1243,71 +1412,4 @@ mod tests {
         assert!(cname(OsStr::new("v1")).is_ok());
         assert!(cname(OsStr::new("ünïcode")).is_ok());
     }
-}
-
-/// Labels the open file `f` Medium, refusing read and write up: no Low-integrity process of the
-/// user (a GPU worker) can open it with the access `LockFileEx` takes, so none can hold `.lock`
-/// while the miner does not and keep the store from opening. Through a second handle to the same
-/// file object (`ReOpenFile`, never a path), with the right a label needs.
-pub(crate) fn label_no_read_up(f: &File) -> io::Result<()> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        ReOpenFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl: *const u16,
-            revision: u32,
-            descriptor: *mut *mut core::ffi::c_void,
-            size: *mut u32,
-        ) -> i32;
-        fn SetKernelObjectSecurity(
-            handle: HANDLE,
-            information: u32,
-            descriptor: *mut core::ffi::c_void,
-        ) -> i32;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-    }
-    const WRITE_OWNER: u32 = 0x0008_0000;
-    const LABEL_SECURITY_INFORMATION: u32 = 0x10;
-    // SAFETY: a live handle; the new one is owned below.
-    let h = unsafe {
-        ReOpenFile(
-            f.as_raw_handle() as HANDLE,
-            WRITE_OWNER,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            0,
-        )
-    };
-    if h == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: just opened.
-    let h = unsafe { OwnedHandle::from_raw_handle(h as _) };
-    let sddl: Vec<u16> = "S:(ML;;NWNR;;;ME)".encode_utf16().chain([0]).collect();
-    let mut sd = std::ptr::null_mut();
-    // SAFETY: a NUL-terminated string; the descriptor is freed below.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut sd,
-            std::ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a handle with WRITE_OWNER and a valid descriptor; Medium is at or below the caller's.
-    let ok = unsafe {
-        SetKernelObjectSecurity(h.as_raw_handle() as HANDLE, LABEL_SECURITY_INFORMATION, sd)
-    };
-    let err = (ok == 0).then(io::Error::last_os_error);
-    // SAFETY: from ConvertStringSecurityDescriptorToSecurityDescriptorW.
-    unsafe { LocalFree(sd) };
-    err.map_or(Ok(()), Err)
 }

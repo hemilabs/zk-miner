@@ -9,7 +9,17 @@
 //! given back when its proof is over (its card is released) or its claim does not land.
 //!
 //! The same reading tells a failed inline proof attempt that this host's disk could not hold its
-//! segments ([`inline_short`]) from a failure of the job's, which no worker text can fake.
+//! segments ([`inline_short`]) from a failure of the job's, which no worker text can fake. It is
+//! judged by WHEN the disk ran short ([`verdict`]): already short as the attempt began, it is this
+//! host's; short only by its end, it is the job's, whatever the space was taken by. No walk of the
+//! directories can tell who wrote what (a guest that broke out of its worker can write anywhere a
+//! Low worker may, in streams a listing does not show), but the miner's own writers are in the
+//! reservations: a proof's segments fit what it reserved (at most four bytes a sized cycle, with
+//! [`SEGMENT_FLOOR_BYTES`](super::witness::policy::SEGMENT_FLOOR_BYTES) beside), and what the page
+//! file grew by during the attempt is counted as the host's.
+//!
+//! On Windows the page file grows into the same free space: a claim's commit figures do not count
+//! on it growing into the space reserved here ([`disk_held`], `memory::claim_commit_figures`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,35 +60,168 @@ fn inline_root() -> Option<&'static Path> {
     INLINE_ROOT.get().map(PathBuf::as_path)
 }
 
-/// The bytes reserved, by job.
-static RESERVED: Mutex<Option<HashMap<B256, u64>>> = Mutex::new(None);
+/// The bytes reserved, by job, and the directory they are reserved under (`None`: where inline
+/// segments go).
+static RESERVED: Mutex<Option<HashMap<B256, Reservation>>> = Mutex::new(None);
 
-fn with_reserved<T>(f: impl FnOnce(&mut HashMap<B256, u64>) -> T) -> T {
-    let mut g = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
-    f(g.get_or_insert_with(HashMap::new))
+#[derive(Debug, Clone)]
+struct Reservation {
+    bytes: u64,
+    dir: Option<PathBuf>,
+}
+
+fn with_reserved<T>(f: impl FnOnce(&mut HashMap<B256, Reservation>) -> T) -> T {
+    let out = {
+        let mut g = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
+        f(g.get_or_insert_with(HashMap::new))
+    };
+    // A claim's commit figures count the page files' growth beside these: read again.
+    zkminer_prover::memory::disk_held_changed();
+    out
+}
+
+/// The bytes reserved by every job but `jid`.
+fn others_of(reserved: &HashMap<B256, Reservation>, jid: B256) -> u64 {
+    reserved
+        .iter()
+        .filter(|(j, _)| **j != jid)
+        .fold(0u64, |sum, (_, r)| sum.saturating_add(r.bytes))
+}
+
+/// The segment bytes reserved on each drive (`C:`), for the page files' growth
+/// (`memory::set_disk_held`): a claim's commit figures do not count on a page file growing into
+/// them. Every reservation counts whole, though a running proof has written part of it already
+/// (and that part is no longer free): for a claim, the cautious side.
+pub(crate) fn disk_held() -> Vec<(String, u64)> {
+    let entries: Vec<(u64, Option<PathBuf>)> = {
+        let g = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_ref()
+            .map(|r| r.values().map(|r| (r.bytes, r.dir.clone())).collect())
+            .unwrap_or_default()
+    };
+    let mut held: Vec<(String, u64)> = Vec::new();
+    for (bytes, dir) in entries {
+        let Some(dir) = dir.or_else(|| inline_root().map(Path::to_path_buf)) else {
+            continue;
+        };
+        let Some(drive) = drive_of(&existing(&dir)) else {
+            continue;
+        };
+        add_held(&mut held, drive, bytes);
+    }
+    // The ELF cache may still grow to its budget on its own drive: pre-claim measurements write
+    // each program's ELF there, so a requester can fill it after a claim.
+    let elfs = zkminer_chain::programs::ElfCache::new();
+    if let Some(drive) = drive_of(&existing(elfs.cache_dir())) {
+        add_held(&mut held, drive, elfs.headroom_bytes());
+    }
+    held
+}
+
+fn add_held(held: &mut Vec<(String, u64)>, drive: String, bytes: u64) {
+    match held.iter_mut().find(|(d, _)| *d == drive) {
+        Some((_, sum)) => *sum = sum.saturating_add(bytes),
+        None => held.push((drive, bytes)),
+    }
+}
+
+/// What the ELF cache may still take ([`ElfCache::headroom_bytes`]) when it is on the volume
+/// holding `dir`, else 0: beside a proof's segments it is room the miner itself may write into.
+///
+/// [`ElfCache::headroom_bytes`]: zkminer_chain::programs::ElfCache::headroom_bytes
+fn elf_cache_beside(dir: &Path) -> u64 {
+    let elfs = zkminer_chain::programs::ElfCache::new();
+    if same_volume(&existing(elfs.cache_dir()), dir) {
+        elfs.headroom_bytes()
+    } else {
+        0
+    }
+}
+
+/// Whether `a` and `b` (both existing) are on one volume; `false` where that cannot be told.
+#[cfg(unix)]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    matches!((drive_of(a), drive_of(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// Reserves `need` bytes for `jid`'s proof under `dir` when they fit beside every other
-/// reservation and the floor, in one step with the check.
+/// reservation and the floor, in one step with the check. Where the free space cannot be read at
+/// all nothing is reserved (no risc0 job is claimed that way), and that is paged
+/// ([`unreadable`]): unlike a full disk, it does not pass by itself.
 pub(crate) fn try_reserve(jid: B256, need: u64, dir: &Path) -> Result<(), String> {
+    let elfs = elf_cache_beside(dir);
     with_reserved(|reserved| {
-        let others: u64 = reserved
-            .iter()
-            .filter(|(j, _)| **j != jid)
-            .map(|(_, b)| *b)
-            .sum();
+        let others = others_of(reserved, jid).saturating_add(elfs);
         match free_bytes(dir) {
             Ok(free) if segments_fit(need, others, free) => {
-                reserved.insert(jid, need);
+                reserved.insert(
+                    jid,
+                    Reservation {
+                        bytes: need,
+                        dir: Some(dir.to_path_buf()),
+                    },
+                );
                 Ok(())
             }
             Ok(free) => Err(format!(
                 "segments need {need} bytes beside {others} reserved; {free} free under {}",
                 dir.display()
             )),
-            Err(e) => Err(format!("segment directory {}: {e}", dir.display())),
+            Err(e) => {
+                let why = format!("segment directory {}: {e}", dir.display());
+                unreadable(&why, std::time::Instant::now());
+                Err(why)
+            }
         }
     })
+}
+
+/// How often a free-space read that keeps failing is said again, after its page.
+const UNREADABLE_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The segment disk's free space could not be read (`why`) at `now`: every risc0 job whose claim
+/// reserves room there is declined. Paged the first time and whenever the reason changes, then a
+/// WARN at most every [`UNREADABLE_AGAIN`] while it goes on (the claim gate asks for every job).
+fn unreadable(why: &str, now: std::time::Instant) {
+    static LAST: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    match unreadable_says(last.as_ref().map(|(w, at)| (w.as_str(), *at)), why, now) {
+        Some(true) => tracing::error!(
+            "PAGE: SEGMENT-DISK-UNREADABLE — {why}. No risc0 job is claimed while the free space \
+             where its segments go cannot be read: check that the directory exists and is a \
+             directory on a volume that is there ([retention] segment_dir, or ~/.zkminer)"
+        ),
+        Some(false) => tracing::warn!(
+            "still no risc0 job is claimed: the free space where risc0 segments go cannot be read \
+             ({why})"
+        ),
+        None => return,
+    }
+    *last = Some((why.to_string(), now));
+}
+
+/// Whether [`unreadable`] pages (`Some(true)`), warns (`Some(false)`) or says nothing, given what it
+/// said last (`last`: the reason and when) and the reason now.
+fn unreadable_says(
+    last: Option<(&str, std::time::Instant)>,
+    why: &str,
+    now: std::time::Instant,
+) -> Option<bool> {
+    match last {
+        Some((said, _)) if said != why => Some(true),
+        Some((_, at)) if now.saturating_duration_since(at) < UNREADABLE_AGAIN => None,
+        Some(_) => Some(false),
+        None => Some(true),
+    }
 }
 
 /// Reserves an inline risc0 proof of `cycles` sized cycles ([`inline_need`]) where inline segments
@@ -94,7 +237,13 @@ pub(crate) fn try_reserve_inline(jid: B256, cycles: u64) -> Result<(), String> {
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn reserve(jid: B256, need: u64) {
     with_reserved(|reserved| {
-        reserved.insert(jid, need);
+        reserved.insert(
+            jid,
+            Reservation {
+                bytes: need,
+                dir: None,
+            },
+        );
     });
 }
 
@@ -108,27 +257,149 @@ pub(crate) fn release(jid: B256) {
 /// What `jid` has reserved, if anything.
 #[cfg(test)]
 pub(crate) fn reserved(jid: B256) -> Option<u64> {
-    with_reserved(|reserved| reserved.get(&jid).copied())
+    with_reserved(|reserved| reserved.get(&jid).map(|r| r.bytes))
 }
 
 /// Whether this host's segment disk, as it reads now, is short of room for an inline proof of
-/// `cycles` sized cycles beside the other reservations: a failed attempt then failed for want of
-/// this host's disk, whatever its worker said. `false` where it cannot be read.
-pub(crate) fn inline_short(jid: B256, cycles: u64) -> bool {
-    inline_root().is_some_and(|root| short_in(&existing(root), jid, inline_need(cycles)))
+/// `cycles` sized cycles beside the other reservations, with `credit` bytes (what the page file grew
+/// by during the attempt: [`verdict`]) counted as room. `false` where it cannot be read.
+pub(crate) fn inline_short(jid: B256, cycles: u64, credit: u64) -> bool {
+    inline_root().is_some_and(|root| short_in(&existing(root), jid, inline_need(cycles), credit))
 }
 
-/// Whether `need` bytes for `jid` do not fit under `dir` now beside the other reservations.
-fn short_in(dir: &Path, jid: B256, need: u64) -> bool {
-    let others: u64 =
-        with_reserved(|r| r.iter().filter(|(j, _)| **j != jid).map(|(_, b)| *b).sum());
-    free_bytes(dir).is_ok_and(|free| !segments_fit(need, others, free))
+/// [`inline_short`] for a witness proof: whether the segment disk under `dir`, as it reads now, is
+/// short of `need` bytes (its measured segments) beside the other reservations.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn short_under(dir: &Path, jid: B256, need: u64) -> bool {
+    short_in(&existing(dir), jid, need, 0)
 }
 
-/// `dir`, or its nearest ancestor that exists (a worker makes its directory at its start).
+/// Whether `need` bytes for `jid` do not fit under `dir` now beside the other reservations, with
+/// `credit` bytes added to its free space.
+fn short_in(dir: &Path, jid: B256, need: u64, credit: u64) -> bool {
+    let others = with_reserved(|r| others_of(r, jid)).saturating_add(elf_cache_beside(dir));
+    free_bytes(dir).is_ok_and(|free| !segments_fit(need, others, free.saturating_add(credit)))
+}
+
+/// The room an SP1 proof's files need in the workers' temporary directory (its Groth16 wrap writes
+/// its witness and proof there).
+pub(crate) const SP1_TMP_FLOOR_BYTES: u64 = 1 << 30;
+
+/// The SP1 counterpart of [`inline_short`]: the volume of the workers' temporary directory has
+/// under [`SP1_TMP_FLOOR_BYTES`] free, with `credit` bytes counted as room. `false` where it cannot
+/// be read.
+pub(crate) fn sp1_short(credit: u64) -> bool {
+    let dir = existing(&workers_tmp());
+    free_bytes(&dir).is_ok_and(|free| free.saturating_add(credit) < SP1_TMP_FLOOR_BYTES)
+}
+
+/// Where the workers write their temporary files: on Windows the Low workers' `tmp` (their `TMP`),
+/// elsewhere this process's temporary directory, which they inherit.
+fn workers_tmp() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local) = dirs::data_local_dir() {
+        return local.join("zkminer").join("worker").join("tmp");
+    }
+    std::env::temp_dir()
+}
+
+/// The disk as a proof attempt began: read before it is dispatched, and again when a worker
+/// accepts it (after its commit was admitted and the page file grown for it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttemptStart {
+    /// Whether the disk was already short of room for the proof's files.
+    pub(crate) short: bool,
+    /// How large the page files were (`memory::page_files_size`).
+    pub(crate) page_files: Option<u64>,
+}
+
+/// Whose a disk-full failure is ([`verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskVerdict {
+    /// The disk has room for the proof's files: not a failure for want of disk.
+    Room,
+    /// This host's: it was short as the attempt began, or its page file grew into the room.
+    Host,
+    /// The job's: the room was there at the attempt's start and its run took it. The miner's own
+    /// writers keep to their reservations, so only the job's guest is left to have taken it.
+    Job,
+}
+
+/// Whose it is that a failed attempt finds the disk short (`short_beside(credit)`: whether it is,
+/// with `credit` bytes counted as room). `start`: the disk as the attempt began (`None`: not read);
+/// `page_files_now`: the page files' size now; `job_took_room`: an earlier attempt of this job ran
+/// the disk short itself, so a disk still short from it is the job's too.
+pub(crate) fn verdict(
+    start: Option<AttemptStart>,
+    page_files_now: Option<u64>,
+    job_took_room: bool,
+    short_beside: impl Fn(u64) -> bool,
+) -> DiskVerdict {
+    if !short_beside(0) {
+        return DiskVerdict::Room;
+    }
+    if job_took_room {
+        return DiskVerdict::Job;
+    }
+    let Some(start) = start else {
+        // Never read (it failed before it began): as before, the reading now decides.
+        return DiskVerdict::Host;
+    };
+    if start.short {
+        return DiskVerdict::Host;
+    }
+    // Room at the start: the page file growing into it is this host's; anything else, the job's.
+    let grew = match (start.page_files, page_files_now) {
+        (Some(before), Some(now)) => now.saturating_sub(before),
+        _ => 0,
+    };
+    if grew > 0 && !short_beside(grew) {
+        DiskVerdict::Host
+    } else {
+        DiskVerdict::Job
+    }
+}
+
+/// The drive (`C:`) of the volume holding `dir`, where that volume is mounted at a drive's root
+/// (Windows; where page files are). `None` elsewhere, or for a volume mounted in a folder.
+#[cfg(windows)]
+fn drive_of(dir: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetVolumePathNameW(file: *const u16, volume: *mut u16, len: u32) -> i32;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut out = [0u16; 1024];
+    // SAFETY: a NUL-terminated path and a buffer of the length given.
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let len = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+    drive_root(&String::from_utf16_lossy(&out[..len]))
+}
+
+#[cfg(not(windows))]
+fn drive_of(_dir: &Path) -> Option<String> {
+    None
+}
+
+/// `C:` for a volume path `C:\` (also `\\?\C:\`); `None` for any other (a folder mount point).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn drive_root(volume: &str) -> Option<String> {
+    let v = volume.strip_prefix(r"\\?\").unwrap_or(volume);
+    let b = v.as_bytes();
+    (b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
+        .then(|| v[..2].to_ascii_uppercase())
+}
+
+/// `dir`, or its nearest ancestor that is a directory (a worker makes its directory at its start).
+/// Not a file in its place, whose free space cannot be read (on Windows one a Low process left
+/// where the workers' `inline` folder goes, which the miner replaces before the next worker):
+/// every inline risc0 claim was declined over it.
 fn existing(dir: &Path) -> PathBuf {
     dir.ancestors()
-        .find(|a| a.exists())
+        .find(|a| a.is_dir())
         .unwrap_or(dir)
         .to_path_buf()
 }
@@ -183,17 +454,19 @@ pub(crate) fn free_bytes(_dir: &Path) -> std::io::Result<u64> {
     ))
 }
 
+/// The reservations are process-wide: the tests that fill the disk with them take turns.
+#[cfg(test)]
+static SERIAL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::super::witness::policy::SEGMENT_FLOOR_BYTES;
     use super::*;
-
-    /// The reservations are process-wide: the tests that fill the disk with them take turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
-
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|p| p.into_inner())
-    }
 
     #[test]
     fn an_inline_proof_reserves_beside_witness_proofs_and_gives_it_back() {
@@ -224,14 +497,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let free = free_bytes(dir.path()).unwrap();
         let (job, other) = (B256::repeat_byte(0x6a), B256::repeat_byte(0x6b));
-        assert!(!short_in(dir.path(), job, 1 << 20));
-        assert!(short_in(dir.path(), job, free));
+        assert!(!short_in(dir.path(), job, 1 << 20, 0));
+        assert!(short_in(dir.path(), job, free, 0));
         // Room taken by another proof's reservation counts; the job's own does not.
         reserve(other, free.saturating_sub(SEGMENT_FLOOR_BYTES));
-        assert!(short_in(dir.path(), job, 1 << 30));
+        assert!(short_in(dir.path(), job, 1 << 30, 0));
         release(other);
         reserve(job, free.saturating_sub(SEGMENT_FLOOR_BYTES));
-        assert!(!short_in(dir.path(), job, 1 << 20));
+        assert!(!short_in(dir.path(), job, 1 << 20, 0));
         release(job);
     }
 
@@ -244,9 +517,130 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    fn at_start(short: bool, page_files: u64) -> Option<AttemptStart> {
+        Some(AttemptStart {
+            short,
+            page_files: Some(page_files),
+        })
+    }
+
+    /// Already short as the attempt began: this host's. Short only by its end: the job's, however
+    /// the space was taken (a file anywhere, a stream, past any listing). The page file growing
+    /// into the room is this host's; growing by less than the shortage, the rest is the job's.
+    #[test]
+    fn a_disk_that_ran_short_during_the_attempt_is_the_jobs() {
+        // 1 GiB short now.
+        let short = |credit: u64| credit < GIB;
+        assert_eq!(
+            verdict(at_start(true, 5 * GIB), Some(5 * GIB), false, short),
+            DiskVerdict::Host
+        );
+        assert_eq!(
+            verdict(at_start(false, 5 * GIB), Some(5 * GIB), false, short),
+            DiskVerdict::Job
+        );
+        assert_eq!(
+            verdict(at_start(false, 5 * GIB), Some(6 * GIB), false, short),
+            DiskVerdict::Host
+        );
+        assert_eq!(
+            verdict(
+                at_start(false, 5 * GIB),
+                Some(5 * GIB + GIB / 2),
+                false,
+                short
+            ),
+            DiskVerdict::Job
+        );
+        // Room now: not a disk failure, whatever came before.
+        assert_eq!(
+            verdict(at_start(true, 0), None, true, |_| false),
+            DiskVerdict::Room
+        );
+        // An earlier attempt of the job ran it short: a disk still short is the job's.
+        assert_eq!(
+            verdict(at_start(true, 5 * GIB), Some(5 * GIB), true, short),
+            DiskVerdict::Job
+        );
+        // Not read at the start (it failed before it began): the reading now decides.
+        assert_eq!(verdict(None, None, false, short), DiskVerdict::Host);
+        // Page files unreadable: no growth counted.
+        assert_eq!(
+            verdict(
+                Some(AttemptStart {
+                    short: false,
+                    page_files: None
+                }),
+                None,
+                false,
+                short
+            ),
+            DiskVerdict::Job
+        );
+    }
+
+    /// The reading the verdict rests on: the job's segments beside the other reservations, the ELF
+    /// cache's headroom and the floor, with the credit counted as room.
+    #[test]
+    fn a_disk_short_of_the_jobs_segments_reads_short_and_a_credit_is_room() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let free = free_bytes(dir.path()).unwrap();
+        let job = B256::repeat_byte(0x7c);
+        // The ELF cache's headroom counts beside the segments when it is on this volume.
+        let elfs = elf_cache_beside(dir.path());
+        let need = free
+            .saturating_sub(super::super::witness::policy::SEGMENT_FLOOR_BYTES)
+            .saturating_sub(elfs)
+            + (64 << 20);
+        assert!(short_in(dir.path(), job, need, 0));
+        assert!(!short_in(dir.path(), job, need, 128 << 20));
+    }
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+
+    /// The page files' drive is read from a volume's root path; a folder mount is no drive's.
+    #[test]
+    fn a_volume_root_names_its_drive() {
+        assert_eq!(drive_root(r"C:\").as_deref(), Some("C:"));
+        assert_eq!(drive_root(r"\\?\d:\").as_deref(), Some("D:"));
+        assert_eq!(drive_root(r"C:\mnt\data\"), None);
+        assert_eq!(drive_root(""), None);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    /// A reservation counts on the drive its directory is on, and is given back.
+    #[test]
+    fn a_reservation_is_held_on_its_drive() {
+        let _serial = serial();
+        let dir = std::env::temp_dir();
+        let drive = drive_of(&dir).expect("the temporary directory's drive");
+        let job = B256::repeat_byte(0x7d);
+        let before = disk_held()
+            .iter()
+            .find(|(d, _)| *d == drive)
+            .map_or(0, |(_, b)| *b);
+        try_reserve(job, 1 << 20, &dir).unwrap();
+        let held = disk_held()
+            .iter()
+            .find(|(d, _)| *d == drive)
+            .map_or(0, |(_, b)| *b);
+        release(job);
+        assert!(held >= before + (1 << 20), "{held} {before}");
+    }
 
     /// The free-space read works here: a failed read refuses every inline risc0 claim.
     #[test]
@@ -262,5 +656,42 @@ mod windows_tests {
             r"\\?\Volume{00000000-0000-0000-0000-000000000000}\"
         ))
         .is_err());
+    }
+
+    /// A file where the workers' `inline` folder goes (a Low process can leave one) is not read for
+    /// free space, which fails on a file (error 267) and declined every inline risc0 claim: the
+    /// folder it is in is.
+    #[test]
+    fn a_file_in_place_of_the_inline_folder_is_not_read_for_free_space() {
+        let root = tempfile::tempdir().unwrap();
+        let inline = root.path().join("inline");
+        std::fs::write(&inline, b"planted").unwrap();
+        assert!(free_bytes(&inline).is_err());
+        assert_eq!(existing(&inline), root.path());
+        assert!(free_bytes(&existing(&inline)).is_ok());
+        assert_eq!(existing(&inline.join("1-2")), root.path());
+    }
+}
+
+#[cfg(test)]
+mod unreadable_tests {
+    use super::*;
+
+    /// A free space that cannot be read is paged at once and when its reason changes, and said
+    /// again only every ten minutes while it goes on.
+    #[test]
+    fn an_unreadable_segment_disk_is_paged_then_warned_now_and_then() {
+        let t0 = std::time::Instant::now();
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(unreadable_says(None, "a", t0), Some(true));
+        assert_eq!(unreadable_says(Some(("a", t0)), "a", t0 + minute), None);
+        assert_eq!(
+            unreadable_says(Some(("a", t0)), "a", t0 + UNREADABLE_AGAIN),
+            Some(false)
+        );
+        assert_eq!(
+            unreadable_says(Some(("a", t0)), "b", t0 + minute),
+            Some(true)
+        );
     }
 }

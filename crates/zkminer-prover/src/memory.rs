@@ -124,8 +124,9 @@ pub const SP1_METAL_MEASURE_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// the enforced cap — never raise it above SP1's own default, the Mac cap, nor past what the host can
 /// actually admit (which would desync the charge from the enforced ceiling).
 pub fn sp1_measure_cap_bytes(total: u64) -> u64 {
-    // An RSS ceiling, so bounded by physical memory: on Windows `total` is the commit limit, which
-    // can be larger and moves as the page file grows, and the three places above must agree.
+    // An RSS ceiling, so bounded by physical memory: a caller's `total` (a test's or a figure that
+    // is not physical RAM, such as a commit limit) never takes it past what this host has, and the
+    // three places above must agree. `mem_total_bytes` is physical RAM on every platform.
     let total = total.min(physical_total_bytes().unwrap_or(u64::MAX));
     sp1_measure_cap_for(
         total,
@@ -216,6 +217,92 @@ pub fn sp1_metal_measure_ceiling_bytes(total: u64) -> u64 {
 /// runtime, the guest's public values and hints, and what the 50 ms guard polls let through.
 pub const SP1_MEASURE_CEILING_SLACK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Windows: room a measure worker's job commit limit ([`measure_job_commit_limit`]) leaves over
+/// the guest's own memory cap, for what the executor itself commits beside the guest's pages (its
+/// gas executors, the run's bookkeeping, an honest guest's public values and hints). Commit, not
+/// resident memory: an allocation counts in full when it is made, touched or not. No Windows run
+/// has measured an honest measurement's commit; this is four times what the Mac's guard leaves for
+/// the same things ([`SP1_MEASURE_CEILING_SLACK_BYTES`]), and a limit that an honest measurement
+/// reaches says so in a page (`dispatcher`), with the figure.
+pub const WINDOWS_MEASURE_COMMIT_SLACK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Windows: the commit a measure worker's processes may hold together (its job's limit,
+/// `windows_job::new_worker_job_limited`), on a host with `total` bytes of RAM.
+///
+/// A guest's `write` to its public values or hint stream makes SP1's executor build a host buffer of
+/// whatever size the guest names, in one allocation and for a fixed 256 cycles, outside the
+/// executor's own cap, which counts the guest's pages only; and a worker that a guest took over
+/// allocates what it likes. Linux ends such a worker at its cgroup's ceiling and a Mac's ends itself
+/// at its footprint guard ([`sp1_metal_measure_ceiling_bytes`]); here the job refuses the allocation,
+/// and the worker dies of it (a Rust allocation that fails aborts): a death the measure path counts
+/// against the guest, as Linux counts a cgroup's kill. Without it one free measurement could take
+/// all the host's commit, and with it the proofs in flight.
+///
+/// SP1: the worker, the CPU prover it keeps (the Mac's measured figures:
+/// `sp1_metal_sizing::WORKER_BYTES`, `CPU_PROVER_BYTES`), the guest's pages up to the cap
+/// ([`sp1_measure_cap_bytes`]) and [`WINDOWS_MEASURE_COMMIT_SLACK_BYTES`]. risc0 (and any other
+/// backend measured on a pool): its measure charge, which its worker's own guard holds the guest
+/// to, plus the same slack. Never on a worker that proves: under WDDM a process's VRAM is charged to
+/// its commit (see `commit_figures`). Pagefile-backed sections (SP1's trace chunks are such, see
+/// [`SP1_MEASURE_TRACE_SECTIONS_BYTES`]) do not count against a job's limit.
+pub fn measure_job_commit_limit(backend: &str, total: u64) -> u64 {
+    let guest = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        crate::sp1_metal_sizing::WORKER_BYTES
+            .saturating_add(crate::sp1_metal_sizing::CPU_PROVER_BYTES)
+            .saturating_add(sp1_measure_cap_bytes(total))
+    } else {
+        RISC0_EXECUTE_PEAK_BYTES.min(max_admissible_budget(total))
+    };
+    guest.saturating_add(WINDOWS_MEASURE_COMMIT_SLACK_BYTES)
+}
+
+/// The SP1 execute peak the claim gate weighs (`WorkerPool::sp1_execute_provable_beside_server`)
+/// for a measurement that reported `measured` bytes, on a host with `total` bytes of RAM, on Windows
+/// or not (`windows`): the figure itself; for a 0 on Windows, what a measurement may grow by under
+/// its job's limit (the cap and [`WINDOWS_MEASURE_COMMIT_SLACK_BYTES`]), since a Windows measure
+/// worker that ran a guest reports at least a byte and a 0 there is no reading (an older worker, or
+/// one that said nothing true); `None` (not gated, as before) for a 0 elsewhere, where a guest that
+/// grew the worker by less than a page reads 0.
+pub fn sp1_execute_peak_to_gate(measured: u64, windows: bool, total: u64) -> Option<u64> {
+    match (measured, windows) {
+        (0, true) => {
+            Some(sp1_measure_cap_bytes(total).saturating_add(WINDOWS_MEASURE_COMMIT_SLACK_BYTES))
+        }
+        (0, false) => None,
+        (peak, _) => Some(peak),
+    }
+}
+
+/// Windows: the commit one measurement is charged (`WorkerPool::execute_cycles`), beside its RAM,
+/// on a host with `total` bytes of RAM: what its worker's job limit (`measure_job_commit_limit`) lets
+/// it commit beyond what the worker holds when it starts (its CPU prover, once built: `set_up`), and
+/// for SP1 its trace chunks' sections ([`SP1_MEASURE_TRACE_SECTIONS_BYTES`]), which the limit does
+/// not count. The most it can take, as RAM is charged its cap: a charge that covered only what an
+/// ordinary guest takes would leave the rest to come out of the commit proofs were admitted on.
+pub fn measure_commit_charge(backend: &str, total: u64, set_up: bool) -> u64 {
+    let limit = measure_job_commit_limit(backend, total);
+    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        let held = if set_up {
+            crate::sp1_metal_sizing::WORKER_BYTES
+                .saturating_add(crate::sp1_metal_sizing::CPU_PROVER_BYTES)
+        } else {
+            0
+        };
+        limit
+            .saturating_sub(held)
+            .saturating_add(SP1_MEASURE_TRACE_SECTIONS_BYTES)
+    } else {
+        limit
+    }
+}
+
+/// Windows: the commit an SP1 measurement takes in pagefile-backed sections, which no job limit
+/// counts: SP1's portable executor maps each gas trace chunk with `memmap2`'s anonymous map
+/// (`CreateFileMappingW` on the page file), about 2.2 GiB each (2^27 entries of 16 bytes, and a
+/// ninth more), committed when mapped, and up to five live at once (two gas executors, two queued,
+/// one being filled). Rounded up.
+pub const SP1_MEASURE_TRACE_SECTIONS_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+
 /// SP1 Metal port ZS13b (owner option (c), DECISIONS.md amendment 1b): the guest memory an SP1
 /// proof on a Mac is charged ON TOP of ZS3's table figure, at the claim and when the proof starts.
 /// `measured`: the job's claim-time measurement (`ExecuteMeasurement::peak_host_bytes`: on a Mac
@@ -260,6 +347,10 @@ const CAP_TIMEOUT: Duration = Duration::from_secs(5);
 /// On macOS there is no `/proc`; see [`macos_mem_available_bytes`] for the equivalent estimate.
 #[cfg(not(windows))]
 pub fn mem_available_bytes() -> Option<u64> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(available) = mem_available_override() {
+        return Some(available);
+    }
     #[cfg(target_os = "macos")]
     let available = macos_mem_available_bytes();
     #[cfg(not(target_os = "macos"))]
@@ -278,7 +369,7 @@ pub fn mem_available_bytes() -> Option<u64> {
 /// `MemTotal` from `/proc/meminfo`, in bytes.
 #[cfg(not(windows))]
 pub fn mem_total_bytes() -> Option<u64> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     if let Some(total) = mem_total_override() {
         return Some(total);
     }
@@ -292,10 +383,13 @@ pub fn mem_total_bytes() -> Option<u64> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
-    /// A test's installed RAM for this thread (`with_mem_total`).
+    /// A test's installed RAM for this thread (`with_mem_total`, `with_test_host_memory`).
     static MEM_TOTAL_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// A test's free memory for this thread (`with_test_host_memory`).
+    static MEM_AVAILABLE_OVERRIDE: std::cell::RefCell<Option<std::rc::Rc<dyn Fn() -> u64>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` as if this host had `bytes` of RAM: on this thread, [`mem_total_bytes`] and
@@ -314,14 +408,49 @@ pub(crate) fn with_mem_total<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The RAM a test set for this thread (`with_mem_total`), if any.
-#[cfg(test)]
+/// Run `f` as if this host had `total` bytes of RAM of which `available()` are free whenever it
+/// is asked: on this thread, [`mem_total_bytes`] and [`physical_total_bytes`] read `total` and
+/// [`mem_available_bytes`] what `available` returns then, so a test can put a request short of
+/// memory on any host and give the memory back when a worker is ended. Only the calling thread
+/// reads them: a request is admitted on the thread that makes it. Restored when `f` returns or
+/// panics. Tests only.
+#[cfg(any(test, feature = "testing"))]
+pub fn with_test_host_memory<R>(
+    total: u64,
+    available: impl Fn() -> u64 + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<u64>, Option<std::rc::Rc<dyn Fn() -> u64>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MEM_TOTAL_OVERRIDE.with(|o| o.set(self.0));
+            MEM_AVAILABLE_OVERRIDE.with(|o| *o.borrow_mut() = self.1.take());
+        }
+    }
+    let available: std::rc::Rc<dyn Fn() -> u64> = std::rc::Rc::new(available);
+    let _restore = Restore(
+        MEM_TOTAL_OVERRIDE.with(|o| o.replace(Some(total))),
+        MEM_AVAILABLE_OVERRIDE.with(|o| o.borrow_mut().replace(available)),
+    );
+    f()
+}
+
+/// The RAM a test set for this thread (`with_mem_total`, `with_test_host_memory`), if any.
+#[cfg(any(test, feature = "testing"))]
 fn mem_total_override() -> Option<u64> {
     MEM_TOTAL_OVERRIDE.with(|o| o.get())
 }
 
+/// The free memory a test set for this thread (`with_test_host_memory`), if any, read now.
+#[cfg(any(test, feature = "testing"))]
+fn mem_available_override() -> Option<u64> {
+    // Not called under the borrow: it may read memory figures itself.
+    let available = MEM_AVAILABLE_OVERRIDE.with(|o| o.borrow().clone())?;
+    Some(available())
+}
+
 /// `available`, at most a test's RAM for this thread (`with_mem_total`).
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 fn within_mem_total_override(available: Option<u64>) -> Option<u64> {
     match mem_total_override() {
         Some(total) => available.map(|a| a.min(total)),
@@ -330,7 +459,7 @@ fn within_mem_total_override(available: Option<u64>) -> Option<u64> {
 }
 
 /// `available` as it is (only a test sets a RAM, `with_mem_total`).
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "testing")))]
 #[inline]
 fn within_mem_total_override(available: Option<u64>) -> Option<u64> {
     available
@@ -433,6 +562,10 @@ pub(crate) fn sysctl_string(name: &str) -> Option<String> {
 /// separately (`commit_figures`): most of a CUDA prover's commit is VRAM that is never in RAM.
 #[cfg(windows)]
 pub fn mem_available_bytes() -> Option<u64> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(available) = mem_available_override() {
+        return Some(available);
+    }
     let available = win32::memory_status().map(|s| s.avail_phys);
     within_mem_total_override(available)
 }
@@ -440,7 +573,7 @@ pub fn mem_available_bytes() -> Option<u64> {
 /// Windows: physical memory.
 #[cfg(windows)]
 pub fn mem_total_bytes() -> Option<u64> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     if let Some(total) = mem_total_override() {
         return Some(total);
     }
@@ -575,9 +708,92 @@ pub fn page_file_growth(page_files: &[(u64, u64, Option<u64>)]) -> u64 {
 /// Free disk space a growing page file is not counted on to take.
 pub const PAGE_FILE_DISK_MARGIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// [`page_file_growth`] for a claim: each page file's disk (`page_files`: drive such as `C:`, then
+/// [`page_file_growth`]'s figures) less what `held` says the miner has promised on that drive
+/// already (a proof's segment files: [`set_disk_held`]). The same free bytes are then counted once:
+/// as room for the page file to grow or as room for a proof's files, never as both.
+pub fn page_file_growth_beside(
+    page_files: &[(Option<String>, u64, u64, Option<u64>)],
+    held: &[(String, u64)],
+) -> u64 {
+    let files: Vec<(u64, u64, Option<u64>)> = page_files
+        .iter()
+        .map(|(drive, current, maximum, disk_free)| {
+            let on_drive = drive.as_deref().map_or(0, |drive| {
+                held.iter()
+                    .filter(|(d, _)| d.eq_ignore_ascii_case(drive))
+                    .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes))
+            });
+            (
+                *current,
+                *maximum,
+                disk_free.map(|f| f.saturating_sub(on_drive)),
+            )
+        })
+        .collect();
+    page_file_growth(&files)
+}
+
+/// Reads what the miner has promised on each drive (`C:`, bytes) for files it will write.
+pub type DiskHeldReader = fn() -> Vec<(String, u64)>;
+
+/// What the miner has promised on each drive for files it will write: registered once at startup
+/// by the miner ([`set_disk_held`]); none when not registered.
+static DISK_HELD: std::sync::OnceLock<DiskHeldReader> = std::sync::OnceLock::new();
+
+/// At startup: how to read the disk space the miner has promised on each drive (`C:`) for files it
+/// will write, such as a proof's risc0 segments. A claim's commit figures
+/// ([`claim_commit_figures`]) do not count on a page file growing into it.
+pub fn set_disk_held(read: DiskHeldReader) {
+    let _ = DISK_HELD.set(read);
+}
+
+/// What [`set_disk_held`]'s reader says now.
+#[cfg(windows)]
+fn disk_held() -> Vec<(String, u64)> {
+    DISK_HELD.get().map_or_else(Vec::new, |read| read())
+}
+
+/// The promised disk space changed (a reservation made or given back): the next claim reads it
+/// again rather than a cached figure.
+pub fn disk_held_changed() {
+    #[cfg(windows)]
+    win32::forget_claim_growth();
+}
+
+/// How large the page files are now, in bytes, summed (Windows; `None` elsewhere or where they
+/// cannot be read): a page file that grew during a proof attempt took that much of its disk.
+pub fn page_files_size() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let files = win32::page_files();
+        (!files.is_empty()).then(|| {
+            files
+                .iter()
+                .fold(0u64, |sum, (current, _, _)| sum.saturating_add(*current))
+        })
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// The commit figures a CLAIM is weighed against (Windows): [`commit_figures`], with the page files'
+/// growth counted only into disk space the miner has not promised to a proof's files already
+/// ([`page_file_growth_beside`]). Not for a proof already held: its start is admitted on
+/// [`commit_figures`], as before, so a lock is never refused at its start for this.
+#[cfg(windows)]
+pub fn claim_commit_figures() -> Option<CommitFigures> {
+    win32::memory_status_with_claim_growth().map(|s| commit_figures_of(&s))
+}
+
+#[cfg(not(windows))]
+pub fn claim_commit_figures() -> Option<CommitFigures> {
+    None
+}
+
 /// Physical memory, in bytes (`mem_total_bytes`, read without the cgroup or commit question).
 pub fn physical_total_bytes() -> Option<u64> {
-    #[cfg(all(windows, test))]
+    #[cfg(all(windows, any(test, feature = "testing")))]
     if let Some(total) = mem_total_override() {
         return Some(total);
     }
@@ -648,8 +864,8 @@ pub struct WindowsMemoryStatus {
 /// What a process tree holds, in bytes (`tree_memory`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreeMemory {
-    /// Committed now (private commit charge, `PagefileUsage`), which on Windows includes the VRAM
-    /// the processes allocated.
+    /// Committed now (private commit charge, `PagefileUsage`, which on Windows includes the VRAM
+    /// the processes allocated, and the kernel pool charged to them).
     pub commit: u64,
     /// In RAM now: the private working set (pinned memory included), not the pages shared with
     /// other processes.
@@ -666,10 +882,9 @@ pub fn tree_memory(root: u32, root_started: Option<u64>) -> Option<TreeMemory> {
     let mut sum = TreeMemory::default();
     let mut root_read = false;
     for (pid, started) in tree {
-        let Some(process) = win32::open(
-            pid,
-            win32::PROCESS_QUERY_LIMITED_INFORMATION | win32::PROCESS_VM_READ,
-        ) else {
+        // Query rights only (`win32::Process::memory`): a process a Low worker starts grants this
+        // user no more, and asking for `PROCESS_VM_READ` too skipped it.
+        let Some(process) = win32::open(pid, win32::PROCESS_QUERY_LIMITED_INFORMATION) else {
             continue;
         };
         // The number may have been reused since the tree was walked.
@@ -684,6 +899,87 @@ pub fn tree_memory(root: u32, root_started: Option<u64>) -> Option<TreeMemory> {
         sum.ram = sum.ram.saturating_add(m.ram);
     }
     root_read.then_some(sum)
+}
+
+/// What processes hold of the host's commit and RAM, in bytes, as the miner reads them by job
+/// (`job_commit_of`, `ours_now`), not by the parent walk: a worker's job holds everything it ever
+/// started (no process breaks away), whatever its parent or the access it grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CommitHeld {
+    /// Committed privately (the job's own accounting where it is asked; under WDDM the VRAM the
+    /// processes allocated is in it), and charged to their pool quotas.
+    pub private: u64,
+    /// Taken by the pagefile-backed sections the processes hold or map (`SharedCommitUsage`),
+    /// counted once for every process that holds one: SP1's portable executor maps its trace chunks
+    /// so (memmap2's anonymous map), and so can any process, for commit no private figure shows.
+    pub shared: u64,
+    /// In RAM: their private working sets.
+    pub ram: u64,
+    /// Whether every one of the processes could be read (a process may refuse the miner; a Windows
+    /// that does not report shared commit reads none). If not, the figures are floors.
+    pub complete: bool,
+}
+
+impl CommitHeld {
+    /// All of it: private and section commit.
+    pub fn commit(&self) -> u64 {
+        self.private.saturating_add(self.shared)
+    }
+
+    #[cfg(windows)]
+    fn add(&mut self, other: CommitHeld) {
+        self.private = self.private.saturating_add(other.private);
+        self.shared = self.shared.saturating_add(other.shared);
+        self.ram = self.ram.saturating_add(other.ram);
+        self.complete &= other.complete;
+    }
+}
+
+/// How far the host's commit grew for something other than the miner's own processes between two
+/// readings: `committed` is the commit limit less free commit (the page file growing or shrinking
+/// moves neither), `ours` what every worker's job and the miner itself held (`ours_now`), at the
+/// start and now. `None` when either reading of ours is not complete: what could not be read may
+/// be what grew.
+///
+/// The private part counts as its growth. Section commit counts in full as it is now, not as its
+/// growth: a section is counted once for every process of ours that holds it, so a growth figure
+/// could be lowered by spreading a section over more of them before and closing it after, and a
+/// worker could then make commit it took itself read as another's. Taken whole, the sections ours
+/// hold now only ever lower the result. Commit a worker leaves in no process the miner reads (a
+/// handle given to another program's process, kernel memory charged to no process) is not
+/// attributed to it, so the answer is the miner's best reading, not a proof of whose doing it was.
+pub fn foreign_commit_growth(
+    committed_start: u64,
+    ours_start: CommitHeld,
+    committed_now: u64,
+    ours_now: CommitHeld,
+) -> Option<u64> {
+    if !(ours_start.complete && ours_now.complete) {
+        return None;
+    }
+    let grew = i128::from(committed_now) - i128::from(committed_start);
+    let ours_grew = i128::from(ours_now.private) - i128::from(ours_start.private);
+    let foreign = grew - ours_grew - i128::from(ours_now.shared);
+    Some(u64::try_from(foreign.max(0)).unwrap_or(u64::MAX))
+}
+
+/// Windows: what worker `pid`'s job (`netwatch::register_job`) holds now (`CommitHeld`): every process
+/// in it and its nested jobs. `None` when the worker has no job the miner holds.
+#[cfg(windows)]
+pub fn job_commit_of(pid: u32) -> Option<CommitHeld> {
+    let job = crate::netwatch::job_of(pid)?;
+    Some(win32::job_held(&job))
+}
+
+/// Windows: what the miner's own processes hold now (`CommitHeld`): every live worker's job,
+/// proving or measuring, and the miner itself.
+#[cfg(windows)]
+pub fn ours_now() -> CommitHeld {
+    let mut held = win32::own_held();
+    for (_, job) in crate::netwatch::worker_jobs() {
+        held.add(win32::job_held(&job));
+    }
+    held
 }
 
 /// Pull one `kB` field out of `/proc/meminfo` and return it in bytes.
@@ -709,10 +1005,20 @@ pub(crate) fn parse_meminfo_kb(text: &str, key: &str) -> Option<u64> {
 ///
 /// `None` when PSI is unavailable (`CONFIG_PSI` off, or an old kernel), in which case callers must
 /// fall back to a free-memory floor rather than treating the absence as "no pressure".
+#[cfg(not(windows))]
 pub fn memory_stall_percent() -> Option<f64> {
     parse_pressure_full_avg10(&std::fs::read_to_string("/proc/pressure/memory").ok()?)
 }
 
+/// Windows has no PSI: unavailable, so the callers use the free-memory floor. Not read: there a
+/// path rooted at `/` is relative to the current drive, and any local account may create
+/// `\proc\pressure\memory` at its root, whose line would then hold every claim back.
+#[cfg(windows)]
+pub fn memory_stall_percent() -> Option<f64> {
+    None
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn parse_pressure_full_avg10(text: &str) -> Option<f64> {
     for line in text.lines() {
         if !line.starts_with("full ") {
@@ -756,6 +1062,7 @@ pub(crate) fn parse_oom_kill(text: &str) -> Option<u64> {
 ///
 /// Our own cgroup is not enough: an adopted worker lives in a SIBLING scope under `app.slice`, not
 /// under us. We walk up to a level that contains both.
+#[cfg(not(windows))]
 fn oom_events_path() -> Option<std::path::PathBuf> {
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     // cgroup v2: a single line, "0::/path".
@@ -777,6 +1084,13 @@ fn oom_events_path() -> Option<std::path::PathBuf> {
             return Some(candidate);
         }
     }
+    None
+}
+
+/// Windows has no cgroups (a path rooted at `/` there names a folder at the current drive's root,
+/// which any local account may create): no counter, so a kill is not attributed to the host.
+#[cfg(windows)]
+fn oom_events_path() -> Option<std::path::PathBuf> {
     None
 }
 
@@ -896,7 +1210,9 @@ pub fn cap_process_memory(pid: u32, unit_hint: &str, max_bytes: u64) -> Result<S
         "0",
     ]);
     match zkminer_prover_protocol::proc::output_with_timeout(&mut cmd, CAP_TIMEOUT, 16 * 1024) {
-        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. } => Ok(unit),
+        // The exit status is the answer: nothing reads busctl's output, whole or not.
+        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
+        | zkminer_prover_protocol::proc::Outcome::Incomplete { success: true, .. } => Ok(unit),
         other => Err(other.describe()),
     }
 }
@@ -924,6 +1240,7 @@ pub(crate) fn sanitize_unit(s: &str) -> String {
 ///   allocated after the move. Workers are adopted within milliseconds of `spawn`, having allocated
 ///   almost nothing, so the undercount is negligible — but it is also why `cap_process_memory`'s
 ///   ceiling is not retroactive.
+#[cfg(not(windows))]
 pub fn peak_memory_of_pid(pid: u32, expected_unit: Option<&str>) -> Option<u64> {
     let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     let rel = cg.lines().next()?.rsplit_once("::").map(|(_, p)| p)?.trim();
@@ -951,6 +1268,13 @@ pub fn peak_memory_of_pid(pid: u32, expected_unit: Option<&str>) -> Option<u64> 
         .join(rel.trim_start_matches('/'))
         .join("memory.peak");
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Windows has no cgroups: not measured. (A path rooted at `/` there names a folder at the current
+/// drive's root, which any local account may create.)
+#[cfg(windows)]
+pub fn peak_memory_of_pid(_pid: u32, _expected_unit: Option<&str>) -> Option<u64> {
+    None
 }
 
 /// Bytes this worker's cgroup holds in ANONYMOUS memory right now.
@@ -1104,16 +1428,18 @@ pub fn process_group_peak_bytes(proc_root: &std::path::Path, pgid: i32) -> Optio
         // Group membership FIRST: `stat` is one short line, `status` is ~60, and on a busy host
         // most of `/proc` is not ours. Reading `status` for every pid and then discarding it would
         // be the wrong order.
-        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+        // As bytes: both files carry the process's name, which it sets itself and need not be
+        // UTF-8 (see `identity_of_stat`); read as text, such a process would be left out of the sum.
+        let Ok(stat) = std::fs::read(e.path().join("stat")) else {
             continue;
         };
-        if group_of_stat(&stat) != Some(pgid) {
+        if group_of_stat(&String::from_utf8_lossy(&stat)) != Some(pgid) {
             continue;
         }
-        let Ok(status) = std::fs::read_to_string(e.path().join("status")) else {
+        let Ok(status) = std::fs::read(e.path().join("status")) else {
             continue;
         };
-        if let Some(kb) = parse_status_kb(&status, "VmHWM") {
+        if let Some(kb) = parse_status_kb(&String::from_utf8_lossy(&status), "VmHWM") {
             total = total.saturating_add(kb);
             found = true;
         }
@@ -1169,12 +1495,26 @@ pub(crate) fn proc_identity(pid: u32) -> Option<ProcIdentity> {
     if pid == 0 {
         return None;
     }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    Some(ProcIdentity {
-        ppid: parent_of_stat(&stat)?,
-        pgid: group_of_stat(&stat)?,
-        start: starttime_of_stat(&stat)?,
-    })
+    let (ppid, pgid, start) = identity_of_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)?;
+    Some(ProcIdentity { ppid, pgid, start })
+}
+
+/// `(parent pid, process group, start time)` from the bytes of a `/proc/<pid>/stat` line.
+///
+/// Bytes, not text. The line's second field is the thread's name, which the process sets itself
+/// (`prctl(PR_SET_NAME)`, which the workers' confinement allows) and which need not be UTF-8. Read
+/// with `read_to_string`, one byte `0xff` in it made the whole file unreadable, the process "gone",
+/// and every check built on this answer "not ours": a worker that a guest took over could make
+/// itself unfindable that way. The numbers are read past the last `)`, so nothing the name holds
+/// (spaces, parentheses, bytes that are not text) moves them.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) fn identity_of_stat(stat: &[u8]) -> Option<(i32, i32, u64)> {
+    let stat = String::from_utf8_lossy(stat);
+    Some((
+        parent_of_stat(&stat)?,
+        group_of_stat(&stat)?,
+        starttime_of_stat(&stat)?,
+    ))
 }
 
 /// `ProcIdentity` from `proc_pidinfo(PROC_PIDTBSDINFO)`, `None` if the process is gone (or reaped:
@@ -1289,6 +1629,14 @@ pub fn pid_starttime(pid: u32) -> Option<u64> {
     win32::open(pid, win32::PROCESS_QUERY_LIMITED_INFORMATION)?.creation_time()
 }
 
+/// Windows: [`pid_starttime`] of the process `handle` is open on, for a caller that holds one
+/// already (a worker's, from its creation): no `OpenProcess` by pid, which the process's own access
+/// list can refuse.
+#[cfg(windows)]
+pub(crate) fn handle_starttime(handle: std::os::windows::io::RawHandle) -> Option<u64> {
+    win32::creation_time_of(handle)
+}
+
 /// Windows: terminate `pid` if it is still our worker, which Unix does with `kill(-pid, SIGKILL)`
 /// after `pid_is_our_worker`. One handle serves both the identity check and the kill, and an open
 /// handle keeps its process's pid from being reused, so no other process can be hit in between.
@@ -1386,7 +1734,6 @@ mod win32 {
     use std::ffi::c_void;
 
     pub const PROCESS_TERMINATE: u32 = 0x0001;
-    pub const PROCESS_VM_READ: u32 = 0x0010;
     pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[repr(C)]
@@ -1458,6 +1805,35 @@ mod win32 {
     static GROWTH: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
         std::sync::Mutex::new(None);
 
+    /// `memory_status`, with how far the page files can grow into disk space the miner has not
+    /// promised to a proof's files (`super::page_file_growth_beside`), for a claim
+    /// (`super::claim_commit_figures`). Read at most every `GROWTH_REFRESH`, and again at once
+    /// after the promised space changed (`forget_claim_growth`) or a page file grew.
+    pub fn memory_status_with_claim_growth() -> Option<super::WindowsMemoryStatus> {
+        const GROWTH_REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
+        let mut status = memory_status()?;
+        let mut cached = CLAIM_GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+        status.commit_growth = match *cached {
+            Some((at, growth)) if at.elapsed() < GROWTH_REFRESH => growth,
+            _ => {
+                let growth =
+                    super::page_file_growth_beside(&page_files_by_drive(), &super::disk_held());
+                *cached = Some((std::time::Instant::now(), growth));
+                growth
+            }
+        };
+        Some(status)
+    }
+
+    /// The last claim growth read, and when (`memory_status_with_claim_growth`).
+    static CLAIM_GROWTH: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
+        std::sync::Mutex::new(None);
+
+    /// The disk space promised to proofs changed: the claim growth is read again.
+    pub fn forget_claim_growth() {
+        *CLAIM_GROWTH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
     const MEM_RELEASE: u32 = 0x8000;
@@ -1479,6 +1855,7 @@ mod win32 {
         unsafe { VirtualFree(p, 0, MEM_RELEASE) };
         // The page file just grew: the growth left is less than the cached figure.
         *GROWTH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        forget_claim_growth();
         true
     }
 
@@ -1492,6 +1869,14 @@ mod win32 {
     /// `NtQuerySystemInformation(SystemPageFileInformationEx)`, which needs no privilege. Empty when
     /// it cannot be read: the page files are then not counted on to grow.
     pub fn page_files() -> Vec<(u64, u64, Option<u64>)> {
+        page_files_by_drive()
+            .into_iter()
+            .map(|(_, current, maximum, disk)| (current, maximum, disk))
+            .collect()
+    }
+
+    /// `page_files`, each with the drive it is on (`C:`) where its name gives one.
+    pub fn page_files_by_drive() -> Vec<(Option<String>, u64, u64, Option<u64>)> {
         // The layout read below is the 64-bit one.
         if cfg!(not(target_pointer_width = "64")) {
             return Vec::new();
@@ -1570,10 +1955,11 @@ mod win32 {
             let disk = if drive.is_some() && seen.contains(&drive) {
                 Some(0)
             } else {
-                seen.push(drive);
+                seen.push(drive.clone());
                 disk_free_of(&name)
             };
             out.push((
+                drive,
                 u64::from(total) * PAGE_FILE_PAGE,
                 u64::from(maximum) * PAGE_FILE_PAGE,
                 disk,
@@ -1733,6 +2119,8 @@ mod win32 {
             kernel: *mut FileTime,
             user: *mut FileTime,
         ) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn IsProcessInJob(process: *mut c_void, job: *mut c_void, result: *mut i32) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -1753,21 +2141,32 @@ mod win32 {
         (!handle.is_null()).then_some(Process(handle))
     }
 
+    /// When the process `handle` is open on was created (a FILETIME).
+    pub fn creation_time_of(handle: *mut c_void) -> Option<u64> {
+        let mut times: [FileTime; 4] = Default::default();
+        let [creation, exit, kernel, user] = &mut times;
+        let ok = unsafe { GetProcessTimes(handle, creation, exit, kernel, user) };
+        (ok != 0).then(|| (u64::from(times[0].high) << 32) | u64::from(times[0].low))
+    }
+
     impl Process {
         pub fn creation_time(&self) -> Option<u64> {
-            let mut times: [FileTime; 4] = Default::default();
-            let [creation, exit, kernel, user] = &mut times;
-            let ok = unsafe { GetProcessTimes(self.0, creation, exit, kernel, user) };
-            (ok != 0).then(|| (u64::from(times[0].high) << 32) | u64::from(times[0].low))
+            creation_time_of(self.0)
         }
 
         pub fn terminate(&self) -> bool {
             unsafe { TerminateProcess(self.0, 1) != 0 }
         }
 
-        /// What the process holds now (`super::TreeMemory`): its private commit charge and its
-        /// private working set, in bytes. Needs `PROCESS_QUERY_LIMITED_INFORMATION |
-        /// PROCESS_VM_READ`.
+        /// What the process holds now (`super::TreeMemory`): its private commit charge with the
+        /// kernel pool charged to it, and its private working set, in bytes. Needs
+        /// `PROCESS_QUERY_LIMITED_INFORMATION` only, though the documentation also names
+        /// `PROCESS_VM_READ` (`K32GetProcessMemoryInfo` reads counters the kernel keeps for the
+        /// process, for which the query right is enough: measured on Windows 11). The rest is never asked for: a process
+        /// a Low worker starts (SP1's `sp1-gpu-server`) grants this user no more
+        /// (`windows_sandbox::LOW_CHILD_USER_RIGHTS`), and an open asking for `PROCESS_VM_READ` too
+        /// was refused, so an idle server's 37 GB read as nobody's: its slot's next SP1 proof was
+        /// charged for the memory it would reuse, and refused for as long as the server stayed warm.
         pub fn memory(&self) -> Option<super::TreeMemory> {
             let mut counters = ProcessMemoryCountersEx2 {
                 cb: std::mem::size_of::<ProcessMemoryCountersEx2>() as u32,
@@ -1780,8 +2179,13 @@ mod win32 {
                 0 => counters.working_set_size,
                 private => private,
             };
+            // Kernel pool takes system commit as private commit does (unread pipe writes hold it,
+            // for one), and no private figure shows it.
+            let pools = counters
+                .quota_paged_pool_usage
+                .saturating_add(counters.quota_non_paged_pool_usage);
             (ok != 0).then_some(super::TreeMemory {
-                commit: counters.pagefile_usage as u64,
+                commit: (counters.pagefile_usage as u64).saturating_add(pools as u64),
                 ram: ram as u64,
             })
         }
@@ -1791,6 +2195,93 @@ mod win32 {
         fn drop(&mut self) {
             unsafe { CloseHandle(self.0) };
         }
+    }
+
+    /// What the process `handle` is open on holds (`super::CommitHeld`), and its `PagefileUsage`
+    /// apart. Not complete when it cannot be read, or this Windows does not report shared commit
+    /// (`PROCESS_MEMORY_COUNTERS_EX2` written back shorter, the field left as it was).
+    fn held_by(handle: *mut c_void) -> (super::CommitHeld, u64) {
+        const UNTOUCHED: u64 = u64::MAX;
+        let size = std::mem::size_of::<ProcessMemoryCountersEx2>() as u32;
+        let mut counters = ProcessMemoryCountersEx2 {
+            cb: size,
+            shared_commit_usage: UNTOUCHED,
+            ..Default::default()
+        };
+        // SAFETY: a valid process handle; `counters` is sized by `cb`.
+        if unsafe { K32GetProcessMemoryInfo(handle, &mut counters, size) } == 0 {
+            return (super::CommitHeld::default(), 0);
+        }
+        let shared = (counters.cb >= size && counters.shared_commit_usage != UNTOUCHED)
+            .then_some(counters.shared_commit_usage);
+        let ram = match counters.private_working_set_size {
+            0 => counters.working_set_size,
+            private => private,
+        };
+        let pools = counters
+            .quota_paged_pool_usage
+            .saturating_add(counters.quota_non_paged_pool_usage);
+        (
+            super::CommitHeld {
+                private: (counters.pagefile_usage as u64).saturating_add(pools as u64),
+                shared: shared.unwrap_or(0),
+                ram: ram as u64,
+                complete: shared.is_some(),
+            },
+            counters.pagefile_usage as u64,
+        )
+    }
+
+    /// What this process (the miner) holds now.
+    pub fn own_held() -> super::CommitHeld {
+        // SAFETY: the pseudo-handle of this process needs no closing.
+        held_by(unsafe { GetCurrentProcess() }).0
+    }
+
+    /// What every process in `job` and its nested jobs holds now (`super::CommitHeld`). Private
+    /// commit by the job's own accounting where it answers (`windows_job::job_private_commit`, which
+    /// counts a process that refuses to be opened too), else by its processes; the rest by its
+    /// processes, each checked to be in the job still (a number from the job's list may be another
+    /// process's by the time it is opened). A process that exited meanwhile holds nothing; one that
+    /// refuses to be opened, or a list that cannot be read, makes the figure incomplete.
+    pub fn job_held(job: &std::os::windows::io::OwnedHandle) -> super::CommitHeld {
+        use std::os::windows::io::AsRawHandle;
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        let Ok(pids) = crate::netwatch::job_pids(job) else {
+            return super::CommitHeld::default();
+        };
+        let mut held = super::CommitHeld {
+            complete: true,
+            ..Default::default()
+        };
+        let mut pagefile = 0u64;
+        for pid in pids {
+            let Some(process) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+                // Gone: it holds nothing. Refused: what it holds is not known.
+                if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER) {
+                    held.complete = false;
+                }
+                continue;
+            };
+            let mut member = 0i32;
+            // SAFETY: valid process and job handles; `member` is this call's own.
+            if unsafe { IsProcessInJob(process.0, job.as_raw_handle(), &mut member) } == 0 {
+                held.complete = false;
+                continue;
+            }
+            if member == 0 {
+                continue;
+            }
+            let (one, one_pagefile) = held_by(process.0);
+            held.add(one);
+            pagefile = pagefile.saturating_add(one_pagefile);
+        }
+        // Its pool quotas stay as read; its private commit is the job's, when the job answers.
+        if let Some((now, _)) = crate::windows_job::job_private_commit(job) {
+            let pools = held.private.saturating_sub(pagefile);
+            held.private = now.max(pagefile).saturating_add(pools);
+        }
+        held
     }
 }
 
@@ -2249,6 +2740,28 @@ pub fn queued_claim_fits(set: u64, reserve: u64, available: u64, returning: u64)
     set.saturating_add(reserve) <= available.saturating_add(returning)
 }
 
+/// What a queued claim may count on getting back from the proofs of ours running now, as a term
+/// of [`queued_claim_fits`]'s `returning`: `charged` is what they are charged on the ledger (each
+/// one's whole expected peak), `held` what their workers hold now.
+///
+/// A proof gives back what it holds. Its charge is that plus what it has still to allocate, and
+/// that part will first come out of the very free memory the gate adds this term to. So the
+/// charge is the right term only where free memory is already taken net of the growth to come
+/// (`available_net_of_growth`: Windows, `WorkerPool::admission_available`); elsewhere it is what
+/// the workers hold, and never more than the charge.
+///
+/// Counting the charge there passed claims that could never run. 40 GiB free when idle, an SP1
+/// job that needs 39.9 GiB and the 3 GiB reserve: refused, rightly, while idle. Beside a RISC
+/// Zero proof charged 32 GiB and holding 12, the gate read 28 GiB free and 32 coming back,
+/// claimed the job, and its proof then waited, did not fit, and was released at the penalty.
+pub fn returning_from_proofs(charged: u64, held: u64, available_net_of_growth: bool) -> u64 {
+    if available_net_of_growth {
+        charged
+    } else {
+        held.min(charged)
+    }
+}
+
 /// The host memory one card's real proofs have reached, by the po2 they proved at (`BASELINE_PO2`
 /// for a proof given none), in bytes. Windows only: see `learned_host_peak`.
 pub type LearnedPeaks = std::collections::BTreeMap<u8, u64>;
@@ -2258,9 +2771,8 @@ pub type LearnedPeaks = std::collections::BTreeMap<u8, u64>;
 pub const LEARNED_PEAK_MARGIN_EIGHTHS: u64 = 9;
 
 /// Note that a proof at `po2` on a card peaked at `peak`; whether the card's figure for that po2
-/// rose. A worker's peak is its lifetime high-water mark, so a later reading never describes less
-/// than an earlier one of the same worker; a lower one comes from a respawned worker, and the
-/// higher figure stands.
+/// rose. The higher figure stands. What a settled proof teaches a card goes through
+/// [`learn_peak`] instead.
 pub fn note_learned_peak(learned: &mut LearnedPeaks, po2: Option<u8>, peak: u64) -> bool {
     let slot = learned.entry(po2.unwrap_or(BASELINE_PO2)).or_insert(0);
     let rose = peak > *slot;
@@ -2268,11 +2780,39 @@ pub fn note_learned_peak(learned: &mut LearnedPeaks, po2: Option<u8>, peak: u64)
     rose
 }
 
+/// What one settled proof at `po2` that peaked at `peak` teaches a card (`learned`), whose figure
+/// without any is `published` (the default, or its benchmark's), in the units `learned` keeps (a
+/// raw peak: the charge adds [`LEARNED_PEAK_MARGIN_EIGHTHS`]); whether the figure changed. A card's
+/// figure follows its proofs, not one job's:
+/// * the first is never below what charges `published`: one proof whose worker kept part of what it
+///   held out of the samples does not lower the default;
+/// * one proof raises it by an eighth at most over the larger of that and what it was, so a job that
+///   held more than its card needs (a guest's own buffers, which it can make as large as it likes)
+///   does not set every later job's charge for good;
+/// * a proof that peaked below it lowers it by an eighth of the difference, so a raise is undone
+///   over a few dozen ordinary proofs, as is a default above what the card's proofs take.
+pub fn learn_peak(learned: &mut LearnedPeaks, po2: Option<u8>, peak: u64, published: u64) -> bool {
+    let at = po2.unwrap_or(BASELINE_PO2);
+    // The raw figure whose charge is `published`.
+    let base = published / LEARNED_PEAK_MARGIN_EIGHTHS * 8;
+    let capped = |from: u64| from.max(base) / 8 * 9;
+    let old = learned.get(&at).copied();
+    let new = match old {
+        // An eighth above `base` is `published` itself.
+        None => peak.clamp(base, published.max(base)),
+        Some(figure) if peak > figure => peak.min(capped(figure)),
+        Some(figure) => figure - (figure - peak) / 8,
+    };
+    learned.insert(at, new);
+    old != Some(new)
+}
+
 /// What a proof at `po2` is charged on a card whose real proofs reached `learned`, or `None` when
 /// none of them says (no proof there yet at this po2 or above). A peak is what the worker and every
 /// process it started held AT ONCE (`LowWater::tree_peak`), which is what the host must hold. It is
 /// sampled, so a spike shorter than `LOW_WATER_SAMPLE` can be missed; the margin covers some of
-/// that, and a proof that runs the host out drops the card's figure (`forget_learned_host_peak`).
+/// that, and a proof that runs the host out raises the card's figure
+/// (`WorkerPool::raise_learned_after_shortage`).
 /// The sum of each process's lifetime peak is no floor for it: SP1's Groth16 helper exits, taking
 /// its peak along, and the sampled figure came in above that sum.
 ///
@@ -2311,6 +2851,79 @@ pub fn learned_host_peak(learned: &LearnedPeaks, po2: Option<u8>, host_total: u6
 /// to distinguish it from "not benchmarked yet".
 pub fn admissible_unmeasured_peak_for(backend: &str, host_total: u64) -> u64 {
     unmeasured_peak_for(backend).min(max_admissible_budget(host_total))
+}
+
+/// A card's raw learned figure (`LearnedPeaks`) after a proof ran the host short of it
+/// (`WorkerPool::raise_learned_after_shortage`): an eighth above `old`, and no less than
+/// `published`, but never past what charges `ceiling` (`learned_host_peak` charges a raw figure an
+/// eighth more): a shortage alone must not take a figure to where the host can never admit the
+/// proof (`ram_never_admitted`, `commit_never_admitted`). A shortage says the figure fell short; it
+/// does not say the host is too small, and with no proof admitted nothing would lower it again.
+/// Never below `old`, which settled proofs taught.
+pub fn raised_after_shortage(old: u64, published: u64, ceiling: u64) -> u64 {
+    let raised = (old / 8)
+        .saturating_mul(LEARNED_PEAK_MARGIN_EIGHTHS)
+        .max(published);
+    raised
+        .min(ceiling / LEARNED_PEAK_MARGIN_EIGHTHS * 8)
+        .max(old)
+}
+
+/// Cap every raw figure in `learned` so that what it charges (an eighth more, `learned_host_peak`)
+/// is no more than `ceiling`, the same bound a raise after a shortage keeps to
+/// (`raised_after_shortage`); whether any was lowered. For figures read from disk: an older build
+/// raised them without a bound, and one past what the host can admit would refuse its zkVM here
+/// for good (`WorkerPool::host_never_holds`).
+pub fn cap_learned(learned: &mut LearnedPeaks, ceiling: u64) -> bool {
+    let cap = ceiling / LEARNED_PEAK_MARGIN_EIGHTHS * 8;
+    let mut lowered = false;
+    for figure in learned.values_mut() {
+        if *figure > cap {
+            *figure = cap;
+            lowered = true;
+        }
+    }
+    lowered
+}
+
+/// Why a proof can never be admitted on this host (`WorkerPool::host_never_holds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTooSmall {
+    /// RAM, or commit.
+    pub kind: zkminer_prover_protocol::types::HostMemoryKind,
+    /// What the proof takes of it at its peak, by its card's figure, in bytes.
+    pub need: u64,
+    /// The most of it this host has: its RAM, or what it can ever commit (`CommitFigures::total`).
+    pub total: u64,
+    /// Whether `need` is a figure this card learned here (`host_peaks.json`), not the default.
+    pub learned: bool,
+}
+
+/// Windows: whether a proof that takes `need` bytes of RAM at its peak is past what a host with
+/// `total` bytes of RAM can realistically admit (`max_admissible_budget`), where its charge would be
+/// cut. On Linux a ceiling stands behind a cut charge (the worker's cgroup ends a proof that takes
+/// more, and the attempt says so); on Windows nothing does: the proof takes its real figure and
+/// the PC pages, the proof's working set and the desktop's trimmed, rather than the proof failing.
+/// So there such a proof is not admitted at all.
+pub fn ram_never_admitted(need: u64, total: u64) -> bool {
+    need > max_admissible_budget(total)
+}
+
+/// Windows: whether a proof that commits `need` bytes at its peak can never be admitted on a host
+/// that can commit `total` bytes at most (`CommitFigures::total`: RAM and the page files at their
+/// largest, within their disks' free space), with the reserve kept for Windows. However long it
+/// waited, it would fail at the commit limit.
+pub fn commit_never_admitted(need: u64, total: u64) -> bool {
+    need.saturating_add(DEFAULT_HOST_RESERVE_BYTES) > total
+}
+
+/// The page file, in bytes, that a host with `ram` bytes of RAM needs for a proof that commits
+/// `need` beside the `others` bytes its other programs commit, with the reserve kept for Windows:
+/// 0 when RAM alone holds it.
+pub fn page_file_to_hold(need: u64, others: u64, ram: u64) -> u64 {
+    need.saturating_add(others)
+        .saturating_add(DEFAULT_HOST_RESERVE_BYTES)
+        .saturating_sub(ram)
 }
 
 /// Turn a raw measurement into a budget.
@@ -2382,12 +2995,13 @@ pub struct MemoryLedger {
 }
 
 /// One tracked admission: on `slot`, `increment` bytes beyond the `resident_at` its worker held
-/// when admitted.
+/// when admitted, of a reservation of `bytes`.
 #[derive(Debug, Clone)]
 struct Tracked {
     slot: String,
     increment: u64,
     resident_at: u64,
+    bytes: u64,
 }
 
 /// What admitted proofs have still to allocate: each one's increment, less what its worker has grown
@@ -2542,6 +3156,15 @@ impl MemoryLedger {
         self.tracked.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// What the tracked admissions reserve in all, in bytes: on Windows, the proofs in flight.
+    pub fn tracked_bytes(&self) -> u64 {
+        self.tracked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .fold(0u64, |sum, t| sum.saturating_add(t.bytes))
+    }
+
     /// What the tracked admissions have still to allocate (`pending_growth`), with `holding` reading
     /// what a slot's worker holds now.
     pub fn pending_growth(&self, holding: impl Fn(&str) -> Option<u64>) -> u64 {
@@ -2590,6 +3213,7 @@ impl MemoryLedger {
                 slot: slot.to_string(),
                 increment: bytes.saturating_sub(resident),
                 resident_at: resident,
+                bytes,
             },
         );
         reservation.tracked = Some(id);
@@ -2668,27 +3292,90 @@ pub fn classify_pressure(stall_pct: Option<f64>, available: u64, total: u64) -> 
 /// Given a worker (`tree`: its pid and start time), it also samples what the worker and every
 /// process it started hold AT ONCE, committed and in RAM (`tree_peak`, `tree_ram_peak`): the
 /// proof's real peaks. A process's own lifetime peaks are no substitute: SP1's Groth16 helper exits
-/// with its own, and the processes' peaks need not coincide.
+/// with its own, and the processes' peaks need not coincide. Read by the worker's job
+/// (`job_commit_of`), which holds whatever the worker started, the pagefile-backed sections they hold
+/// counted as commit (SP1's executor maps its trace chunks so); by the parent walk only for a worker
+/// the miner holds no job of, which is then not a complete reading (`tree_complete`).
+///
+/// And at each sample with free commit at the low-water mark, how far the host's commit had grown
+/// since the start for something other than the miner's own processes (`foreign_shortage`).
 pub struct LowWater {
     start: Option<u64>,
-    lowest: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    tree_peak: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    tree_ram_peak: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    tree: Option<(u32, u64)>,
+    samples: std::sync::Arc<Samples>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// What the worker `tree` (pid, start time) and what it started hold now; Windows only.
-fn tree_memory_now(tree: Option<(u32, u64)>) -> Option<TreeMemory> {
-    #[cfg(windows)]
-    {
-        let (pid, started) = tree?;
-        tree_memory(pid, Some(started))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = tree;
-        None
+/// What a `LowWater` has seen, shared with its sampling thread.
+struct Samples {
+    tree: Option<(u32, u64)>,
+    /// The commit limit less free commit, and what the miner's own processes held (`ours_now`), at
+    /// the start: what `foreign_commit_growth` measures from. Windows only.
+    committed_start: Option<u64>,
+    ours_start: Option<CommitHeld>,
+    lowest: std::sync::atomic::AtomicU64,
+    /// The least physical memory seen free (Windows `ullAvailPhys`).
+    ram_lowest: std::sync::atomic::AtomicU64,
+    tree_peak: std::sync::atomic::AtomicU64,
+    tree_ram_peak: std::sync::atomic::AtomicU64,
+    /// A reading of the worker's processes missed one of them, or had no job to go by.
+    tree_incomplete: std::sync::atomic::AtomicBool,
+    /// The most the host's commit had grown for something other than the miner's own processes, at
+    /// a sample where free commit was at the low-water mark (`foreign_commit_growth`)...
+    foreign: std::sync::atomic::AtomicU64,
+    /// ... and whether such a sample could not tell.
+    foreign_unknown: std::sync::atomic::AtomicBool,
+}
+
+impl Samples {
+    /// Read the host's commit and the worker's processes once, and keep what matters. Windows only:
+    /// elsewhere there is no commit limit to read.
+    fn take(&self) {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::Ordering;
+            if let Some(status) = win32::memory_status() {
+                self.lowest.fetch_min(status.commit_free, Ordering::AcqRel);
+                self.ram_lowest
+                    .fetch_min(status.avail_phys, Ordering::AcqRel);
+                if status.commit_free <= HOST_SHORT_LOW_WATER_BYTES {
+                    let foreign = self
+                        .committed_start
+                        .zip(self.ours_start)
+                        .and_then(|(c, o)| {
+                            foreign_commit_growth(
+                                c,
+                                o,
+                                status.commit_limit.saturating_sub(status.commit_free),
+                                ours_now(),
+                            )
+                        });
+                    match foreign {
+                        Some(f) => {
+                            self.foreign.fetch_max(f, Ordering::AcqRel);
+                        }
+                        None => self.foreign_unknown.store(true, Ordering::Release),
+                    }
+                }
+            }
+            if let Some((pid, started)) = self.tree {
+                let held = job_commit_of(pid).unwrap_or_else(|| {
+                    let tree = tree_memory(pid, Some(started)).unwrap_or_default();
+                    CommitHeld {
+                        private: tree.commit,
+                        shared: 0,
+                        ram: tree.ram,
+                        complete: false,
+                    }
+                });
+                self.tree_peak.fetch_max(held.commit(), Ordering::AcqRel);
+                self.tree_ram_peak.fetch_max(held.ram, Ordering::AcqRel);
+                if !held.complete {
+                    self.tree_incomplete.store(true, Ordering::Release);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (self.tree, self.committed_start, self.ours_start);
     }
 }
 
@@ -2700,34 +3387,42 @@ impl LowWater {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::Arc;
         let tree = tree.filter(|(pid, started)| *pid != 0 && *started != 0);
+        #[cfg(windows)]
+        let (start, committed_start, ours_start) = match win32::memory_status() {
+            Some(s) => (
+                Some(s.commit_free),
+                Some(s.commit_limit.saturating_sub(s.commit_free)),
+                Some(ours_now()),
+            ),
+            None => (None, None, None),
+        };
+        #[cfg(not(windows))]
+        let (start, committed_start, ours_start) = (None, None, None);
         let watch = Self {
-            start: commit_bytes().map(|(_, free)| free),
-            lowest: Arc::new(AtomicU64::new(u64::MAX)),
-            tree_peak: Arc::new(AtomicU64::new(0)),
-            tree_ram_peak: Arc::new(AtomicU64::new(0)),
-            tree,
+            start,
+            samples: Arc::new(Samples {
+                tree,
+                committed_start,
+                ours_start,
+                lowest: AtomicU64::new(u64::MAX),
+                ram_lowest: AtomicU64::new(u64::MAX),
+                tree_peak: AtomicU64::new(0),
+                tree_ram_peak: AtomicU64::new(0),
+                tree_incomplete: AtomicBool::new(false),
+                foreign: AtomicU64::new(0),
+                foreign_unknown: AtomicBool::new(false),
+            }),
             stop: Arc::new(AtomicBool::new(false)),
         };
         if cfg!(windows) {
             watch.sample();
-            let (lowest, peak, ram_peak, stop) = (
-                watch.lowest.clone(),
-                watch.tree_peak.clone(),
-                watch.tree_ram_peak.clone(),
-                watch.stop.clone(),
-            );
+            let (samples, stop) = (watch.samples.clone(), watch.stop.clone());
             let spawned = std::thread::Builder::new()
                 .name("host-low-water".into())
                 .spawn(move || {
                     while !stop.load(Ordering::Acquire) {
                         std::thread::sleep(LOW_WATER_SAMPLE);
-                        if let Some((_, free)) = commit_bytes() {
-                            lowest.fetch_min(free, Ordering::AcqRel);
-                        }
-                        if let Some(now) = tree_memory_now(tree) {
-                            peak.fetch_max(now.commit, Ordering::AcqRel);
-                            ram_peak.fetch_max(now.ram, Ordering::AcqRel);
-                        }
+                        samples.take();
                     }
                 });
             if let Err(e) = spawned {
@@ -2739,30 +3434,63 @@ impl LowWater {
 
     /// Sample now, as well as on the thread's schedule.
     pub fn sample(&self) {
-        if let Some((_, free)) = commit_bytes() {
-            self.lowest
-                .fetch_min(free, std::sync::atomic::Ordering::AcqRel);
-        }
-        if let Some(now) = tree_memory_now(self.tree) {
-            self.tree_peak
-                .fetch_max(now.commit, std::sync::atomic::Ordering::AcqRel);
-            self.tree_ram_peak
-                .fetch_max(now.ram, std::sync::atomic::Ordering::AcqRel);
-        }
+        self.samples.take();
     }
 
-    /// The most the worker's tree COMMITTED at once, of the samples, or `None` if none was read.
+    /// The most the worker's processes COMMITTED at once, of the samples (section commit
+    /// included), or `None` if none was read.
     pub fn tree_peak(&self) -> Option<u64> {
-        Some(self.tree_peak.load(std::sync::atomic::Ordering::Acquire)).filter(|v| *v != 0)
-    }
-
-    /// The most the worker's tree held in RAM at once, of the samples, or `None` if none was read.
-    pub fn tree_ram_peak(&self) -> Option<u64> {
         Some(
-            self.tree_ram_peak
+            self.samples
+                .tree_peak
                 .load(std::sync::atomic::Ordering::Acquire),
         )
         .filter(|v| *v != 0)
+    }
+
+    /// The most the worker's processes held in RAM at once, of the samples, or `None` if none was
+    /// read.
+    pub fn tree_ram_peak(&self) -> Option<u64> {
+        Some(
+            self.samples
+                .tree_ram_peak
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .filter(|v| *v != 0)
+    }
+
+    /// Whether every sample read all of the worker's processes, by its job: the peaks are then the
+    /// processes' whole, not a floor.
+    pub fn tree_complete(&self) -> bool {
+        self.tree_peak().is_some()
+            && !self
+                .samples
+                .tree_incomplete
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether, by the miner's own reading, the host's commit ran short while the proof ran for
+    /// something other than its own processes: at a sample with free commit at the low-water mark
+    /// (`HOST_SHORT_LOW_WATER_BYTES`), it had grown since the start by `HOST_SHORT_FALL_BYTES` or more
+    /// that every worker's job and the miner do not hold (`foreign_commit_growth`), with every one of
+    /// those processes read at both ends. A best reading: commit a worker leaves outside every
+    /// process the miner reads is not seen (`foreign_commit_growth`).
+    pub fn foreign_shortage(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        !self.samples.foreign_unknown.load(Ordering::Acquire)
+            && self.samples.foreign.load(Ordering::Acquire) >= HOST_SHORT_FALL_BYTES
+    }
+
+    /// Whether free physical memory stayed above [`ram_trim_margin`] of `total` at every sample,
+    /// so Windows had no cause to trim working sets: only then is `tree_ram_peak` what the proof
+    /// needs, rather than what was left of it in RAM (trimmed or compressed pages are not in a
+    /// working set). `false` when nothing was read.
+    pub fn ram_stayed_clear(&self, total: u64) -> bool {
+        let lowest = self
+            .samples
+            .ram_lowest
+            .load(std::sync::atomic::Ordering::Acquire);
+        lowest != u64::MAX && lowest > ram_trim_margin(total)
     }
 
     /// Free commit when it started, or `None` if it was not read.
@@ -2772,7 +3500,12 @@ impl LowWater {
 
     /// The least seen, or `None` if nothing was read.
     pub fn lowest(&self) -> Option<u64> {
-        Some(self.lowest.load(std::sync::atomic::Ordering::Acquire)).filter(|v| *v != u64::MAX)
+        Some(
+            self.samples
+                .lowest
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .filter(|v| *v != u64::MAX)
     }
 }
 
@@ -2780,6 +3513,14 @@ impl Drop for LowWater {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Free RAM below which a proof's working set may have been trimmed (`LowWater::ram_stayed_clear`):
+/// an eighth of RAM, at least 4 GiB. Windows' own trimming thresholds are not documented; this is a
+/// margin chosen well above where it is believed to start, so a reading taken while RAM was short
+/// teaches nothing rather than lowering a card's figure.
+pub fn ram_trim_margin(total: u64) -> u64 {
+    (total / 8).max(4 * 1024 * 1024 * 1024)
 }
 
 /// A proof that failed while no more than this much commit was free (`LowWater`) may have failed
@@ -2802,17 +3543,22 @@ pub const HOST_SHORT_FALL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// nothing: an allocation past the commit limit fails, and the process that asked dies of it or
 /// reports it. A CUDA host allocation that fails says `cudaErrorMemoryAllocation: out of memory`,
 /// word for word what a card out of memory says, so the text cannot tell them apart, and it may in
-/// any case come from a job's guest program. Two facts can:
+/// any case come from a job's guest program. What can is what the miner measured itself, free
+/// commit while the proof ran, which every verdict here needs to have been at
+/// `HOST_SHORT_LOW_WATER_BYTES` or below at some sample (`lowest`):
 ///
-/// * the worker's exit code (`exit_code`, `None` while it lives) is one Windows gives a process that
-///   could not get memory: `STATUS_COMMITMENT_LIMIT`, `STATUS_NO_MEMORY`,
+/// * with that, the worker's exit code (`exit_code`, `None` while it lives) being one Windows gives
+///   a process that could not get memory: `STATUS_COMMITMENT_LIMIT`, `STATUS_NO_MEMORY`,
 ///   `STATUS_INSUFFICIENT_RESOURCES`, or `ERROR_COMMITMENT_LIMIT` as a plain code;
-/// * or free commit fell during the proof, by `HOST_SHORT_FALL_BYTES` or more from where it
-///   started (`start`), to `HOST_SHORT_LOW_WATER_BYTES` or below (`lowest`).
+/// * or free commit having fallen there during the proof, by `HOST_SHORT_FALL_BYTES` or more from
+///   where it started (`start`).
 ///
-/// Neither catches everything: a Rust allocation failure aborts with `0xC0000409`, which other
-/// aborts share, and a single large request that fails leaves commit where it was. Those read as
-/// the worker's failure, as before. The other error, a card out of memory while another proof
+/// Never the exit code by itself. A worker runs a requester's guest, and one the guest took over
+/// exits with any code it likes: taken at its word, it had its failure read as the host's, which
+/// spares its slot and its card (the attempt counts against the job either way).
+///
+/// Not everything is caught: a Rust allocation failure aborts with `0xC0000409`, which other
+/// aborts share. Those read as the worker's failure. The other error, a card out of memory while another proof
 /// drained commit, costs the attempt and goes back to the same card at the same size (for SP1,
 /// lowered on the next out-of-memory there); a host shortage read as the card's excludes a healthy
 /// card from the job and, for SP1, lowers what the card proves at for good.
@@ -2821,19 +3567,93 @@ pub fn windows_failure_is_host_shortage(
     start: Option<u64>,
     lowest: Option<u64>,
 ) -> bool {
+    windows_failure_is_host_shortage_needing(exit_code, start, lowest, 0)
+}
+
+/// Windows: did a measurement whose worker died without answering die of the HOST's commit
+/// shortage, rather than of its own doing? Only if the host ran short while it ran
+/// (`windows_failure_is_host_shortage`, the miner's own samples), and its worker's job, read whole at
+/// the start (`held_at_start`) and at every sample (`job_peak`, `job_complete`), never held more
+/// than it held at the start plus what the measurement was charged (`charge`): it then took no
+/// commit it had not been set aside, so what ran the host short was something else.
+///
+/// A measurement that took more than its charge, whose job could not be read whole, or whose job
+/// limit refused it (asked by the caller) caused the shortage or may have: its own failure, struck
+/// as any death is. A guest that runs the host short within its charge is not told apart from an
+/// honest heavy one; the caller gives such a death a verdict that ends (`run.rs`), never a
+/// permanent one, nor one free of strikes.
+pub fn measure_death_is_the_hosts(
+    exit_code: Option<i32>,
+    start: Option<u64>,
+    lowest: Option<u64>,
+    held_at_start: Option<CommitHeld>,
+    job_peak: Option<u64>,
+    job_complete: bool,
+    charge: u64,
+) -> bool {
+    let Some(held) = held_at_start.filter(|h| h.complete) else {
+        return false;
+    };
+    let Some(peak) = job_peak.filter(|_| job_complete) else {
+        return false;
+    };
+    peak <= held.commit().saturating_add(charge)
+        && windows_failure_is_host_shortage(exit_code, start, lowest)
+}
+
+/// Windows: did a measurement whose worker ANSWERED that the host refused it a resource (a thread
+/// at the commit limit) fail for the host's state? Only if free commit was at the low-water mark
+/// while it ran (`lowest`, `HOST_SHORT_LOW_WATER_BYTES`: at the limit a thread is refused while
+/// small allocations still succeed, so no fall need precede it) and its job, read whole, never held
+/// more than at the start (`held_at_start`) plus its `charge`: as
+/// [`measure_death_is_the_hosts`], the miner's reading decides, not the worker's word.
+pub fn measure_answer_is_the_hosts(
+    lowest: Option<u64>,
+    held_at_start: Option<CommitHeld>,
+    job_peak: Option<u64>,
+    job_complete: bool,
+    charge: u64,
+) -> bool {
+    let Some(held) = held_at_start.filter(|h| h.complete) else {
+        return false;
+    };
+    let Some(peak) = job_peak.filter(|_| job_complete) else {
+        return false;
+    };
+    peak <= held.commit().saturating_add(charge)
+        && lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES)
+}
+
+/// [`windows_failure_is_host_shortage`] for a proof that had `still_to_take` bytes of its commit
+/// charge still to take (its charge less what its worker was seen to commit at most): an exit code
+/// that says it could not get memory counts while free commit was below that too, not only at the
+/// low-water mark. A single large request that fails at the commit limit leaves free commit where
+/// it was, above the mark while under what the proof was about to ask for: the host's, not the
+/// card's.
+pub fn windows_failure_is_host_shortage_needing(
+    exit_code: Option<i32>,
+    start: Option<u64>,
+    lowest: Option<u64>,
+    still_to_take: u64,
+) -> bool {
     const STATUS_NO_MEMORY: u32 = 0xC000_0017;
     const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
     const STATUS_COMMITMENT_LIMIT: u32 = 0xC000_012D;
     const ERROR_COMMITMENT_LIMIT: u32 = 1455;
-    let by_code = exit_code.is_some_and(|c| {
-        matches!(
-            c as u32,
-            STATUS_NO_MEMORY
-                | STATUS_INSUFFICIENT_RESOURCES
-                | STATUS_COMMITMENT_LIMIT
-                | ERROR_COMMITMENT_LIMIT
-        )
-    });
+    // The miner's own measurement, which no worker chooses: commit was that short while it ran.
+    let at_low_water = lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES);
+    let short_of_its_need =
+        lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES.max(still_to_take));
+    let by_code = short_of_its_need
+        && exit_code.is_some_and(|c| {
+            matches!(
+                c as u32,
+                STATUS_NO_MEMORY
+                    | STATUS_INSUFFICIENT_RESOURCES
+                    | STATUS_COMMITMENT_LIMIT
+                    | ERROR_COMMITMENT_LIMIT
+            )
+        });
     let by_fall = match (start, lowest) {
         (Some(start), Some(lowest)) => {
             lowest <= HOST_SHORT_LOW_WATER_BYTES
@@ -2846,14 +3666,44 @@ pub fn windows_failure_is_host_shortage(
     // proof, even if it started there (no fall to see): 9 of 9 such deaths on a 5090 came seconds
     // after a sibling worker was recycled with commit near the limit, and each excluded the card.
     const STATUS_IN_PAGE_ERROR: u32 = 0xC000_0006;
-    let in_page = exit_code.is_some_and(|c| c as u32 == STATUS_IN_PAGE_ERROR)
-        && lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES);
+    let in_page = at_low_water && exit_code.is_some_and(|c| c as u32 == STATUS_IN_PAGE_ERROR);
     by_code || by_fall || in_page
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process's `/proc/<pid>/stat` is read as bytes: a thread name that is not UTF-8, or that
+    /// holds spaces, parentheses or what looks like the fields after it, moves none of the numbers.
+    /// (Read as text, the first of these made the process unreadable, and so "not our worker".)
+    #[test]
+    fn a_stat_line_names_its_process_whatever_the_thread_is_called() {
+        let line = |name: &[u8]| {
+            let mut l = b"4242 (".to_vec();
+            l.extend_from_slice(name);
+            l.extend_from_slice(
+                b") S 77 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2 3\n",
+            );
+            l
+        };
+        let names: [&[u8]; 5] = [
+            b"zkminer-prove",
+            b"\xff",
+            b"\xff\xfe) R 1 1 1",
+            b"a b (c)",
+            b"",
+        ];
+        for name in names {
+            assert_eq!(
+                identity_of_stat(&line(name)),
+                Some((77, 4242, 987_654)),
+                "{name:?}"
+            );
+        }
+        assert_eq!(identity_of_stat(b"4242 (x"), None);
+        assert_eq!(identity_of_stat(b""), None);
+    }
 
     #[test]
     fn risc0_cuda_workers_pin_the_groth16_key_on_large_windows_hosts() {
@@ -2915,6 +3765,87 @@ mod tests {
                 "at {t} GiB"
             );
         }
+    }
+
+    /// Windows: what a measurement is charged in commit: what its job's limit lets it take beyond
+    /// what its worker holds when it starts (the CPU prover, once built), and for SP1 its trace
+    /// chunks' sections, which the limit does not count.
+    #[test]
+    fn a_measurement_is_charged_the_commit_its_limit_and_sections_allow() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let total = 64 * GIB;
+        let sp1 = zkminer_prover_protocol::BACKEND_SP1;
+        let limit = measure_job_commit_limit(sp1, total);
+        let prover =
+            crate::sp1_metal_sizing::WORKER_BYTES + crate::sp1_metal_sizing::CPU_PROVER_BYTES;
+        assert_eq!(
+            measure_commit_charge(sp1, total, true),
+            limit - prover + SP1_MEASURE_TRACE_SECTIONS_BYTES
+        );
+        assert_eq!(
+            measure_commit_charge(sp1, total, false),
+            limit + SP1_MEASURE_TRACE_SECTIONS_BYTES
+        );
+        let risc0 = zkminer_prover_protocol::BACKEND_RISC0;
+        for set_up in [false, true] {
+            assert_eq!(
+                measure_commit_charge(risc0, total, set_up),
+                measure_job_commit_limit(risc0, total)
+            );
+        }
+    }
+
+    /// A measured SP1 execute peak is weighed as reported; a 0 is no reading on Windows (a measure
+    /// worker there reports at least a byte for a guest it ran) and weighs the most a measurement may
+    /// grow by under its job's limit; elsewhere a 0 is not weighed, as before.
+    #[test]
+    fn a_zero_sp1_peak_weighs_the_most_a_measurement_may_take_on_windows() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let total = 64 * GIB;
+        let most = sp1_measure_cap_bytes(total) + WINDOWS_MEASURE_COMMIT_SLACK_BYTES;
+        assert_eq!(sp1_execute_peak_to_gate(0, true, total), Some(most));
+        assert_eq!(sp1_execute_peak_to_gate(0, false, total), None);
+        for windows in [true, false] {
+            assert_eq!(sp1_execute_peak_to_gate(7, windows, total), Some(7));
+            assert_eq!(
+                sp1_execute_peak_to_gate(30 * GIB, windows, total),
+                Some(30 * GIB)
+            );
+        }
+    }
+
+    /// Windows: a measure worker's job may commit what an honest measurement holds (for SP1 the
+    /// worker, its CPU prover and the guest's pages up to the cap the executor enforces; for risc0
+    /// its measure charge, which its own guard enforces) and the slack, and no more: a bound far under
+    /// the host's commit, and never below what the executor itself lets a guest have.
+    #[test]
+    fn a_measure_workers_job_limit_covers_an_honest_measurement_and_little_more() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for t in [16u64, 32, 64, 128] {
+            let total = t * GIB;
+            let sp1 = measure_job_commit_limit(zkminer_prover_protocol::BACKEND_SP1, total);
+            let honest = crate::sp1_metal_sizing::WORKER_BYTES
+                + crate::sp1_metal_sizing::CPU_PROVER_BYTES
+                + sp1_measure_cap_bytes(total);
+            assert_eq!(
+                sp1,
+                honest + WINDOWS_MEASURE_COMMIT_SLACK_BYTES,
+                "at {t} GiB"
+            );
+            assert!(sp1 > sp1_measure_charge_bytes(total, false), "at {t} GiB");
+            let risc0 = measure_job_commit_limit(zkminer_prover_protocol::BACKEND_RISC0, total);
+            assert_eq!(
+                risc0,
+                RISC0_EXECUTE_PEAK_BYTES.min(max_admissible_budget(total))
+                    + WINDOWS_MEASURE_COMMIT_SLACK_BYTES,
+                "at {t} GiB"
+            );
+        }
+        // The SP1 limit on a 64 GiB host: 39.5 GiB, a fixed figure, not the host's commit.
+        assert_eq!(
+            measure_job_commit_limit(zkminer_prover_protocol::BACKEND_SP1, 64 * GIB),
+            sp1_measure_cap_bytes(64 * GIB) + 31 * GIB / 2
+        );
     }
 
     /// macOS (A-2): what idle workers and running proofs hold counts as available to the pressure
@@ -4451,6 +5382,38 @@ mod windows_commit_tests {
         );
         // The pinned margin: 4 GiB, or a twentieth of a small limit.
         assert_eq!(pinned_commit_margin(100 * GIB), PINNED_COMMIT_MARGIN_BYTES);
+    }
+
+    /// For a claim, disk space already promised to a proof's segment files on a page file's drive
+    /// is not also counted as room for the page file to grow: on a C: with 14 GiB free, a proof
+    /// whose segments may take 7.45 GiB leaves the page file 14 - 4 - 7.45 GiB, not 10.
+    #[test]
+    fn a_claim_counts_disk_promised_to_segments_once() {
+        let segments = 7 * GIB + GIB * 45 / 100;
+        let c = vec![(Some("C:".to_string()), 5 * GIB, 96 * GIB, Some(14 * GIB))];
+        assert_eq!(page_file_growth_beside(&c, &[]), 10 * GIB);
+        assert_eq!(
+            page_file_growth_beside(&c, &[("c:".to_string(), segments)]),
+            14 * GIB - PAGE_FILE_DISK_MARGIN_BYTES - segments
+        );
+        // Promised on another drive, or more than the disk has: as it should be.
+        assert_eq!(
+            page_file_growth_beside(&c, &[("D:".to_string(), 100 * GIB)]),
+            10 * GIB
+        );
+        assert_eq!(
+            page_file_growth_beside(
+                &c,
+                &[("C:".to_string(), 8 * GIB), ("C:".to_string(), 8 * GIB)]
+            ),
+            0
+        );
+        // A page file whose drive is not known keeps its growth.
+        let unnamed = vec![(None, 5 * GIB, 96 * GIB, Some(14 * GIB))];
+        assert_eq!(
+            page_file_growth_beside(&unnamed, &[("C:".to_string(), segments)]),
+            10 * GIB
+        );
         assert_eq!(pinned_commit_margin(40 * GIB), 2 * GIB);
     }
 
@@ -4516,24 +5479,334 @@ mod windows_commit_tests {
         );
     }
 
-    /// A failure is the host's when the exit code says the process could not get memory, or when
-    /// free commit fell during the proof to the low-water bound; otherwise it is not.
+    /// Whose doing a rise of the host's commit was, by the miner's reading: what grew that no
+    /// process of its own holds. What the miner's processes commit privately (a card's memory
+    /// included, under WDDM) or put in sections is theirs however they spread it; the page file
+    /// growing or shrinking moves nothing; another program's commit is foreign; an unread process
+    /// leaves it unknown.
     #[test]
-    fn a_failure_is_the_hosts_by_its_exit_code_or_a_fall_in_commit() {
+    fn a_commit_rise_is_foreign_only_past_what_the_miners_processes_hold() {
+        let ours = |private: u64, shared: u64| CommitHeld {
+            private,
+            shared,
+            ram: 0,
+            complete: true,
+        };
+        let start = ours(40 * GIB, 0);
+        // A proof's own growth, VRAM included (a card out of memory on a busy host): ours.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 80 * GIB, ours(60 * GIB, 0)),
+            Some(0)
+        );
+        // Another program took 6 GiB beside it.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 86 * GIB, ours(60 * GIB, 0)),
+            Some(6 * GIB)
+        );
+        // Sections a worker makes are its own, however many of its processes hold them.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 70 * GIB, ours(40 * GIB, 10 * GIB)),
+            Some(0)
+        );
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 70 * GIB, ours(40 * GIB, 30 * GIB)),
+            Some(0)
+        );
+        // A section spread over four processes before and closed after, then a new one made: what
+        // ours hold now is all that counts, and it only ever lowers the answer.
+        let spread = ours(40 * GIB, 12 * GIB);
+        assert_eq!(
+            foreign_commit_growth(63 * GIB, spread, 65 * GIB, ours(40 * GIB, 5 * GIB)),
+            Some(0)
+        );
+        // Ours giving memory back while another program takes it: the other program's.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 60 * GIB, ours(30 * GIB, 0)),
+            Some(10 * GIB)
+        );
+        // The commit limit moving (a page file growing or shrinking) is not a rise: committed is
+        // the limit less free commit, both read at once, so only what is committed counts.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 58 * GIB, ours(40 * GIB, 0)),
+            Some(0)
+        );
+        // A process of ours that could not be read, at either end: unknown.
+        let unread = CommitHeld {
+            complete: false,
+            ..ours(40 * GIB, 0)
+        };
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, unread, 80 * GIB, start),
+            None
+        );
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 80 * GIB, unread),
+            None
+        );
+        assert_eq!(ours(3, 4).commit(), 7);
+    }
+
+    /// What settled proofs teach a card: the first figure never charges less than the published
+    /// one (one proof that hid part of its memory does not lower it), one proof raises a figure by
+    /// an eighth at most (one job's own buffers do not set every later job's charge), and ordinary
+    /// proofs bring a raised figure back within a few dozen.
+    #[test]
+    fn one_job_cannot_set_a_cards_figure_for_good() {
+        let published = 40 * GIB;
+        let base = published / LEARNED_PEAK_MARGIN_EIGHTHS * 8;
+        let total = 512 * GIB;
+        let charged = |learned: &LearnedPeaks| learned_host_peak(learned, None, total).unwrap();
+        // A first proof far below the default (or a worker that answered at once): the default.
+        let mut low = LearnedPeaks::new();
+        assert!(learn_peak(&mut low, None, GIB, published));
+        assert_eq!(low[&BASELINE_PO2], base);
+        assert!(charged(&low) >= published - GIB);
+        // A first proof above it: at most an eighth above.
+        let mut high = LearnedPeaks::new();
+        learn_peak(&mut high, None, 200 * GIB, published);
+        assert_eq!(high[&BASELINE_PO2], published);
+        // A card whose proofs take 37 GiB, then one job that held 80 GiB.
+        let mut card = LearnedPeaks::new();
+        learn_peak(&mut card, None, 37 * GIB, published);
+        assert_eq!(card[&BASELINE_PO2], 37 * GIB);
+        learn_peak(&mut card, None, 80 * GIB, published);
+        assert_eq!(card[&BASELINE_PO2], 37 * GIB / 8 * 9);
+        // Twenty ordinary proofs bring it back to within half a GiB of what they take.
+        for _ in 0..20 {
+            learn_peak(&mut card, None, 37 * GIB, published);
+        }
+        assert!(card[&BASELINE_PO2] < 37 * GIB + GIB / 2, "{card:?}");
+        // A run of such jobs raises it an eighth each, never at once.
+        let mut spiked = LearnedPeaks::new();
+        learn_peak(&mut spiked, None, 37 * GIB, published);
+        let mut figure = spiked[&BASELINE_PO2];
+        for _ in 0..3 {
+            learn_peak(&mut spiked, None, 300 * GIB, published);
+            assert_eq!(spiked[&BASELINE_PO2], figure / 8 * 9);
+            figure = spiked[&BASELINE_PO2];
+        }
+        // Unchanged is reported as such.
+        let mut same = LearnedPeaks::new();
+        learn_peak(&mut same, None, 37 * GIB, published);
+        assert!(!learn_peak(&mut same, None, 37 * GIB, published));
+    }
+
+    /// A measurement that died while the host was short is the host's only if its job, read whole,
+    /// stayed within what it held at the start plus its charge; one that took more caused the
+    /// shortage (the guest that runs the host short gets its own failure), and a reading that is
+    /// not whole proves nothing.
+    /// A RAM figure past what the host can admit for one proof, or a commit figure past what it can
+    /// ever commit with the reserve, is never admitted; the page file named holds the proof beside
+    /// what else is committed.
+    /// A raise after a shortage rises by an eighth, no less than the published figure, never past
+    /// what charges the ceiling, and never below what settled proofs taught.
+    #[test]
+    fn a_figure_on_record_is_capped_at_the_hosts_ceiling() {
+        let mut learned = LearnedPeaks::from([(19, 10 * GIB), (20, 60 * GIB)]);
+        assert!(cap_learned(&mut learned, 45 * GIB));
+        assert_eq!(learned[&19], 10 * GIB);
+        assert!(learned[&20] / 8 * 9 <= 45 * GIB);
+        assert!(!cap_learned(&mut learned, 45 * GIB));
+    }
+
+    #[test]
+    fn a_shortage_raise_stays_under_the_hosts_ceiling() {
+        assert_eq!(raised_after_shortage(16 * GIB, 0, u64::MAX), 18 * GIB);
+        assert_eq!(raised_after_shortage(0, 40 * GIB, u64::MAX), 40 * GIB);
+        let ceiling = 45 * GIB;
+        let raised = raised_after_shortage(0, 40 * GIB, ceiling - GIB);
+        assert!(raised / 8 * 9 <= ceiling - GIB, "{raised}");
+        assert_eq!(raised_after_shortage(60 * GIB, 0, ceiling), 60 * GIB);
+    }
+
+    #[test]
+    fn a_proof_too_large_for_the_host_is_never_admitted() {
+        let reserve = DEFAULT_HOST_RESERVE_BYTES;
+        // SP1's 40 GiB on 32, 48 and 64 GiB of RAM.
+        assert!(ram_never_admitted(40 * GIB, 32 * GIB));
+        assert!(ram_never_admitted(40 * GIB, 48 * GIB));
+        assert!(!ram_never_admitted(40 * GIB, 64 * GIB));
+        // Exactly what the host can admit is admitted.
+        assert!(!ram_never_admitted(
+            max_admissible_budget(48 * GIB),
+            48 * GIB
+        ));
+        // Commit: 64 GiB on a PC that can commit 63.5 (no page file on 64 GiB) or 80.
+        assert!(commit_never_admitted(64 * GIB, 63 * GIB + GIB / 2));
+        assert!(!commit_never_admitted(64 * GIB, 80 * GIB));
+        assert!(!commit_never_admitted(64 * GIB, 64 * GIB + reserve));
+        assert!(commit_never_admitted(64 * GIB, 64 * GIB + reserve - 1));
+        // 64 GiB beside 10 committed, with the reserve, on 64 GiB of RAM: 13 GiB of page file.
+        assert_eq!(
+            page_file_to_hold(64 * GIB, 10 * GIB, 64 * GIB),
+            10 * GIB + reserve
+        );
+        assert_eq!(page_file_to_hold(8 * GIB, GIB, 64 * GIB), 0);
+    }
+
+    /// An answered failure is the host's only with free commit at the low-water mark and the job
+    /// within its charge, read whole.
+    #[test]
+    fn an_answered_refusal_is_the_hosts_only_by_the_miners_reading() {
+        let whole = Some(CommitHeld {
+            private: 2 * GIB,
+            shared: 0,
+            ram: 0,
+            complete: true,
+        });
+        let low = Some(GIB);
+        assert!(measure_answer_is_the_hosts(
+            low,
+            whole,
+            Some(3 * GIB),
+            true,
+            16 * GIB
+        ));
+        // Plenty free: the worker's word alone.
+        assert!(!measure_answer_is_the_hosts(
+            Some(20 * GIB),
+            whole,
+            Some(3 * GIB),
+            true,
+            16 * GIB
+        ));
+        assert!(!measure_answer_is_the_hosts(
+            None,
+            whole,
+            Some(3 * GIB),
+            true,
+            16 * GIB
+        ));
+        // Past its charge, or not read whole.
+        assert!(!measure_answer_is_the_hosts(
+            low,
+            whole,
+            Some(19 * GIB),
+            true,
+            16 * GIB
+        ));
+        assert!(!measure_answer_is_the_hosts(
+            low,
+            whole,
+            Some(3 * GIB),
+            false,
+            16 * GIB
+        ));
+        assert!(!measure_answer_is_the_hosts(
+            low,
+            None,
+            Some(3 * GIB),
+            true,
+            16 * GIB
+        ));
+    }
+
+    #[test]
+    fn a_measurement_that_ran_the_host_short_is_its_own_failure() {
+        let whole = |commit: u64| CommitHeld {
+            private: commit,
+            shared: 0,
+            ram: 0,
+            complete: true,
+        };
+        let short = (Some(20 * GIB), Some(GIB));
+        let charge = 44 * GIB;
+        let at_start = Some(whole(8 * GIB));
+        let host = |peak: u64, complete: bool, held: Option<CommitHeld>, (start, low)| {
+            measure_death_is_the_hosts(None, start, low, held, Some(peak), complete, charge)
+        };
+        // Within its charge while the host ran short: another's doing.
+        assert!(host(30 * GIB, true, at_start, short));
+        assert!(host(52 * GIB, true, at_start, short));
+        // Past it: its own, however short the host was.
+        assert!(!host(52 * GIB + 1, true, at_start, short));
+        // Not read whole, at the start or at a sample: its own.
+        assert!(!host(30 * GIB, false, at_start, short));
+        let partial = Some(CommitHeld {
+            complete: false,
+            ..whole(8 * GIB)
+        });
+        assert!(!host(30 * GIB, true, partial, short));
+        assert!(!host(30 * GIB, true, None, short));
+        // The host never short: its own.
+        assert!(!host(
+            30 * GIB,
+            true,
+            at_start,
+            (Some(20 * GIB), Some(18 * GIB))
+        ));
+        // No reading at all.
+        assert!(!measure_death_is_the_hosts(
+            None, short.0, short.1, at_start, None, true, charge
+        ));
+    }
+
+    /// An exit code that says the worker could not get memory counts as the host's also while free
+    /// commit was under what the proof still had to take: a single large request that fails at the
+    /// limit leaves free commit above the low-water mark. Never the code alone, and never above
+    /// both.
+    #[test]
+    fn a_failed_large_request_is_the_hosts_below_what_the_proof_still_needed() {
+        let code = Some(0xC000_012Du32 as i32);
+        let free = Some(10 * GIB);
+        assert!(!windows_failure_is_host_shortage(code, free, free));
+        assert!(windows_failure_is_host_shortage_needing(
+            code,
+            free,
+            free,
+            20 * GIB
+        ));
+        assert!(!windows_failure_is_host_shortage_needing(
+            code,
+            free,
+            free,
+            5 * GIB
+        ));
+        assert!(!windows_failure_is_host_shortage_needing(
+            None,
+            free,
+            free,
+            20 * GIB
+        ));
+        assert!(!windows_failure_is_host_shortage_needing(
+            Some(1),
+            free,
+            free,
+            20 * GIB
+        ));
+    }
+
+    /// A failure is the host's when free commit was at the low-water bound during the proof and
+    /// either the exit code says the process could not get memory or commit fell there while it
+    /// ran; otherwise it is not. Never by the exit code alone, which is the worker's own word: a
+    /// worker that a guest took over exits with whatever code it likes.
+    #[test]
+    fn a_failure_is_the_hosts_by_measured_commit_never_by_its_exit_code_alone() {
         let plenty = (Some(40 * GIB), Some(40 * GIB));
-        // NTSTATUS codes, as the negative numbers `ExitStatus::code` gives.
-        for status in [0xC000_012Du32, 0xC000_0017, 0xC000_009A] {
+        // NTSTATUS codes, as the negative numbers `ExitStatus::code` gives, and the plain code.
+        for status in [0xC000_012Du32, 0xC000_0017, 0xC000_009A, 1455] {
+            let code = Some(status as i32);
+            // With commit to spare, or unread: the code says nothing.
+            assert!(!windows_failure_is_host_shortage(code, plenty.0, plenty.1));
+            assert!(!windows_failure_is_host_shortage(
+                code,
+                Some(64 * GIB),
+                Some(60 * GIB)
+            ));
+            assert!(!windows_failure_is_host_shortage(code, None, None));
+            assert!(!windows_failure_is_host_shortage(
+                code,
+                Some(GIB),
+                Some(HOST_SHORT_LOW_WATER_BYTES + GIB)
+            ));
+            // With commit at the low water while it ran, even with no fall (it started there).
+            assert!(windows_failure_is_host_shortage(code, Some(GIB), Some(GIB)));
             assert!(windows_failure_is_host_shortage(
-                Some(status as i32),
-                plenty.0,
-                plenty.1
+                code,
+                None,
+                Some(HOST_SHORT_LOW_WATER_BYTES)
             ));
         }
-        assert!(windows_failure_is_host_shortage(
-            Some(1455),
-            plenty.0,
-            plenty.1
-        ));
         // An access violation, a fast-fail abort, a plain error exit, an in-page error: not by
         // their code.
         for other in [0xC000_0005u32, 0xC000_0409, 1, 0xC000_0006] {
@@ -4657,6 +5930,164 @@ mod windows_commit_tests {
         assert!(p <= mem_available_bytes().unwrap() + GIB);
         let with_idle = pressure_available_bytes(5 * GIB, 0).unwrap();
         assert!(with_idle <= p + 6 * GIB && with_idle + GIB >= p + 5 * GIB.min(c.available));
+    }
+
+    /// Kernel pool a process holds (here: writes queued on a pipe nobody reads) is read as its
+    /// commit: it takes system commit as private commit does, and no private figure shows it. In a
+    /// process of its own (`pool_holding_helper`), whose commit nothing else moves.
+    #[cfg(windows)]
+    #[test]
+    fn kernel_pool_a_process_holds_is_read_as_its_commit() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "memory::windows_commit_tests::pool_holding_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("ZKMINER_TEST_POOL_HELPER", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let figures: Vec<u64> = text
+            .lines()
+            .find_map(|l| l.split_once("POOL ").map(|(_, rest)| rest.to_string()))
+            .unwrap_or_else(|| panic!("no reading: {text}"))
+            .split_whitespace()
+            .take(3)
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let (before, with, queued) = (figures[0], figures[1], figures[2]);
+        assert!(queued >= 32 << 20, "{text}");
+        assert!(with >= before + queued / 2, "{text}");
+    }
+
+    /// The other half of `kernel_pool_a_process_holds_is_read_as_its_commit`: queues 64 MiB of
+    /// writes on a pipe of its own that it never reads, and prints its commit before and with them.
+    /// Leaves them queued: the process ends right after, which takes them back.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run by kernel_pool_a_process_holds_is_read_as_its_commit in a process of its own"]
+    fn pool_holding_helper() {
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+        if std::env::var_os("ZKMINER_TEST_POOL_HELPER").is_none() {
+            return;
+        }
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            event: *mut c_void,
+        }
+        // With the types the miner's own declarations of them use.
+        use crate::windows_sandbox::SecurityAttributes;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open_mode: u32,
+                pipe_mode: u32,
+                instances: u32,
+                out_size: u32,
+                in_size: u32,
+                timeout: u32,
+                security: *const SecurityAttributes,
+            ) -> *mut c_void;
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *const SecurityAttributes,
+                disposition: u32,
+                flags: u32,
+                template: *mut c_void,
+            ) -> *mut c_void;
+            fn WriteFile(
+                file: isize,
+                buffer: *const u8,
+                length: u32,
+                written: *mut u32,
+                overlapped: *mut c_void,
+            ) -> i32;
+        }
+        const PIPE_ACCESS_OUTBOUND: u32 = 0x2;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const OPEN_EXISTING: u32 = 3;
+        const ERROR_IO_PENDING: i32 = 997;
+        const CHUNK: usize = 64 * 1024;
+        let me = std::process::id();
+        let started = pid_starttime(me).unwrap();
+        let commit = || tree_memory(me, Some(started)).unwrap().commit;
+        let name: Vec<u16> = format!(r"\\.\pipe\zkminer-pool-test-{me}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: a NUL-terminated name; no security attributes.
+        let server = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
+                0,
+                1,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert!(server as isize != -1);
+        // SAFETY: as above; the reader is never read from.
+        let client = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        assert!(client as isize != -1);
+        // Kept until the process ends: the kernel writes each write's status into its own.
+        let chunk: &'static [u8] = Box::leak(vec![7u8; CHUNK].into_boxed_slice());
+        let ops: &'static mut [Overlapped] = Box::leak(
+            (0..1024)
+                .map(|_| Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    event: null_mut(),
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let before = commit();
+        let mut queued = 0usize;
+        for op in ops.iter_mut() {
+            // SAFETY: a valid pipe handle; buffer and OVERLAPPED live until the process ends.
+            let done = unsafe {
+                WriteFile(
+                    server as isize,
+                    chunk.as_ptr(),
+                    CHUNK as u32,
+                    null_mut(),
+                    (op as *mut Overlapped).cast(),
+                )
+            };
+            if done != 0 || std::io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING)
+            {
+                queued += CHUNK;
+            }
+        }
+        let with = commit();
+        println!("POOL {before} {with} {queued}");
     }
 
     /// The host part of a proof starts now when free commit holds it, after the page file grows
@@ -4855,5 +6286,36 @@ mod windows_commit_tests {
             small,
             reserve
         ));
+    }
+}
+
+#[cfg(test)]
+mod returning_tests {
+    use super::*;
+
+    #[test]
+    fn a_running_proof_gives_back_what_it_holds_not_what_it_is_charged() {
+        const GIB: u64 = 1 << 30;
+        // An SP1 job: 39.9 GiB, with the 3 GiB reserve.
+        let (set, reserve) = (399 * GIB / 10, 3 * GIB);
+        // Idle, 40 GiB free and nothing coming back: it never fits.
+        assert!(!queued_claim_fits(set, reserve, 40 * GIB, 0));
+        // A RISC Zero proof charged 32 GiB holds 12 of it: 28 GiB free.
+        let (charged, held, free) = (32 * GIB, 12 * GIB, 28 * GIB);
+        // Counted at its charge, the proof made room that was never there.
+        assert!(queued_claim_fits(set, reserve, free, charged));
+        // What comes back is what it holds: refused, as when idle.
+        let returning = returning_from_proofs(charged, held, false);
+        assert_eq!(returning, held);
+        assert!(!queued_claim_fits(set, reserve, free, returning));
+        // Windows takes free memory net of the 20 GiB the proof has still to allocate, and there
+        // the charge is the right term: the same answer.
+        let net = free - (charged - held);
+        assert_eq!(returning_from_proofs(charged, held, true), charged);
+        assert!(!queued_claim_fits(set, reserve, net, charged));
+        // A host where the job does fit once the proof is done (45 GiB free when idle) claims it.
+        assert!(queued_claim_fits(set, reserve, 33 * GIB, returning));
+        // Never more than the charge.
+        assert_eq!(returning_from_proofs(8 * GIB, 12 * GIB, false), 8 * GIB);
     }
 }

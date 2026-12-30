@@ -18,7 +18,8 @@
 //!   filesystem type must be one known to be local ([`LOCAL_TYPES`]: disk, memory and kernel
 //!   filesystems); anything else is refused, unknown types included. Exceptions: a FUSE mount
 //!   without `allow_other` that belongs to another user (the kernel refuses this user's lookups
-//!   before the daemon sees them, which a `statx` of its root confirms); two FUSE filesystems that
+//!   before the daemon sees them; a `statx` of its root that the mount answers after all refuses
+//!   it); two FUSE filesystems that
 //!   only root can mount and that serve only what is on this host ([`local_fuse`]: lxcfs, and a
 //!   FUSE driver of a block device), while every FUSE mount of an unprivileged user, whatever
 //!   subtype and source it gives itself, is refused, as is every other one; and a *direct*
@@ -38,12 +39,21 @@
 //! they are restarted), and filesystems whose own storage is remote (an overlay or `ecryptfs` with a
 //! layer on a network filesystem not in the table, a block device backed by iSCSI, NBD, RBD or a
 //! file on NFS): those are judged by their own type.
+//!
+//! The mount table is read as bytes: a mount point, a source and a FUSE subtype are whatever bytes
+//! their maker chose, and any local user can make a FUSE mount. One whose name is not text is
+//! judged like any other, and does not make the table unreadable (which ended every worker, and
+//! kept new ones from running a guest, for as long as such a mount stayed). Messages give names
+//! with such bytes escaped ([`printable`]).
 
-use std::ffi::{CString, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use crate::SandboxError;
+/// The calls that ask the host. The rest of this module decides from what they return, and is
+/// tested on every host.
+#[cfg(target_os = "linux")]
+mod sys;
+#[cfg(target_os = "linux")]
+pub use sys::{check_local_filesystems, check_mount_table, LocalFsReport};
 
 /// Filesystem types that are local: disk filesystems, memory filesystems and the kernel's own.
 /// A lookup on them reaches no other host and no user-space daemon. Overlay and `ecryptfs` stack
@@ -229,16 +239,6 @@ pub(crate) trait SourceFacts {
     fn is_block_device(&self, path: &Path) -> bool;
 }
 
-/// The host as it is.
-struct Host;
-
-impl SourceFacts for Host {
-    fn is_block_device(&self, path: &Path) -> bool {
-        use std::os::unix::fs::FileTypeExt;
-        path.is_absolute() && std::fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device())
-    }
-}
-
 /// The FUSE filesystems whose daemon serves only what is on this host, by construction: the reason,
 /// or `None` (refused). Only mounts root made qualify: a user's own FUSE program chooses its subtype
 /// and source (`fusermount3 -o subtype=,fsname=`), so a name can prove nothing about what a mount of
@@ -260,7 +260,7 @@ fn local_fuse(m: &Mount, facts: &dyn SourceFacts) -> Option<&'static str> {
         Some("lxcfs")
     } else if (t == "fuseblk" || t.starts_with("fuseblk."))
         && owner == Some(0)
-        && facts.is_block_device(Path::new(std::ffi::OsStr::from_bytes(&source)))
+        && facts.is_block_device(&path_of(source))
     {
         Some("a FUSE driver of a block device")
     } else {
@@ -310,18 +310,20 @@ pub struct Mount {
     pub id: u32,
     pub parent: u32,
     /// The mount point as `mountinfo` writes it (octal escapes kept), relative to this process's
-    /// root.
-    point: String,
-    /// `fuse.sshfs` for a FUSE filesystem with a subtype.
+    /// root. Bytes: a name is whatever its maker chose.
+    point: Vec<u8>,
+    /// `fuse.sshfs` for a FUSE filesystem with a subtype. What is not text in it is replaced
+    /// (`U+FFFD`): no local type has such a name.
     pub fstype: String,
-    pub source: String,
+    /// The source as `mountinfo` writes it (octal escapes kept): bytes, as the mount point is.
+    pub source: Vec<u8>,
     super_options: String,
 }
 
 impl Mount {
     /// The mount point.
     pub fn mount_point(&self) -> PathBuf {
-        PathBuf::from(OsString::from_vec(unescape(&self.point)))
+        path_of(unescape(&self.point))
     }
 
     fn has_super_option(&self, name: &str) -> bool {
@@ -334,19 +336,20 @@ impl Mount {
             .find_map(|o| o.strip_prefix(name)?.strip_prefix('='))
     }
 
+    /// The mount for a message: its mount point, type and source, each exactly ([`printable`]).
     fn describe(&self) -> String {
         format!(
             "{} ({} from {})",
-            self.mount_point().display(),
-            self.fstype,
-            String::from_utf8_lossy(&unescape(&self.source))
+            printable(&unescape(&self.point)),
+            printable(self.fstype.as_bytes()),
+            printable(&unescape(&self.source))
         )
     }
 }
 
 /// `mountinfo`'s octal escapes (`\040` for a space, ...) undone.
-fn unescape(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
+fn unescape(s: impl AsRef<[u8]>) -> Vec<u8> {
+    let b = s.as_ref();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -369,38 +372,89 @@ fn unescape(s: &str) -> Vec<u8> {
     out
 }
 
-/// The lines of a `mountinfo` file.
-pub fn parse_mountinfo(text: &str) -> Result<Vec<Mount>, String> {
+/// `bytes` as a path. On Linux any bytes are one; elsewhere only this crate's unit tests are built,
+/// whose paths are text.
+fn path_of(bytes: Vec<u8>) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// `bytes` for a message: printable ASCII as it is, a backslash doubled, and every other byte as
+/// `\xNN`. A name another user chose is then given exactly (as bash's `$'...'` takes it), and can
+/// neither be misread nor change the line it is logged on.
+pub(crate) fn printable(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(char::from(b)),
+            _ => out.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    out
+}
+
+/// The lines of a `mountinfo` file, read as bytes: the kernel writes a mount point, a source and a
+/// FUSE subtype as their maker gave them (escaping only space, tab, newline and backslash), so a
+/// line need not be text. The numbers are ASCII. The type and the options, which a verdict rests
+/// on, are compared as text, with what is not text replaced; the mount point and the source keep
+/// their bytes. A line that has not the fields of one is an error, as before: a table that cannot
+/// be read is not judged local.
+pub fn parse_mountinfo(text: impl AsRef<[u8]>) -> Result<Vec<Mount>, String> {
     let mut mounts = Vec::new();
-    for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
-        let bad = || format!("mountinfo line {}: {line:?}", n + 1);
-        let fields: Vec<&str> = line.split(' ').collect();
+    let lines = text.as_ref().split(|b| *b == b'\n').enumerate();
+    for (n, line) in lines.filter(|(_, l)| !l.is_empty()) {
+        let bad = || format!("mountinfo line {}: {}", n + 1, printable(line));
+        let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
         let sep = fields
             .iter()
             .skip(6)
-            .position(|f| *f == "-")
+            .position(|f| **f == b"-"[..])
             .map(|p| p + 6)
             .ok_or_else(bad)?;
         if fields.len() < sep + 4 {
             return Err(bad());
         }
+        let number = |f: &[u8]| {
+            std::str::from_utf8(f)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+        };
+        let text = |f: &[u8]| String::from_utf8_lossy(f).into_owned();
         mounts.push(Mount {
-            id: fields[0].parse().map_err(|_| bad())?,
-            parent: fields[1].parse().map_err(|_| bad())?,
-            point: fields[4].to_string(),
-            fstype: fields[sep + 1].to_string(),
-            source: fields[sep + 2].to_string(),
-            super_options: fields[sep + 3].to_string(),
+            id: number(fields[0]).ok_or_else(bad)?,
+            parent: number(fields[1]).ok_or_else(bad)?,
+            point: fields[4].to_vec(),
+            fstype: text(fields[sep + 1]),
+            source: fields[sep + 2].to_vec(),
+            super_options: text(fields[sep + 3]),
         });
     }
     Ok(mounts)
 }
 
 /// The prefixes of `point`, one per component: `/a`, `/a/b`, ...
-fn prefixes(point: &str) -> Vec<String> {
-    let comps: Vec<&str> = point.split('/').filter(|c| !c.is_empty()).collect();
+fn prefixes(point: &[u8]) -> Vec<Vec<u8>> {
+    let comps: Vec<&[u8]> = point
+        .split(|b| *b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
     (1..=comps.len())
-        .map(|i| format!("/{}", comps[..i].join("/")))
+        .map(|i| {
+            let mut prefix = Vec::new();
+            for comp in &comps[..i] {
+                prefix.push(b'/');
+                prefix.extend_from_slice(comp);
+            }
+            prefix
+        })
         .collect()
 }
 
@@ -412,14 +466,14 @@ fn prefixes(point: &str) -> Vec<String> {
 fn walk(
     mounts: &[Mount],
     root: usize,
-    point: &str,
+    point: &[u8],
     follow_root_stack: bool,
 ) -> Option<(usize, Vec<usize>)> {
     let mut cur = root;
     let mut stack = Vec::new();
-    let mut steps: Vec<String> = Vec::new();
+    let mut steps: Vec<Vec<u8>> = Vec::new();
     if follow_root_stack {
-        steps.push("/".to_string());
+        steps.push(b"/".to_vec());
     }
     steps.extend(prefixes(point));
     for prefix in &steps {
@@ -530,52 +584,16 @@ pub(crate) fn judge(
     problems
 }
 
-fn cpath(p: &Path) -> Result<CString, SandboxError> {
-    CString::new(p.as_os_str().as_bytes()).map_err(|e| SandboxError::InvalidArgument(e.to_string()))
-}
-
-/// `statx` of `path` relative to `dirfd` (`AT_EMPTY_PATH` with `""`), from the attributes the
-/// kernel has, without asking a network filesystem's server and without triggering an automount:
-/// the file type and the id of the mount it is on.
-fn statx_mount(
-    dirfd: libc::c_int,
-    path: &std::ffi::CStr,
-    flags: libc::c_int,
-) -> std::io::Result<(u32, u64)> {
-    // SAFETY: a zeroed statx buffer the kernel fills; a NUL-terminated path.
-    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::statx(
-            dirfd,
-            path.as_ptr(),
-            flags | libc::AT_STATX_DONT_SYNC | libc::AT_NO_AUTOMOUNT | libc::AT_SYMLINK_NOFOLLOW,
-            libc::STATX_TYPE | libc::STATX_MNT_ID,
-            &mut stx,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if stx.stx_mask & libc::STATX_MNT_ID == 0 {
-        return Err(std::io::Error::other("statx gave no mount id"));
-    }
-    Ok((u32::from(stx.stx_mode) & libc::S_IFMT, stx.stx_mnt_id))
-}
-
-/// The `statfs` magic of a path, or of an fd.
-fn magic(path: Option<&std::ffi::CStr>, fd: libc::c_int) -> std::io::Result<u64> {
-    // SAFETY: a zeroed statfs buffer the kernel fills; a NUL-terminated path or an open fd.
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        match path {
-            Some(p) => libc::statfs(p.as_ptr(), &mut st),
-            None => libc::fstatfs(fd, &mut st),
-        }
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(st.f_type as u64)
+/// Whether a `statx` of the root of the mount `id`, another user's FUSE mount by its table entry
+/// ([`fuse_of_another_user`]), shows that this process can get into it after all: only an answer
+/// from that mount itself does (`statx`: the id of the mount that answered, or the error's number).
+/// The kernel's refusal (`EACCES`) is no way in. Neither is an answer from another mount (this one
+/// was unmounted or mounted over since the table was read: the table changes again, and is judged
+/// again), nor any other error (a path longer than the kernel takes, a root its owner made
+/// unusable): those used to count as within reach, so the mount's owner, another local user, could
+/// end every worker with them.
+pub(crate) fn reached_by_statx(id: u32, statx: Result<u64, i32>) -> bool {
+    statx == Ok(u64::from(id))
 }
 
 fn magic_name(m: u64) -> String {
@@ -589,181 +607,6 @@ fn magic_name(m: u64) -> String {
 
 fn local_magic(m: u64) -> bool {
     LOCAL_MAGICS.iter().any(|(v, _)| *v == m)
-}
-
-/// Every mount of this process's table, and the id of its root mount.
-fn mount_table() -> Result<(Vec<Mount>, u32), SandboxError> {
-    let text = std::fs::read_to_string("/proc/self/mountinfo")?;
-    let mounts = parse_mountinfo(&text).map_err(SandboxError::InvalidArgument)?;
-    let (_, root) = statx_mount(libc::AT_FDCWD, c"/", 0)?;
-    let root = u32::try_from(root)
-        .map_err(|_| SandboxError::InvalidArgument(format!("root mount id {root}")))?;
-    if !mounts.iter().any(|m| m.id == root) {
-        return Err(SandboxError::InvalidArgument(format!(
-            "this process's root (mount {root}) is not in its mount table"
-        )));
-    }
-    Ok((mounts, root))
-}
-
-/// Triggers every reachable *direct* automount point that has nothing mounted on it, so that what
-/// it mounts can be judged; whether any was.
-fn trigger_idle_direct_automounts(mounts: &[Mount], root: u32) -> bool {
-    let reach = reachable(mounts, root);
-    let mut any = false;
-    for (m, _) in mounts.iter().zip(&reach).filter(|(_, r)| **r) {
-        let idle = kind_of(&m.fstype) == Kind::Automount
-            && m.has_super_option("direct")
-            && !mounts
-                .iter()
-                .any(|t| t.parent == m.id && t.point == m.point && t.id != m.id);
-        if idle {
-            if let Ok(p) = cpath(&m.mount_point()) {
-                // statfs follows the automount; its answer does not matter.
-                let _ = magic(Some(&p), -1);
-                any = true;
-            }
-        }
-    }
-    any
-}
-
-/// What [`check_local_filesystems`] looked at.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalFsReport {
-    /// Mounts this process can reach by path.
-    pub reachable_mounts: usize,
-    /// Granted paths `statfs` judged.
-    pub paths: usize,
-    /// Open files, directories and links judged (and the working directory).
-    pub open_files: usize,
-}
-
-/// The mount table and its root, and every reachable mount that is not local, by type and
-/// (another user's FUSE mount) by whether the kernel still lets this process reach its root.
-fn mount_problems() -> Result<(Vec<Mount>, u32, Vec<String>), SandboxError> {
-    let (mut mounts, mut root) = mount_table()?;
-    if trigger_idle_direct_automounts(&mounts, root) {
-        (mounts, root) = mount_table()?;
-    }
-    // SAFETY: geteuid has no arguments.
-    let euid = unsafe { libc::geteuid() };
-    let mut problems = judge(&mounts, root, euid, &Host);
-    // Another user's FUSE mount that `judge` let pass: the kernel must refuse this process's
-    // `statx` of its root (from cached attributes, so its daemon is not asked either way).
-    let reach = reachable(&mounts, root);
-    for (m, _) in mounts.iter().zip(&reach).filter(|(_, r)| **r) {
-        if !fuse_of_another_user(m, euid) {
-            continue;
-        }
-        let refused = cpath(&m.mount_point()).is_ok_and(|p| {
-            statx_mount(libc::AT_FDCWD, &p, 0)
-                .is_err_and(|e| e.raw_os_error() == Some(libc::EACCES))
-        });
-        if !refused {
-            problems.push(format!(
-                "{}: a FUSE filesystem of another user that this process can still reach",
-                m.describe()
-            ));
-        }
-    }
-    Ok((mounts, root, problems))
-}
-
-/// The mount-table half of [`check_local_filesystems`], for a process that confines nothing itself
-/// but starts processes that do, in its own mount namespace: fails if a mount they could reach is
-/// not local. Returns how many mounts are reachable.
-pub fn check_mount_table() -> Result<usize, SandboxError> {
-    let (mounts, root, problems) = mount_problems()?;
-    if problems.is_empty() {
-        Ok(reachable(&mounts, root).iter().filter(|r| **r).count())
-    } else {
-        Err(SandboxError::NotLocal(problems.join("; ")))
-    }
-}
-
-/// Fails if this process can reach a filesystem that is not local (see the module docs), naming
-/// each one and its type. `granted`: the paths it is (or will be) granted; missing ones are skipped,
-/// as Landlock skips them.
-pub fn check_local_filesystems(granted: &[PathBuf]) -> Result<LocalFsReport, SandboxError> {
-    let (mounts, root, mut problems) = mount_problems()?;
-
-    let mut paths = 0;
-    for p in granted {
-        let c = cpath(p)?;
-        match magic(Some(c.as_c_str()), -1) {
-            Ok(m) if local_magic(m) => paths += 1,
-            Ok(m) => problems.push(format!("{} is on {}", p.display(), magic_name(m))),
-            // Missing: nothing can be reached through it.
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-            Err(e) => problems.push(format!("{}: statfs failed ({e})", p.display())),
-        }
-    }
-
-    // The working directory, and every file, directory or link held open.
-    let mut held: Vec<(String, libc::c_int, CString, libc::c_int)> = vec![(
-        "the working directory".into(),
-        libc::AT_FDCWD,
-        c".".to_owned(),
-        0,
-    )];
-    for entry in std::fs::read_dir("/proc/self/fd")? {
-        let Some(fd) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<libc::c_int>().ok())
-        else {
-            continue;
-        };
-        held.push((format!("fd {fd}"), fd, c"".to_owned(), libc::AT_EMPTY_PATH));
-    }
-    let mut open_files = 0;
-    for (what, fd, path, flags) in held {
-        let (kind, mnt) = match statx_mount(fd, &path, flags) {
-            Ok(v) => v,
-            // An fd closed meanwhile (the directory listing's own).
-            Err(e) if e.raw_os_error() == Some(libc::EBADF) => continue,
-            Err(e) => {
-                problems.push(format!("{what}: statx failed ({e})"));
-                continue;
-            }
-        };
-        if !matches!(kind, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK) {
-            continue;
-        }
-        open_files += 1;
-        let target = std::fs::read_link(format!("/proc/self/fd/{fd}"))
-            .map(|t| t.display().to_string())
-            .unwrap_or_default();
-        match mounts.iter().find(|m| u64::from(m.id) == mnt) {
-            Some(m) if kind_of(&m.fstype) == Kind::Local => {}
-            Some(m) => problems.push(format!(
-                "{what} {target} is on {}: {}",
-                m.describe(),
-                why_not_local(&m.fstype)
-            )),
-            // A mount of the kernel's own (a memfd's, a pidfd's), or of another namespace.
-            None => match if fd == libc::AT_FDCWD {
-                magic(Some(c"."), -1)
-            } else {
-                magic(None, fd)
-            } {
-                Ok(m) if local_magic(m) => {}
-                Ok(m) => problems.push(format!("{what} {target} is on {}", magic_name(m))),
-                Err(e) => problems.push(format!("{what} {target}: fstatfs failed ({e})")),
-            },
-        }
-    }
-
-    if problems.is_empty() {
-        Ok(LocalFsReport {
-            reachable_mounts: reachable(&mounts, root).iter().filter(|r| **r).count(),
-            paths,
-            open_files,
-        })
-    } else {
-        Err(SandboxError::NotLocal(problems.join("; ")))
-    }
 }
 
 #[cfg(test)]
@@ -813,7 +656,7 @@ mod tests {
     }
 
     fn judged(extra: &str) -> Vec<String> {
-        let mounts = parse_mountinfo(&format!("{HOST}{extra}")).unwrap();
+        let mounts = parse_mountinfo(format!("{HOST}{extra}")).unwrap();
         judge(&mounts, 25, 1000, &Fake)
     }
 
@@ -887,7 +730,7 @@ mod tests {
         )
         .is_empty());
         // ...unless this process is root.
-        let mounts = parse_mountinfo(&format!(
+        let mounts = parse_mountinfo(format!(
             "{HOST}60 25 0:51 / /home/other/remote rw - fuse.sshfs h:/ rw,user_id=1001,group_id=1001\n"
         ))
         .unwrap();
@@ -978,7 +821,7 @@ mod tests {
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("whatever a lookup names"), "{p:?}");
         // An automount point mounted over and then covered by its own mount stays reachable.
-        let mounts = parse_mountinfo(&format!(
+        let mounts = parse_mountinfo(format!(
             "{HOST}60 25 0:52 / /srv/data rw - autofs systemd-1 rw,direct\n61 60 0:53 / /srv/data rw - ext4 /dev/sdc rw\n"
         ))
         .unwrap();
@@ -1055,6 +898,90 @@ mod tests {
         assert!(parse_mountinfo("60 25 0:50 / /x - - nfs a b\n").is_ok());
     }
 
+    /// A mount point, a source or a FUSE subtype that is not UTF-8 (any local user can make one
+    /// with FUSE) is one more line of the table, judged like any other. Read as text, it made the
+    /// whole table unreadable: every worker was ended, and none ran a guest while it stayed.
+    #[test]
+    fn a_name_that_is_not_text_is_judged_like_any_other() {
+        let judged = |extra: &[u8]| {
+            let mut table = HOST.as_bytes().to_vec();
+            table.extend_from_slice(extra);
+            table.push(b'\n');
+            let mounts = parse_mountinfo(&table).expect("the table parses");
+            judge(&mounts, 25, 1000, &Fake)
+        };
+        // Another user's FUSE mount on a directory with such a name, closed to this user: the
+        // kernel keeps this user out of it, whatever it is called.
+        assert_eq!(
+            judged(b"60 25 0:51 / /home/eve/\xff\xfe rw - fuse.sshfs h:/ rw,user_id=1001,group_id=1001"),
+            Vec::<String>::new()
+        );
+        // Open to every user, it is refused, and named exactly.
+        let p = judged(
+            b"60 25 0:51 / /home/eve/\xff\xfe\\040x rw - fuse.sshfs h\xfd:/ rw,user_id=1001,allow_other",
+        );
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].starts_with("/home/eve/\\xff\\xfe x (fuse.sshfs from h\\xfd:/): "),
+            "{p:?}"
+        );
+        // So is a network filesystem there, and a FUSE subtype that is not text is still FUSE.
+        let p = judged(b"60 25 0:50 / /mnt/\xc3\x28 rw - nfs4 nas:/x rw");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].starts_with("/mnt/\\xc3( (nfs4 from nas:/x)"), "{p:?}");
+        let p = judged(b"60 25 0:51 / /mnt/r rw - fuse.\xff\xff src rw,user_id=1000,group_id=1000");
+        assert!(p.len() == 1 && p[0].contains("FUSE"), "{p:?}");
+        // A local filesystem with such a name passes. Names that differ in such bytes stay apart:
+        // a share is hidden by a mount over itself, not by one beside it.
+        assert!(judged(b"60 25 0:54 / /mnt/\xff rw - tmpfs tmpfs rw").is_empty());
+        assert!(judged(
+            b"60 25 0:50 / /mnt/\xff rw - nfs nas:/x rw\n61 60 0:54 / /mnt/\xff rw - tmpfs tmpfs rw"
+        )
+        .is_empty());
+        let p = judged(
+            b"60 25 0:50 / /mnt/\xff rw - nfs nas:/x rw\n61 25 0:54 / /mnt/\xfe rw - tmpfs tmpfs rw",
+        );
+        assert_eq!(p.len(), 1, "{p:?}");
+    }
+
+    /// A table that really cannot be parsed is still an error (no guest runs), and the error gives
+    /// the line without passing its bytes on.
+    #[test]
+    fn a_line_that_is_no_mount_still_fails_the_table() {
+        let e = parse_mountinfo(b"60 25 0:50 / /x\xff\x1b[2J rw nfs a b\n").unwrap_err();
+        assert_eq!(
+            e,
+            "mountinfo line 1: 60 25 0:50 / /x\\xff\\x1b[2J rw nfs a b"
+        );
+        assert!(parse_mountinfo(b"\xff 25 0:50 / /x rw - nfs a b\n").is_err());
+        assert!(parse_mountinfo(b"60 2\xff5 0:50 / /x rw - nfs a b\n").is_err());
+        assert!(parse_mountinfo(b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_are_shown_exactly_and_harmlessly() {
+        assert_eq!(printable(b"/mnt/my share"), "/mnt/my share");
+        assert_eq!(
+            printable(b"/mnt/\xff\n\x1b\\x"),
+            "/mnt/\\xff\\x0a\\x1b\\\\x"
+        );
+        assert_eq!(printable(&[b'a', 0xc3, 0xa9, 0x7f]), "a\\xc3\\xa9\\x7f");
+        assert_eq!(printable(b""), "");
+    }
+
+    /// Only an answer from the mount itself shows a way into another user's FUSE mount.
+    #[test]
+    fn another_users_fuse_mount_is_within_reach_only_if_it_answers() {
+        assert!(reached_by_statx(60, Ok(60)));
+        // Unmounted or mounted over meanwhile: the answer is another mount's.
+        assert!(!reached_by_statx(60, Ok(25)));
+        // The kernel's refusal (EACCES), and what the mount's owner can make the lookup fail
+        // with: a path too long, a root made unusable, a directory moved away.
+        for errno in [13, 36, 5, 2, 20, 40, 107] {
+            assert!(!reached_by_statx(60, Err(errno)), "{errno}");
+        }
+    }
+
     #[test]
     fn local_types_have_local_magics() {
         for t in [
@@ -1069,6 +996,7 @@ mod tests {
         assert_eq!(magic_name(0x1234_5678), "filesystem magic 0x12345678");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn this_host_is_local() {
         // The test's own process: its table, its paths, its fds.

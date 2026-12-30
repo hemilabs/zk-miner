@@ -229,16 +229,42 @@ fn read_witness_input(w: &WitnessProve) -> Result<Vec<u8>, WitnessRefusal> {
     read_prefixed(file, &w.prefix, w.w_len, &w.input_sha256)
 }
 
-/// The segment directory a witness proof names: absolute, and not `/`.
+/// Where a witness proof's segments go: a directory named as the miner names the proof's (the last
+/// component of `WitnessProve::segment_dir`, which must be absolute and not `/`), inside this
+/// worker's own segment directory (`crate::segments::dir`).
+///
+/// Not at the miner's path itself, which is in the directory every worker's own one is below: a
+/// worker's confinement lets it write its own directory and no other (a grant on the shared one
+/// would let a worker whose guest took it over read, spoil or remove the segments of every other
+/// worker's proof). A worker without a directory of its own writes no witness proof's segments.
 fn segment_dir(w: &WitnessProve) -> Result<PathBuf, WitnessRefusal> {
-    let dir = PathBuf::from(&w.segment_dir);
-    if !dir.is_absolute() || dir.parent().is_none() {
-        return Err(WitnessRefusal::Protocol(format!(
-            "segment_dir {:?} is not an absolute path below /",
-            w.segment_dir
-        )));
-    }
-    Ok(dir)
+    segment_dir_in(crate::segments::dir(), w)
+}
+
+/// [`segment_dir`], for a worker whose own segment directory is `own`.
+fn segment_dir_in(own: Option<&Path>, w: &WitnessProve) -> Result<PathBuf, WitnessRefusal> {
+    let named = Path::new(&w.segment_dir);
+    let name = match named.components().next_back() {
+        Some(std::path::Component::Normal(name)) if named.is_absolute() => name,
+        _ => {
+            return Err(WitnessRefusal::Protocol(format!(
+                "segment_dir {:?} is not an absolute path below /",
+                w.segment_dir
+            )))
+        }
+    };
+    // The unit tests run proofs in a process that made no directory of its own (`main` does):
+    // there, the directory named is used as it is.
+    #[cfg(test)]
+    let own = own.or(named.parent());
+    let own = own.ok_or_else(|| {
+        WitnessRefusal::SegmentDir(
+            "this worker has no segment directory of its own (its log says why, at its start), \
+             so nowhere to write a witness proof's segments"
+                .to_string(),
+        )
+    })?;
+    Ok(own.join(name))
 }
 
 /// Create `dir` if it is missing and delete everything in it. A symlink in its place is refused (the
@@ -269,15 +295,11 @@ fn prepare_segment_dir(dir: &Path) -> Result<(), WitnessRefusal> {
     wipe_dir_contents(dir).map_err(|e| err("empty", e))
 }
 
+/// Removes everything in `dir`, never following a link: a link (a junction on Windows included) is
+/// removed as itself (`segments::remove_entry`).
 fn wipe_dir_contents(dir: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        // `file_type` does not follow a symlink, so a link is removed as a file.
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
+        crate::segments::remove_entry(&entry?)?;
     }
     Ok(())
 }
@@ -361,10 +383,10 @@ fn execute_witness_session(
         tracing::info!("Setting session_limit = {limit} cycles (operator override)");
         env_builder.session_limit(Some(limit));
     }
-    env_builder.segment_path(dir);
     let env = env_builder.build()?;
     let started = Instant::now();
-    let session = risc0_zkvm::ExecutorImpl::from_elf(env, elf)?.run()?;
+    // Under `dir`, masked (`segments::execute_masked`): no byte the guest chose on disk.
+    let session = crate::segments::execute_masked(env, elf, dir)?;
     tracing::info!(
         "Executed the witness session: {} segments, {} cycles in {:.2}s",
         session.segments.len(),
@@ -550,10 +572,12 @@ pub(crate) use execute::execute_main;
 ///   handle. The miner applies the sandbox when it creates the process (an AppContainer with no
 ///   capabilities, a job object, process mitigations: `zkminer-witness-winsandbox`), so there is
 ///   nothing to restrict here: instead the first thing the process does is refuse to run unless its
-///   token is an AppContainer's ([`WitnessExecuteFailure::Sandbox`]). `W` must be a file handle
-///   without any right to change the file, read with `seek_read`. A build with the `testing`
-///   feature also runs outside an AppContainer when `ZKMINER_TEST_WITNESS_EXECUTE_UNSANDBOXED` is
-///   `1` (tests only; a release build has no such switch).
+///   token is an AppContainer's and it is in a job with a memory limit that holds it alone
+///   (`zkminer_witness_winsandbox::in_confining_job`), as the launcher's is
+///   ([`WitnessExecuteFailure::Sandbox`]). `W` must be a file handle without any right to change
+///   the file, read with `seek_read`. A build with the `testing` feature also runs outside that
+///   sandbox when `ZKMINER_TEST_WITNESS_EXECUTE_UNSANDBOXED` is `1` (tests only; a release build
+///   has no such switch).
 /// - With [`WITNESS_EXECUTE_BUILD_ARG`] after the mode argument: one [`WitnessExecuteBuild`] frame on
 ///   fd 1 (what every response of this binary names as its build), exit 0; no request, no `W`, no
 ///   guest, under the same restriction.
@@ -669,12 +693,9 @@ mod execute {
     /// only checks it is there (see the module docs), then takes its channels from argv.
     #[cfg(windows)]
     pub(crate) fn execute_main() -> ! {
-        // 1. Inside an AppContainer, or nothing at all is read.
-        if !sandboxed() {
-            let _ = writeln!(
-                std::io::stderr(),
-                "witness execute: not inside the execute worker's AppContainer; refusing to run"
-            );
+        // 1. Inside an AppContainer and the launcher's job, or nothing at all is read.
+        if let Err(why) = sandboxed() {
+            let _ = writeln!(std::io::stderr(), "witness execute: {why}; refusing to run");
             std::process::exit(Failure::Sandbox.code());
         }
         // 2. The channels: `[--build] --handles LIST` after the mode argument.
@@ -707,18 +728,21 @@ mod execute {
         std::process::exit(serve(request, response, move || take(w)))
     }
 
-    /// Whether this process may run an execute: it is inside an AppContainer (or a `testing` build
-    /// was told to run without one).
+    /// Whether this process may run an execute, and why not if not: it is inside an AppContainer
+    /// and in the job the launcher made for it (a memory cap, and no process beside it), as the SP1
+    /// worker checks; an AppContainer process started some other way would run a guest with
+    /// neither cap. (Or a `testing` build was told to run without them.)
     #[cfg(windows)]
-    fn sandboxed() -> bool {
-        if zkminer_witness_winsandbox::in_app_container() {
-            return true;
-        }
+    fn sandboxed() -> Result<(), String> {
         #[cfg(feature = "testing")]
         if std::env::var_os(UNSANDBOXED_TEST_ENV).is_some_and(|v| v == "1") {
-            return true;
+            return Ok(());
         }
-        false
+        if !zkminer_witness_winsandbox::in_app_container() {
+            return Err("not inside the execute worker's AppContainer".into());
+        }
+        zkminer_witness_winsandbox::in_confining_job()
+            .map_err(|why| format!("not confined by the execute worker's job ({why})"))
     }
 
     /// `--handles A,B,…` with exactly `count` non-zero decimal values, and nothing after it.
@@ -817,6 +841,11 @@ mod execute {
         // Still the only thread (see the module docs): `ExecutorEnvBuilder::build` reads it.
         std::env::set_var("RISC0_KECCAK_PO2", req.keccak_po2.to_string());
         let input = read_w(&req, open_w())?;
+        // As every inline path does before risc0 reads the ELF (`verify_program_id`).
+        if let Some(why) = zkminer_prover_protocol::elf_intake::risc0_refusal(&req.elf) {
+            tracing::error!("the ELF: {why}");
+            return Err(Failure::InvalidElf);
+        }
         let image_id = risc0_zkvm::compute_image_id(&req.elf).map_err(|e| {
             tracing::error!("the ELF: {e:#}");
             Failure::InvalidElf
@@ -1316,6 +1345,46 @@ mod tests {
         ));
     }
 
+    /// Windows: a junction planted in the segment directory (which every Low worker can write) is
+    /// removed as itself, never followed, and does not make the proof's preparation fail; a
+    /// junction in the directory's place is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_the_segment_dir_is_removed_without_following_it() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+        let junction = |link: &Path| {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let dir = root.path().join("slot").join("segments");
+        prepare_segment_dir(&dir).unwrap();
+        std::fs::write(dir.join("0.bincode"), b"stale").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        junction(&dir.join("sub").join("inner"));
+        junction(&dir.join("link"));
+        prepare_segment_dir(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "emptied");
+        assert!(
+            outside.join("keep").exists(),
+            "a junction is never followed"
+        );
+        let link = root.path().join("link-dir");
+        junction(&link);
+        assert!(matches!(
+            prepare_segment_dir(&link),
+            Err(WitnessRefusal::SegmentDir(_))
+        ));
+        assert!(outside.join("keep").exists());
+    }
+
     // Unix symlinks (`std::os::unix::fs::symlink`).
     #[cfg(unix)]
     #[test]
@@ -1356,6 +1425,51 @@ mod tests {
         assert!(matches!(segment_dir(&w), Err(WitnessRefusal::Protocol(_))));
         w.segment_dir = "/".to_string();
         assert!(matches!(segment_dir(&w), Err(WitnessRefusal::Protocol(_))));
+    }
+
+    /// A witness proof's segments go inside the worker's own segment directory, under the name the
+    /// miner gave the proof's directory, wherever the miner's path points: the worker's confinement
+    /// lets it write its own directory only, so no worker's proof is within another's reach. A path
+    /// that names no directory is the host's protocol error.
+    #[test]
+    fn a_witness_proofs_segments_go_inside_the_workers_own_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("segments");
+        let own = shared.join("inline").join("4242-99");
+        let mut w = witness_for(root.path(), b"", &[], b"");
+        w.segment_dir = shared
+            .join("0123456789abcdef")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let dir = segment_dir_in(Some(&own), &w).unwrap();
+        assert_eq!(dir, own.join("0123456789abcdef"));
+        assert!(dir.starts_with(&own));
+        // Whatever the path's parents are, only its last component is used.
+        w.segment_dir = root
+            .path()
+            .join("elsewhere")
+            .join("job")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(segment_dir_in(Some(&own), &w).unwrap(), own.join("job"));
+        for bad in ["relative/segments", "job", ""] {
+            w.segment_dir = bad.to_string();
+            assert!(
+                matches!(
+                    segment_dir_in(Some(&own), &w),
+                    Err(WitnessRefusal::Protocol(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        // A path that ends in `..` names no directory of the proof's.
+        w.segment_dir = shared.join("..").to_str().unwrap().to_string();
+        assert!(matches!(
+            segment_dir_in(Some(&own), &w),
+            Err(WitnessRefusal::Protocol(_))
+        ));
     }
 
     #[test]
@@ -1439,7 +1553,7 @@ mod tests {
                 .collect();
             written.sort();
             let mut want: Vec<String> = (0..session.segments.len())
-                .map(|i| format!("{i}.bincode"))
+                .map(|i| format!("{i}.{}", crate::segments::MASKED_EXT))
                 .collect();
             want.sort();
             assert_eq!(written, want);

@@ -20,7 +20,7 @@ use crate::error::{Defect, FullReason, Reject, StoreError, UnavailableKind};
 use crate::fsutil::{
     clear_nonblock, decode_hex, errc, errno, fstat_file, is_enoent, is_not_a_real_dir, is_uuid,
     read_capped, supported_fs_type, uuid_v4, write_file_atomic, Dir, Entry, Ino, Kind, ReadError,
-    Staged,
+    Staged, Walk, MAX_WALK_DEPTH,
 };
 use crate::layout::{
     addr_name, b256_name, parse_addr_name, parse_b256_name, parse_pin_name, parse_version_name,
@@ -38,6 +38,44 @@ pub const MAX_ELF_BYTES: u64 = 512 << 20;
 pub const STORE_FORMAT_VERSION: u32 = 1;
 /// Entries a bundle can add: its directory, `w.bin`, `bundle.json` and three parent directories.
 pub(crate) const BUNDLE_MAX_INODES: u64 = 6;
+
+/// The bounds of one open, scan or usage recount of a store with these options, which all its
+/// walks and listings share ([`Walk`]): [`MAX_WALK_DEPTH`] levels, and about three readings of a
+/// store at its inode quota (a scan reads every entry for the usage, then the pins and the bundle
+/// tree again), with room for what admission never refuses (pins, post-lock verdicts, a held
+/// lock's re-versions). Sized from the store's own quota, or from `held` (the inodes the store held
+/// when its caller last had it open, [`Store::open_holding`]) where that is more, so a store whose
+/// quota was lowered below what it holds still opens and is evicted down; never from what is on
+/// disk, which another writer could inflate. With the name bound of each listing
+/// ([`crate::fsutil::MAX_NAME_LEN`]) another writer cannot make a scan, which holds the store's
+/// lock, read or hold more than a store at that size would.
+pub(crate) fn walk_of(opts: &StoreOptions, held: u64) -> Walk {
+    let slack: u64 = 1 << 16;
+    #[cfg(test)]
+    let slack = SCAN_SLACK.with(|c| c.get()).unwrap_or(slack);
+    let entries = opts
+        .quota_inodes
+        .max(held)
+        .saturating_mul(3)
+        .saturating_add(slack);
+    #[cfg(test)]
+    let entries = SCAN_ENTRIES.with(|c| c.get()).unwrap_or(entries);
+    Walk {
+        depth: MAX_WALK_DEPTH,
+        entries,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the entries one open or scan may read, in place of [`walk_of`]'s (which no test
+    /// could reach without millions of entries). Set per test thread, as the fault seam is.
+    pub(crate) static SCAN_ENTRIES: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+    /// Tests: the room [`walk_of`] adds for what admission never refuses, in place of 64 Ki.
+    pub(crate) static SCAN_SLACK: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Limits and root checks (plan §19 `[retention] quota`, `free_floor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +395,14 @@ pub(crate) struct State {
     pub anomalies: Vec<Anomaly>,
     /// Jobs whose versions eviction leaves alone, whatever their pins ([`Store::spare_jobs`]).
     pub spared: HashSet<B256>,
+    /// Versions whose removal an eviction pass found held by something else: later passes try them
+    /// after every other candidate.
+    pub busy_versions: HashSet<BundleRef>,
+    /// ELFs whose removal an eviction pass found held by something else: later passes try them only
+    /// once room is still short.
+    pub busy_elfs: HashSet<B256>,
+    /// `[retention] per_caller_bytes` ([`Store::set_per_caller_bytes`]); `None`: no share.
+    pub caller_cap: Option<u64>,
 }
 
 impl State {
@@ -464,6 +510,49 @@ impl State {
             && !self.elf_refs.contains_key(image_id)
             && !self.elf_holds.contains_key(image_id)
     }
+
+    /// [`BundleMeta::protected`] for an indexed version, without building its meta.
+    pub(crate) fn protects(&self, r: &BundleRef) -> bool {
+        match self.pin_status(&r.key()) {
+            PinStatus::Unpinned => false,
+            PinStatus::Unreadable => true,
+            PinStatus::Pinned { version } => {
+                version == r.version
+                    || self
+                        .key_versions(&r.key())
+                        .next_back()
+                        .is_some_and(|(l, _)| l.version == r.version)
+            }
+        }
+    }
+
+    /// The bytes of `caller`'s versions that count against its share (`[retention]
+    /// per_caller_bytes`): readable versions naming it as their caller that eviction may take.
+    /// Protected versions (a pinned one, a held lock's) and those of spared jobs never count.
+    pub(crate) fn caller_bytes(&self, caller: Address) -> u64 {
+        self.versions
+            .iter()
+            .filter(|(r, info)| {
+                info.record.as_ref().is_ok_and(|s| s.caller == caller)
+                    && !self.spared.contains(&r.job_id)
+                    && !self.protects(r)
+            })
+            .fold(0u64, |n, (_, info)| n.saturating_add(info.usage.bytes))
+    }
+
+    /// Drops what eviction remembered as held for versions no longer indexed and ELFs no longer
+    /// collectable.
+    pub(crate) fn forget_busy(&mut self) {
+        let versions = &self.versions;
+        self.busy_versions.retain(|r| versions.contains_key(r));
+        let elfs: HashSet<B256> = self
+            .busy_elfs
+            .iter()
+            .filter(|id| self.elf_collectable(id))
+            .copied()
+            .collect();
+        self.busy_elfs = elfs;
+    }
 }
 
 #[derive(Default)]
@@ -483,6 +572,8 @@ pub(crate) struct Inner {
     /// Holds the exclusive `flock` on `<root>/.lock` until the last reference is dropped.
     _lock: File,
     pub opts: StoreOptions,
+    /// What the caller said the store held when it opened it ([`Store::open_holding`]).
+    held_at_open: u64,
     pub identity: StoreIdentity,
     pub open_report: OpenReport,
     poisoned: AtomicBool,
@@ -533,6 +624,17 @@ impl Inner {
 
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// [`walk_of`] this store's options: a fresh budget.
+    pub(crate) fn walk_bounds(&self) -> Walk {
+        walk_of(&self.opts, self.held_at_open)
+    }
+
+    /// The inode quota is passed, or has no room left for one more bundle's entries: eviction makes
+    /// room in inodes too, so a store over a lowered quota comes back under it.
+    pub(crate) fn short_of_inodes(&self, st: &State) -> bool {
+        st.total().inodes.saturating_add(BUNDLE_MAX_INODES) > self.opts.quota_inodes
     }
 
     /// The store can be used: not poisoned, and the root path still names the directory that was
@@ -838,13 +940,14 @@ impl Inner {
         res.map_err(|s| self.staged(s))
     }
 
-    /// Opens `parent/name`, creating it if absent; a new directory's entry is fsynced into its
-    /// parent before it is used.
+    /// Opens `parent/name`, creating it if absent (with `admit`, only within the quota and the
+    /// floor); a new directory's entry is fsynced into its parent before it is used.
     pub(crate) fn ensure_sub(
         &self,
         st: &mut State,
         parent: &Dir,
         name: &str,
+        admit: bool,
     ) -> Result<Dir, StoreError> {
         let path = parent.child(name);
         match parent.sub(name) {
@@ -852,7 +955,9 @@ impl Inner {
             Err(e) if is_enoent(&e) => {}
             Err(e) => return Err(dir_error(e, &path)),
         }
-        self.admit(st, Usage::new(0, 1))?;
+        if admit {
+            self.admit(st, Usage::new(0, 1))?;
+        }
         parent
             .mkdir(name)
             .map_err(|e| self.failed(e, &path, false))?;
@@ -903,7 +1008,7 @@ impl Inner {
         if (s.kind == Kind::Dir) != dir {
             return Err(StoreError::layout(&path));
         }
-        let u = match parent.tree_usage(name) {
+        let u = match parent.tree_usage_in(name, &mut self.walk_bounds()) {
             Ok(u) => u,
             Err(e) if is_enoent(&e) => return Ok(None),
             Err(e) => return Err(StoreError::io(e, &path)),
@@ -924,10 +1029,10 @@ impl Inner {
         parent
             .fsync()
             .map_err(|e| self.failed(e, parent.path(), true))?;
-        let res = tmp.remove_tree(&grave);
+        let res = tmp.remove_tree_in(&grave, &mut self.walk_bounds());
         st.transient.sub(u);
         // What a failed removal left is real usage until the next open empties `tmp/`.
-        if let Ok(left) = tmp.tree_usage_opt(&grave) {
+        if let Ok(left) = tmp.tree_usage_opt_in(&grave, &mut self.walk_bounds()) {
             st.transient.add(left);
         }
         res.map_err(|e| self.failed(e, &tmp.child(&grave), false))?;
@@ -965,8 +1070,9 @@ impl Inner {
         }
     }
 
-    /// Removes an empty directory: `true` when it is gone, `false` when it is not empty or not a
-    /// directory.
+    /// Removes an empty directory: `true` when it is gone, `false` when it is not empty, not a
+    /// directory, or held by something else (`EACCES`, `EBUSY`: an empty directory is left for a
+    /// later eviction to remove).
     fn rmdir_if_empty(&self, st: &mut State, parent: &Dir, name: &str) -> Result<bool, StoreError> {
         match parent.rmdir(name) {
             Ok(()) => {
@@ -977,7 +1083,9 @@ impl Inner {
             Err(e)
                 if matches!(
                     errno(&e),
-                    Some(errc::ENOTEMPTY | errc::EEXIST | errc::ENOTDIR)
+                    Some(
+                        errc::ENOTEMPTY | errc::EEXIST | errc::ENOTDIR | errc::EACCES | errc::EBUSY
+                    )
                 ) =>
             {
                 Ok(false)
@@ -1007,9 +1115,10 @@ impl Inner {
         }
     }
 
-    /// Walks the store: usage, every pin, every version.
+    /// Walks the store: usage, every pin, every version, all within one budget ([`walk_of`]).
     fn load(&self) -> Result<Loaded, StoreError> {
         let mut l = Loaded::default();
+        let mut walk = self.walk_bounds();
         for name in OWNED {
             let io = |e| StoreError::io(e, &self.root.join(name));
             if name == TMP {
@@ -1019,15 +1128,18 @@ impl Inner {
                 }
                 continue;
             }
-            l.durable
-                .add(self.root_dir.tree_usage_opt(name).map_err(io)?);
+            l.durable.add(
+                self.root_dir
+                    .tree_usage_opt_in(name, &mut walk)
+                    .map_err(io)?,
+            );
         }
-        self.load_pins(&mut l)?;
-        self.load_bundles(&mut l)?;
+        self.load_pins(&mut l, &mut walk)?;
+        self.load_bundles(&mut l, &mut walk)?;
         Ok(l)
     }
 
-    fn load_bundles(&self, l: &mut Loaded) -> Result<(), StoreError> {
+    fn load_bundles(&self, l: &mut Loaded, walk: &mut Walk) -> Result<(), StoreError> {
         fn unexpected(l: &mut Loaded, path: PathBuf) {
             l.anomalies.push(Anomaly {
                 path,
@@ -1056,21 +1168,23 @@ impl Inner {
                 Err(err) => Err(StoreError::io(err, &p)),
             }
         }
-        let list = |d: &Dir| d.entries().map_err(|e| StoreError::io(e, d.path()));
+        fn list(d: &Dir, walk: &mut Walk) -> Result<Vec<Entry>, StoreError> {
+            d.listed(walk).map_err(|e| StoreError::io(e, d.path()))
+        }
         let bundles = self.bundles()?;
-        for je in list(&bundles)? {
+        for je in list(&bundles, walk)? {
             let Some((job_id, job)) = descend(l, &bundles, &je, parse_b256_name)? else {
                 continue;
             };
-            for de in list(&job)? {
+            for de in list(&job, walk)? {
                 let Some((descriptor_hash, desc)) = descend(l, &job, &de, parse_b256_name)? else {
                     continue;
                 };
-                for pe in list(&desc)? {
+                for pe in list(&desc, walk)? {
                     let Some((prover, key_dir)) = descend(l, &desc, &pe, parse_addr_name)? else {
                         continue;
                     };
-                    for ve in list(&key_dir)? {
+                    for ve in list(&key_dir, walk)? {
                         let Some((version, vdir)) = descend(l, &key_dir, &ve, parse_version_name)?
                         else {
                             continue;
@@ -1082,7 +1196,7 @@ impl Inner {
                             version,
                         };
                         let usage = key_dir
-                            .tree_usage(&ve.name)
+                            .tree_usage_in(&ve.name, walk)
                             .map_err(|e| StoreError::io(e, vdir.path()))?;
                         let record = self.summarize(&vdir, &r, &l.pins)?;
                         l.max_version = l.max_version.max(version);
@@ -1094,9 +1208,12 @@ impl Inner {
         Ok(())
     }
 
-    fn load_pins(&self, l: &mut Loaded) -> Result<(), StoreError> {
+    fn load_pins(&self, l: &mut Loaded, walk: &mut Walk) -> Result<(), StoreError> {
         let pins = self.pins_area()?;
-        for e in pins.entries().map_err(|e| StoreError::io(e, pins.path()))? {
+        for e in pins
+            .listed(walk)
+            .map_err(|e| StoreError::io(e, pins.path()))?
+        {
             let p = pins.child(&e.name);
             let Some(key) = e.utf8().and_then(parse_pin_name) else {
                 l.anomalies.push(Anomaly {
@@ -1346,7 +1463,7 @@ fn read_identity(
 /// interrupted `init` leaves (empty areas, any `tmp/`, `next_version`).
 fn initialisable(root: &Path, dir: &Dir) -> Result<(), StoreError> {
     let io = |e, p: &Path| StoreError::io(e, p);
-    for e in dir.entries().map_err(|e| io(e, root))? {
+    for e in dir.entries_any_name().map_err(|e| io(e, root))? {
         let empty_area = |a: &str| -> Result<bool, StoreError> {
             let d = dir.sub(a).map_err(|e| dir_error(e, &root.join(a)))?;
             Ok(a == TMP || d.entries().map_err(|e| io(e, d.path()))?.is_empty())
@@ -1409,8 +1526,9 @@ impl Store {
             dir.fsync().map_err(|e| io(e, root))?;
         }
         let tmp = dir.sub(TMP).map_err(|e| dir_error(e, &root.join(TMP)))?;
-        for e in tmp.entries().map_err(|e| io(e, tmp.path()))? {
-            tmp.remove_tree(&e.name)
+        let mut walk = Walk::DEFAULT;
+        for e in tmp.listed(&mut walk).map_err(|e| io(e, tmp.path()))? {
+            tmp.remove_tree_in(&e.name, &mut walk)
                 .map_err(|err| io(err, &tmp.child(&e.name)))?;
         }
         let staged = |s: Staged| io(s.err, &s.path);
@@ -1448,14 +1566,33 @@ impl Store {
         identity: &ExpectedIdentity,
         opts: StoreOptions,
     ) -> Result<Store, StoreError> {
+        Store::open_holding(root, identity, opts, 0)
+    }
+
+    /// [`Store::open`] of a store that held `held_inodes` inodes when the caller last had it open
+    /// ([`Store::usage`]`.inodes`, kept by the caller where the store's other writers cannot reach,
+    /// never in the store): every walk of this open and of the store it returns may read about three
+    /// times that many entries, where that is more than three times `quota_inodes` allows. So a
+    /// store whose `quota_inodes` was lowered below what it holds still opens, and eviction (once
+    /// the recovery scan enables it) brings it back under the quota. With 0, as [`Store::open`]
+    /// passes, the quota alone bounds the walks, and a store holding much more than its quota
+    /// (about half of what three times the quota allows, as `load` reads the bundle tree twice) is
+    /// [`UnavailableKind::BadLayout`].
+    pub fn open_holding(
+        root: impl AsRef<Path>,
+        identity: &ExpectedIdentity,
+        opts: StoreOptions,
+        held_inodes: u64,
+    ) -> Result<Store, StoreError> {
         let root = root.as_ref();
-        Store::open_inner(root, identity, opts).map_err(|e| e.only_unavailable(root))
+        Store::open_inner(root, identity, opts, held_inodes).map_err(|e| e.only_unavailable(root))
     }
 
     fn open_inner(
         root: &Path,
         want: &ExpectedIdentity,
         opts: StoreOptions,
+        held_at_open: u64,
     ) -> Result<Store, StoreError> {
         let (root_dir, root_id) = open_root(
             root,
@@ -1480,8 +1617,12 @@ impl Store {
             .sub(TMP)
             .map_err(|e| dir_error(e, &root.join(TMP)))?;
         let mut tmp_entries_removed = 0;
-        for e in tmp.entries().map_err(|e| StoreError::io(e, tmp.path()))? {
-            tmp.remove_tree(&e.name)
+        let mut walk = walk_of(&opts, held_at_open);
+        for e in tmp
+            .listed(&mut walk)
+            .map_err(|e| StoreError::io(e, tmp.path()))?
+        {
+            tmp.remove_tree_in(&e.name, &mut walk)
                 .map_err(|err| StoreError::io(err, &tmp.child(&e.name)))?;
             tmp_entries_removed += 1;
         }
@@ -1492,6 +1633,7 @@ impl Store {
             root_dir,
             _lock: lock,
             opts,
+            held_at_open,
             identity: ident,
             open_report: OpenReport::default(),
             poisoned: AtomicBool::new(false),
@@ -1574,11 +1716,12 @@ impl Store {
         self.inner.check_usable()?;
         let _st = self.inner.state();
         let mut u = Usage::default();
+        let mut walk = self.inner.walk_bounds();
         for name in OWNED {
             u.add(
                 self.inner
                     .root_dir
-                    .tree_usage_opt(name)
+                    .tree_usage_opt_in(name, &mut walk)
                     .map_err(|e| StoreError::io(e, &self.inner.root.join(name)))?,
             );
         }

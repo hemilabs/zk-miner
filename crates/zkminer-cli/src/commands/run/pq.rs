@@ -37,33 +37,65 @@ use zkminer_prover_protocol::OutputKind;
 /// Bytes of a Keccak identity stage seal.
 pub(super) const SEAL_BYTES: usize = 90_584;
 
-/// The most time a `Rewrap` gets: the stage (≈4–8 s) and a CPU grind of 2^32 hashes (mean ≈45 s on
-/// 16 cores, p99 ≈206 s; ≈83 s / 380 s on 8), with room.
+/// The least time a `Rewrap` gets once the CPU unit works on it: the stage (≈4–8 s) and a CPU grind
+/// of 2^32 hashes (mean ≈45 s on 16 cores, p99 ≈206 s; ≈83 s / 380 s on 8), with room.
 pub(super) const REWRAP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long a `Rewrap` may run once the unit works on it, for `wrap_secs`, the time the claim gate
+/// reserves for one on this machine (`pq_gate::pq_wrap_secs`: the stage and the CPU grinder's p99
+/// on its cores, or its slowest `Rewrap` so far): twice that, and at least [`REWRAP_TIMEOUT`]. An
+/// honest grind on a machine with few cores (p99 835 s on 4) is then not killed at 600 s, which
+/// only a hung unit should be; the stage's deadline bounds it either way.
+pub(super) fn rewrap_limit(wrap_secs: u64) -> Duration {
+    REWRAP_TIMEOUT.max(Duration::from_secs(wrap_secs.saturating_mul(2)))
+}
+
+/// A `Rewrap` that never ran: the unit was busy with other jobs' stages, or the host's memory was
+/// short of its charge, until the stage could wait no longer. Neither is a try.
+fn rewrap_not_run(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<zkminer_prover::pq_unit::UnitBusy>()
+        .is_some()
+        || e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+            .is_some_and(|s| !s.attempted)
+}
 
 /// The session uploader's keys, shared by every job's stage ([`init_uploaders`]).
 static UPLOADERS: OnceLock<Arc<UploaderPool>> = OnceLock::new();
 
 /// Set up the uploader keys from `[prover]`'s `pq_*` knobs for a host with `gpus` proving cards,
 /// and settle, in the background, whatever the last run recorded at their nonces (plan risc0-full
-/// App. E.2 *Crash safety*). Once per process; a stage before it gets the defaults.
+/// App. E.2 *Crash safety*), then keep them funded. Once per process; a stage before it gets the
+/// defaults. Returns that background task, for the caller to watch (`supervise::PQ_FUNDING`): it
+/// runs for the life of the process, and hash claims go by the funding it reads.
 pub(super) fn init_uploaders(
     client: &ChainClient,
     config: &zkminer_config::ZkMinerConfig,
     gpus: usize,
-) {
+    state: &zkminer_tui::state::SharedState,
+) -> Option<tokio::task::JoinHandle<()>> {
     if super::watch_only() || UPLOADERS.get().is_some() {
-        return;
+        return None;
+    }
+    for w in tip_warnings(&config.prover.pq, client.fee_ceiling) {
+        tracing::warn!("Keccak STARK: {w}");
+    }
+    if let Some(w) = config.prover.pq.final_chunk_margin_warning() {
+        tracing::warn!("Keccak STARK: {w}");
     }
     let backlog = match config.dev_da_backlog_bytes() {
         Some(b) => zkminer_chain::da::BacklogSource::Fixed(
             zkminer_chain::da::BacklogReading::fixed(zkminer_chain::da::Backlog::Known(b), Some(0)),
         ),
-        None => zkminer_chain::da::BacklogSource::Reader(Arc::new(
-            zkminer_chain::da::BacklogReader::default(),
-        )),
+        // The miner's one reader: the claim gates and every fulfil read through the same cache.
+        None => zkminer_chain::da::BacklogSource::Reader(client.backlog_reader()),
     };
-    match new_pool(client, &config.prover.pq, gpus, backlog) {
+    match new_pool(
+        client,
+        &config.prover.pq,
+        gpus,
+        backlog,
+        Some(state.clone()),
+    ) {
         Ok(pool) => {
             if UPLOADERS.set(pool.clone()).is_ok() {
                 tracing::info!(
@@ -77,18 +109,42 @@ pub(super) fn init_uploaders(
                 );
                 // Settle what the last run recorded first: the funder's first pass then finds
                 // every key free and tops them up before any hash claim needs one.
-                tokio::spawn(async move {
+                return Some(tokio::spawn(async move {
                     zkminer_chain::rpc_meter::with_lane(
                         zkminer_chain::rpc_meter::Lane::HeldLock,
                         pool.recover(),
                     )
                     .await;
                     fund_uploaders(pool).await;
-                });
+                }));
             }
+            None
         }
-        Err(e) => tracing::error!("Keccak STARK: the session uploader keys: {e:#}"),
+        Err(e) => {
+            tracing::error!("Keccak STARK: the session uploader keys: {e:#}");
+            None
+        }
     }
+}
+
+/// The operator's `[prover]` session tips above the fee ceiling (`ceiling` wei): the uploader holds
+/// every session transaction to the ceiling (the most tip any transaction of the key carries), and
+/// the claim gate prices sessions at it, so such a tip is not what is paid. Said at start.
+fn tip_warnings(knobs: &zkminer_config::pq::PqConfig, ceiling: u128) -> Vec<String> {
+    [
+        ("pq_upload_tip_wei", knobs.upload_tip_wei()),
+        ("pq_upload_fixed_tip_wei", knobs.upload_fixed_tip_wei()),
+    ]
+    .into_iter()
+    .filter(|(_, v)| u128::from(*v) > ceiling)
+    .map(|(key, v)| {
+        format!(
+            "[prover] {key} = {v} wei is above the fee ceiling ({ceiling} wei, [chain] \
+             fee_ceiling_gwei): session transactions go out at the ceiling at most, and hash jobs \
+             are priced at it. Lower {key}, or raise the ceiling if that tip is meant"
+        )
+    })
+    .collect()
 }
 
 fn new_pool(
@@ -96,6 +152,7 @@ fn new_pool(
     knobs: &zkminer_config::pq::PqConfig,
     gpus: usize,
     backlog: zkminer_chain::da::BacklogSource,
+    state: Option<zkminer_tui::state::SharedState>,
 ) -> Result<Arc<UploaderPool>> {
     let policy = UploadPolicy::from_config(
         knobs,
@@ -107,7 +164,16 @@ fn new_pool(
     );
     let root = dirs::home_dir().map(|h| h.join(".zkminer").join("pq-seals"));
     let probe = zkminer_chain::pq_session::router_lock_probe(client);
-    Ok(Arc::new(UploaderPool::new(client, policy, root, probe)?))
+    let pool = UploaderPool::new(client, policy, root, probe)?;
+    // A top-up leaves on the staked key what the fulfils of the locks it holds need, as a stake
+    // from inside the miner does (the same count: `MinerState::locks_held`).
+    Ok(Arc::new(match state {
+        Some(state) => pool.keeping_for(Arc::new(move || {
+            let state = state.clone();
+            Box::pin(async move { state.read().await.locks_held() })
+        })),
+        None => pool,
+    }))
 }
 
 /// How often the keys' balances are read for the claim gate (and topped up); sooner while a key
@@ -131,9 +197,18 @@ async fn fund_uploaders(pool: Arc<UploaderPool>) {
                     if f.ready == 0 {
                         tracing::warn!(
                             "Keccak STARK: no uploader key holds a session's worth ({} wei; the \
-                             least holds {} wei): hash claims wait for the staked key's top-ups",
+                             least holds {} wei): hash claims wait for the staked key's top-ups{}",
                             f.session_wei,
-                            f.least_wei
+                            f.least_wei,
+                            if f.stopped > 0 {
+                                format!(
+                                    ", which are stopped for {} of {} key(s) (see the PQ-TOPUP \
+                                     page)",
+                                    f.stopped, f.keys
+                                )
+                            } else {
+                                String::new()
+                            }
                         );
                     }
                     if f.ready < f.keys {
@@ -174,9 +249,8 @@ fn uploaders(client: &ChainClient, gpus: usize) -> Result<Arc<UploaderPool>> {
         client,
         &Default::default(),
         gpus,
-        zkminer_chain::da::BacklogSource::Reader(Arc::new(
-            zkminer_chain::da::BacklogReader::default(),
-        )),
+        zkminer_chain::da::BacklogSource::Reader(client.backlog_reader()),
+        None,
     )?;
     Ok(UPLOADERS.get_or_init(|| pool).clone())
 }
@@ -255,6 +329,43 @@ pub(super) fn host_check(stark_receipt: &[u8], claim: B256) -> Result<HostChecke
     })
 }
 
+/// The largest succinct receipt taken from a risc0 worker (the CPU unit's `Rewrap` takes no more):
+/// a Poseidon2 succinct receipt is about 220 KB serialized.
+const MAX_WORKER_SUCCINCT_BYTES: usize = 4 << 20;
+
+/// The succinct receipt a risc0 worker returned with a Keccak STARK job's proof, checked in the
+/// miner before the Keccak stage is given it: at most [`MAX_WORKER_SUCCINCT_BYTES`], decoding, for
+/// this job's claim (`ReceiptClaim::ok(image_id, sha256(journal))`), and verifying (its seal, under
+/// the linked risc0's verifier parameters). A worker a guest took over can return anything there,
+/// another claim's receipt included; the CPU unit then refused it after the lock, and the lock was
+/// released on it with the caller and the card blamed, by every Keccak job sent to that worker
+/// until its recycle. `Err` says what is wrong, in the miner's words.
+pub(super) fn check_succinct(receipt: &[u8], image_id: B256, journal: &[u8]) -> Result<(), String> {
+    if receipt.len() > MAX_WORKER_SUCCINCT_BYTES {
+        return Err(format!(
+            "its succinct receipt is {} bytes, over {MAX_WORKER_SUCCINCT_BYTES}",
+            receipt.len()
+        ));
+    }
+    let r: risc0_zkvm::SuccinctReceipt<risc0_zkvm::ReceiptClaim> = bincode::deserialize(receipt)
+        .map_err(|_| "its succinct receipt does not decode".to_string())?;
+    let want = claim_digest(image_id, journal);
+    let got = B256::from_slice(r.claim.digest().as_bytes());
+    if got != want {
+        return Err(format!(
+            "its succinct receipt proves claim {got}, not this job's {want}"
+        ));
+    }
+    // Run on what a worker sent: a verifier that panics on it is a refusal, not the miner's end.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.verify_integrity_with_context(&risc0_zkvm::VerifierContext::default())
+    })) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("its succinct receipt does not verify".into()),
+        Err(_) => Err("the check of its succinct receipt did not finish".into()),
+    }
+}
+
 /// A seal encoded for the Facts registry and checked locally.
 pub(super) struct Encoded {
     pub fixed: Vec<u8>,
@@ -264,12 +375,11 @@ pub(super) struct Encoded {
     pub plan: &'static str,
 }
 
-/// Why a seal cannot go out under an unbound plan: its withheld query's position repeats one of
-/// queries 0..15, so its opening is already published (App. E.2 *Final chunk*). Re-grind past it.
 /// The succinct receipt the risc0 worker returned could not be staged, by its own defect: what the
 /// CPU unit made of it failed the host check twice (it proves another claim than the job's, or
 /// does not verify). With [`zkminer_prover::pq_unit::RewrapRefused`] (the unit refused it), the
-/// proof's failure, not the unit's or the chain's: see [`is_receipt_defect`].
+/// proof's failure, not the unit's or the chain's: see [`is_receipt_defect`]. Either is said only
+/// once the miner's own check of the receipt ([`succinct_verifies`]) agrees ([`judged`]).
 #[derive(Debug)]
 pub(super) struct ReceiptDefect;
 
@@ -288,6 +398,71 @@ pub(super) fn is_receipt_defect(e: &anyhow::Error) -> bool {
             .is_some()
 }
 
+/// The most bytes of a succinct receipt the CPU unit takes (`zkminer-prove-risc0`'s
+/// `MAX_SUCCINCT_BYTES`).
+const MAX_SUCCINCT_BYTES: usize = 4 << 20;
+
+/// The miner's own check of the GPU worker's succinct receipt, the one the CPU unit re-proves: at
+/// most what the unit takes, it decodes, verifies under the default verifier context and proves
+/// `claim`. Milliseconds; run only when the unit failed on the receipt, to tell whose failure that
+/// was ([`judged`]).
+pub(super) fn succinct_verifies(succinct: &[u8], claim: B256) -> Result<()> {
+    ensure!(
+        succinct.len() <= MAX_SUCCINCT_BYTES,
+        "the succinct receipt has {} bytes, more than the CPU unit takes ({MAX_SUCCINCT_BYTES})",
+        succinct.len()
+    );
+    let receipt: risc0_zkvm::SuccinctReceipt<risc0_zkvm::ReceiptClaim> =
+        bincode::deserialize(succinct).context("the succinct receipt does not decode")?;
+    receipt
+        .verify_integrity_with_context(&risc0_zkvm::VerifierContext::default())
+        .context("the succinct receipt does not verify")?;
+    let got = B256::from_slice(receipt.claim.digest().as_bytes());
+    ensure!(
+        got == claim,
+        "the succinct receipt proves claim {got}, not this job's {claim}"
+    );
+    Ok(())
+}
+
+/// The stage's error `e` after the CPU unit failed on a receipt (refused it, or twice answered with
+/// what fails the host check), once the miner checked that receipt itself (`own`): a receipt the
+/// miner's check fails too is the proof's defect, and `e` keeps what says so; one it verifies makes
+/// the failure the unit's, which neither the proving card nor a witness caller is held to.
+fn judged(e: anyhow::Error, own: &Result<()>) -> anyhow::Error {
+    match own {
+        Err(why) => e.context(format!(
+            "the miner's own check of the receipt agrees ({why:#})"
+        )),
+        Ok(()) => anyhow::anyhow!(
+            "the CPU unit failed on a receipt this miner verified itself: {}",
+            zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
+        ),
+    }
+}
+
+/// [`succinct_verifies`] off the async threads; a check that cannot run counts as failed.
+async fn own_check(succinct: &Arc<Vec<u8>>, claim: B256) -> Result<()> {
+    let s = succinct.clone();
+    tokio::task::spawn_blocking(move || succinct_verifies(&s, claim))
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("the receipt check panicked: {e}")))
+}
+
+/// The CPU unit failed on job `job`'s receipt, which this miner verified: said so, as the unit is
+/// replaced and the proof is not blamed.
+fn page_unit_failed(job: B256, how: &str) {
+    tracing::error!(
+        "PAGE: PQ-UNIT-FAILED — the Keccak STARK CPU unit {how} for {}'s receipt, which this miner \
+         verified itself: the unit is replaced and the proof is not held against its card. If this \
+         repeats, the unit binary is not the one built with this zkminer or was tampered with: \
+         install zkminer-prove-risc0-cpu again and restart",
+        short(job)
+    );
+}
+
+/// Why a seal cannot go out under an unbound plan: its withheld query's position repeats one of
+/// queries 0..15, so its opening is already published (App. E.2 *Final chunk*). Re-grind past it.
 #[derive(Debug)]
 pub(super) struct WithheldPositionRepeats;
 
@@ -342,6 +517,16 @@ pub(super) fn encode_and_model(
     })
 }
 
+/// The file beside a recorded seal that names its journal: the journal's SHA-256, never the journal
+/// itself, whose bytes the guest chose (up to 32 KiB of a pattern an antivirus scanner may act on,
+/// failing the write after the proof).
+const JOURNAL_DIGEST: &str = "journal.sha256";
+
+fn journal_digest(journal: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(journal).to_vec()
+}
+
 /// The seal recorded under `dir` before a session's first send, if it is this job's: same journal
 /// (so the same claim), and the encoding and the verifier model accept it again. A restart then
 /// resumes that session (same session id) instead of starting another.
@@ -353,7 +538,9 @@ fn resume_from_disk(
     bound: bool,
 ) -> Option<(HostChecked, Encoded)> {
     let seal = std::fs::read(dir.join("seal.bin")).ok()?;
-    if std::fs::read(dir.join("journal.bin")).ok()? != journal || seal.len() != SEAL_BYTES {
+    if std::fs::read(dir.join(JOURNAL_DIGEST)).ok()? != journal_digest(journal)
+        || seal.len() != SEAL_BYTES
+    {
         return None;
     }
     let words: Vec<u32> = seal
@@ -422,9 +609,11 @@ pub(super) async fn code_table(client: &ChainClient, facts: Address) -> Result<A
                 let _ = std::fs::remove_file(c);
             }
             let bytes = zkminer_chain::pq_session::read_code_table(client, facts, None).await?;
-            CodeTable::from_level16(&bytes).with_context(|| {
-                format!("Facts {facts}'s code table does not hash to the control ID ({e:#})")
-            })?
+            CodeTable::from_level16(&bytes)
+                .map_err(|_| anyhow::Error::new(CodeTableMismatch))
+                .with_context(|| {
+                    format!("Facts {facts}'s code table does not hash to the control ID ({e:#})")
+                })?
         }
     };
     let t = Arc::new(table);
@@ -435,12 +624,53 @@ pub(super) async fn code_table(client: &ChainClient, facts: Address) -> Result<A
     Ok(t)
 }
 
-/// Where a job's seal, its encoding and the signed session transactions are kept.
-pub(super) fn job_dir(job_id: B256) -> Option<PathBuf> {
-    seals_root().map(|r| r.join(format!("{job_id:x}")))
+/// The registry's code table was read from the chain and is not the stage's: a verdict, not a
+/// read to try again.
+#[derive(Debug)]
+struct CodeTableMismatch;
+
+impl std::fmt::Display for CodeTableMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the code table read from the chain is not the Keccak identity program's")
+    }
 }
 
-/// Where every job's seal and session records are kept.
+impl std::error::Error for CodeTableMismatch {}
+
+/// A chain read the stage cannot go on without, tried again with a growing pause until it answers
+/// or the stage's `deadline` comes. One that still fails then says nothing about the proof, which
+/// is done (and whose session may be paid for): the lock is handed back, not released, and
+/// recovery drives it again from the recorded seal, or releases it once its window leaves no room.
+pub(super) async fn stage_read<T, F, Fut>(
+    what: &str,
+    deadline: &zkminer_prover::slept::Deadline,
+    read: F,
+) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut pause = Duration::from_secs(2);
+    loop {
+        let e = match read().await {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        if deadline.remaining() <= pause {
+            return Err(anyhow::Error::new(super::HandBack(format!(
+                "Keccak STARK stage: {what} could not be read ({e:#})"
+            ))));
+        }
+        tracing::warn!(
+            "Keccak STARK stage: {what} could not be read ({e:#}); reading it again in {}s",
+            pause.as_secs()
+        );
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// Where every job's seal and session records are kept (each job's in `<root>/<jobId>`).
 fn seals_root() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".zkminer").join("pq-seals"))
 }
@@ -451,12 +681,81 @@ fn claim_index(root: &std::path::Path, claim: B256) -> PathBuf {
     root.join(format!("claim-{claim:x}"))
 }
 
+/// The claim index's file and what it holds once `job`'s directory holds the seal of `claim`'s
+/// session.
+fn claim_index_entry(root: &std::path::Path, claim: B256, job: B256) -> (PathBuf, Vec<u8>) {
+    (claim_index(root, claim), format!("{job:x}").into_bytes())
+}
+
+/// What a restart resumes `job`'s session from, under the seals' `root`: in the job's directory
+/// the seal (`words`) and its journal's digest, for the hybrid its Groth16 seal, which the caller checked;
+/// then the claim index. A single-leg job's `groth16_seal` is not written: on the inline path it
+/// is the worker's own and unchecked (an honest worker returns none), and nothing on disk may
+/// pass for a checked seal.
+fn resume_files(
+    root: &std::path::Path,
+    ps: ProofSystem,
+    job: B256,
+    claim: B256,
+    words: &[u32],
+    journal: &[u8],
+    groth16_seal: &[u8],
+) -> Vec<(PathBuf, Vec<u8>)> {
+    let dir = root.join(format!("{job:x}"));
+    let mut files = vec![
+        (
+            dir.join("seal.bin"),
+            words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        ),
+        (dir.join(JOURNAL_DIGEST), journal_digest(journal)),
+    ];
+    if matches!(ps, ProofSystem::Risc0Hybrid) && !groth16_seal.is_empty() {
+        files.push((dir.join("groth16.bin"), groth16_seal.to_vec()));
+    }
+    files.push(claim_index_entry(root, claim, job));
+    files
+}
+
 /// Note (fsynced) that `job`'s directory holds the seal of `claim`'s session.
+#[cfg(test)]
 fn write_claim_index(root: &std::path::Path, claim: B256, job: B256) -> Result<()> {
-    zkminer_chain::pq_session::write_synced(
-        &claim_index(root, claim),
-        format!("{job:x}").as_bytes(),
-    )
+    let (path, body) = claim_index_entry(root, claim, job);
+    zkminer_chain::pq_session::write_synced(&path, &body)
+}
+
+/// What a restart resumes a job's session from ([`resume_files`]), written before the session's
+/// first send, each tried three times a second apart. One that still cannot be written (a full
+/// disk; on Windows another program holding the old file open) costs only the resume, never the
+/// finished proof: a restart before the fact is written proves the job again and opens another
+/// session. Paged; the session goes on from memory.
+async fn record_for_resume(job: B256, files: &[(PathBuf, Vec<u8>)]) {
+    for (path, body) in files {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut tries = 0;
+        let failed = loop {
+            match zkminer_chain::pq_session::write_synced(path, body) {
+                Ok(()) => break None,
+                Err(e) if tries >= 2 => break Some(e),
+                Err(_) => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        };
+        if let Some(e) = failed {
+            tracing::error!(
+                "PAGE: PQ-RECORD-UNWRITABLE — {}: what a restart resumes its Keccak STARK session \
+                 from cannot be written at {} ({e:#}): the session goes on from memory, and a \
+                 restart before its fact is written proves the job again. Check the disk's free \
+                 space, and that no other program keeps files there open",
+                short(job),
+                path.display()
+            );
+            return;
+        }
+    }
 }
 
 /// The seal a session of `claim` was recorded with before a restart: `job`'s own, else the one
@@ -493,12 +792,77 @@ fn recorded_seal(
     Some(r)
 }
 
+/// A Keccak STARK lock's finished proof to resume its stage with: `on_record`, the journal and the
+/// worker's seal the lock's journal entry holds (`record_proof`), taken only while the STARK seal
+/// its stage recorded before its first send is that journal's (its digest) and still encodes for
+/// the claim (`recorded_seal`, the check the stage itself resumes on). A restart or a hand-back
+/// then goes straight to the stage, which resumes that session, instead of proving the job again
+/// on a card. The seal is the hybrid's Groth16 proof (the worker's form), none for the single leg.
+/// `None`: nothing (or nothing usable) is recorded, and the job is proven as before.
+pub(super) async fn recorded_keccak_proof(
+    client: &ChainClient,
+    job_id: B256,
+    ps: ProofSystem,
+    route: KeccakStarkRoute,
+    image_id: B256,
+    bound: bool,
+    on_record: Option<(Vec<u8>, Vec<u8>)>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let root = seals_root()?;
+    let (journal, seal) = on_record?;
+    let seal = match ps {
+        ProofSystem::Risc0Hybrid => (!seal.is_empty()).then_some(seal)?,
+        ProofSystem::Risc0KeccakStark => Vec::new(),
+        _ => return None,
+    };
+    let table = code_table(client, route.facts).await.ok()?;
+    let claim = claim_digest(image_id, &journal);
+    recorded_seal(&root, job_id, &journal, &table, claim, bound)?;
+    Some((journal, seal))
+}
+
+/// What the claim gate learns from one `Rewrap` of this machine ([`StageReport::rewrap_samples`]):
+/// the unit's stage seconds without the grind, and the host's awake seconds. None from a `Rewrap`
+/// the machine slept through: the unit's own seconds hold the sleep.
+fn rewrap_sample(r: &zkminer_prover::pq_unit::Rewrapped) -> Option<(f64, f64)> {
+    (r.slept_secs < 1.0).then(|| ((r.stage_secs - r.grind_secs).max(0.0), r.wall_secs))
+}
+
+/// The least of the stage's time a Rewrap is started with: its own shortest run and the upload
+/// budget of the session after it.
+fn rewrap_need(session_budget_secs: u64) -> Duration {
+    zkminer_prover::pq_unit::MIN_REWRAP_RUN + Duration::from_secs(session_budget_secs)
+}
+
+/// How often a stage waiting out a pause looks again (the upload itself waits 300 s first).
+const PAUSE_LOOK: Duration = Duration::from_secs(30);
+
+/// Whether a session the job's stopped clock held back waits in the stage: while a router or
+/// Registry pause, or the resume grace after one, holds the clock (`state`), unless the miner is
+/// stopping. Not for a Disabled adapter (its lock is released free of penalty on the next drive),
+/// nor when the clock cannot be read: those hand the lock back as before.
+fn wait_out_pause(state: Option<&zkminer_chain::jobs::JobClockState>, stopping: bool) -> bool {
+    use zkminer_chain::jobs::GovernanceHold;
+    let Some(s) = state else {
+        return false;
+    };
+    !stopping
+        && match s.hold {
+            Some(GovernanceHold::Paused) => true,
+            Some(GovernanceHold::AdapterDisabled) => false,
+            None => s.tail > 0,
+        }
+}
+
 /// Timings and evidence of one job's Keccak STARK stage, for the log.
 #[derive(Debug, Default, Clone)]
 pub(super) struct StageReport {
     pub rewrap_wall_secs: f64,
     pub unit_stage_secs: f64,
     pub unit_grind_secs: f64,
+    /// Each `Rewrap` the machine did not sleep through: the unit's stage seconds without the grind,
+    /// and the host's awake seconds (what the claim gate learns this machine's Rewrap takes).
+    pub rewrap_samples: Vec<(f64, f64)>,
     pub check_secs: f64,
     pub upload_secs: f64,
     pub rewraps: u32,
@@ -538,7 +902,10 @@ pub(super) async fn keccak_stark_stage(
     };
     // A fact for this claim already exists (another job of the same statement, ours or anyone's):
     // the adapter accepts it as it stands, so no stage and no session.
-    let existing = zkminer_chain::pq_session::verified_at(client, route.facts, claim, None).await?;
+    let existing = stage_read("the Facts registry's fact for the claim", &deadline, || {
+        zkminer_chain::pq_session::verified_at(client, route.facts, claim, None)
+    })
+    .await?;
     if existing != 0 {
         tracing::info!(
             "{}: Facts already holds the fact for claim {claim} (block {existing}): no Keccak stage \
@@ -548,9 +915,15 @@ pub(super) async fn keccak_stark_stage(
         report.fact_block = existing;
         return Ok((proof_bytes, report));
     }
-    let table = code_table(client, route.facts).await?;
+    // A table that is not the stage's is a verdict (the inner `Err`); a failed read is not.
+    let table = stage_read("the Facts registry's code table", &deadline, || async {
+        match code_table(client, route.facts).await {
+            Err(e) if e.downcast_ref::<CodeTableMismatch>().is_some() => Ok(Err(e)),
+            read => read.map(Ok),
+        }
+    })
+    .await??;
     let expected = host_pq_params();
-    let dir = job_dir(job_id);
     let succinct = Arc::new(succinct);
     // The unit's Rewrap, checked; a repeat of the withheld position or a failed check re-runs it
     // once (fresh noise, or a start past the used nonce).
@@ -560,6 +933,14 @@ pub(super) async fn keccak_stark_stage(
     let mut resumed = root
         .as_deref()
         .and_then(|r| recorded_seal(r, job_id, journal, &table, claim, bound));
+    let limit = {
+        let seen = super::pq_gate::seen();
+        rewrap_limit(super::pq_gate::pq_wrap_secs(
+            super::pq_gate::cores(),
+            seen.stage,
+            seen.slowest_wall,
+        ))
+    };
     let (checked, encoded) = loop {
         if let Some(r) = resumed.take() {
             tracing::info!(
@@ -569,30 +950,62 @@ pub(super) async fn keccak_stark_stage(
             );
             break r;
         }
-        attempts += 1;
-        let remaining = deadline.remaining();
+        // No receipt: the proof was taken from the stage's record (`recorded_keccak_proof`), whose
+        // seal no longer resumes here. Handed back, not released: the next pass finds no usable
+        // record either, and proves the job again.
+        if succinct.is_empty() {
+            return Err(anyhow::Error::new(super::HandBack(format!(
+                "{}: the recorded Keccak seal no longer resumes and there is no receipt to \
+                 re-prove: proving the job again",
+                short(job_id)
+            ))));
+        }
+        // Started only with time for its session after it: one that waited in line until less
+        // was left would hold the unit from the claims behind it to no end.
+        let need = rewrap_need(super::pq_gate::session_budget_secs(bound));
         ensure!(
-            remaining > Duration::from_secs(60),
-            "too little time left for the Keccak stage"
+            deadline.remaining() > need,
+            "too little time left for the Keccak stage and its session"
         );
-        let timeout = REWRAP_TIMEOUT.min(remaining);
         let s = succinct.clone();
         let rewrap = tokio::task::spawn_blocking(move || {
-            pool.rewrap_keccak(expected, &s, pow_start, timeout)
+            pool.rewrap_keccak(expected, &s, pow_start, deadline, need, limit)
         })
         .await
         .map_err(|e| anyhow::anyhow!("the Rewrap task panicked: {e}"))?;
+        let rewrap = match rewrap {
+            // Waited for the unit or for the host's memory until the stage's deadline: nothing ran,
+            // so not a try, and nothing is left to try with.
+            Err(e) if rewrap_not_run(&e) => {
+                return Err(e.context("the Keccak stage could not start on the CPU unit in time"))
+            }
+            r => r,
+        };
+        attempts += 1;
         report.rewraps = attempts;
         let rewrapped = match rewrap {
             Ok(r) => r,
+            // The unit refused the receipt (and was replaced). The proof is blamed only if the
+            // miner's own check of the receipt agrees; a refusal of a receipt it verifies is the
+            // unit's failure, tried again once on the fresh unit.
             Err(e)
-                if attempts < 2
-                    && e.downcast_ref::<zkminer_prover::pq_unit::RewrapRefused>()
-                        .is_none() =>
+                if e.downcast_ref::<zkminer_prover::pq_unit::RewrapRefused>()
+                    .is_some() =>
             {
+                let own = own_check(&succinct, claim).await;
+                if own.is_ok() {
+                    page_unit_failed(job_id, "refused its Keccak stage");
+                    if attempts < 2 {
+                        continue;
+                    }
+                }
+                return Err(judged(e.context("the Keccak stage on the CPU unit"), &own));
+            }
+            Err(e) if attempts < 2 => {
                 tracing::warn!(
-                    "{}: the Keccak stage failed ({e:#}); running it again",
-                    short(job_id)
+                    "{}: the Keccak stage failed ({}); running it again",
+                    short(job_id),
+                    zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
                 );
                 continue;
             }
@@ -601,6 +1014,7 @@ pub(super) async fn keccak_stark_stage(
         report.rewrap_wall_secs += rewrapped.wall_secs;
         report.unit_stage_secs += rewrapped.stage_secs;
         report.unit_grind_secs += rewrapped.grind_secs;
+        report.rewrap_samples.extend(rewrap_sample(&rewrapped));
         report.grind_card = rewrapped.grind_card.clone();
         let t = Instant::now();
         let t2 = table.clone();
@@ -616,21 +1030,10 @@ pub(super) async fn keccak_stark_stage(
         report.check_secs += t.elapsed().as_secs_f64();
         match outcome {
             Ok((checked, Ok(encoded))) => {
-                if let Some(d) = &dir {
-                    let _ = std::fs::create_dir_all(d);
-                    let seal: Vec<u8> =
-                        checked.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    zkminer_chain::pq_session::write_synced(&d.join("seal.bin"), &seal)?;
-                    zkminer_chain::pq_session::write_synced(&d.join("journal.bin"), journal)?;
-                    if !groth16_seal.is_empty() {
-                        zkminer_chain::pq_session::write_synced(
-                            &d.join("groth16.bin"),
-                            groth16_seal,
-                        )?;
-                    }
-                    if let Some(r) = &root {
-                        write_claim_index(r, claim, job_id)?;
-                    }
+                if let Some(r) = &root {
+                    let files =
+                        resume_files(r, ps, job_id, claim, &checked.words, journal, groth16_seal);
+                    record_for_resume(job_id, &files).await;
                 }
                 break (checked, encoded);
             }
@@ -649,16 +1052,28 @@ pub(super) async fn keccak_stark_stage(
             Ok((_, Err(e))) => {
                 return Err(e.context("the Keccak seal failed the host's encoding check"))
             }
+            // What the unit made of the receipt fails the host check: the unit is suspect, and a
+            // fresh one runs the stage again.
             Err(e) if attempts < 2 => {
+                pool.pq_unit().retire();
                 tracing::warn!(
-                    "{}: the CPU unit's receipt failed the host check ({e:#}); running the stage again",
-                    short(job_id)
+                    "{}: the CPU unit's receipt failed the host check ({}); running the stage again \
+                     on a fresh unit",
+                    short(job_id),
+                    zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
                 );
             }
             Err(e) => {
-                return Err(e
-                    .context(ReceiptDefect)
-                    .context("the CPU unit's receipt failed the host check twice"))
+                pool.pq_unit().retire();
+                let own = own_check(&succinct, claim).await;
+                if own.is_ok() {
+                    page_unit_failed(job_id, "twice answered with a receipt that fails the check");
+                }
+                return Err(judged(
+                    e.context(ReceiptDefect)
+                        .context("the CPU unit's receipt failed the host check twice"),
+                    &own,
+                ));
             }
         }
     };
@@ -697,11 +1112,39 @@ pub(super) async fn keccak_stark_stage(
                 .map_err(|e| anyhow::anyhow!("{e}"))
         }))),
     };
-    let uploaded = zkminer_chain::rpc_meter::with_lane(
-        zkminer_chain::rpc_meter::Lane::HeldLock,
-        uploader.upload(&session),
-    )
-    .await
+    let mut paused_said = false;
+    let uploaded = loop {
+        let r = zkminer_chain::rpc_meter::with_lane(
+            zkminer_chain::rpc_meter::Lane::HeldLock,
+            uploader.upload(&session),
+        )
+        .await;
+        // The job's clock stopped by a pause: the proof is done and every deadline is credited
+        // while it lasts, so the stage waits it out here and uploads on. Handed back, the lock was
+        // proven again by the next recovery pass, once per proof and the upload's wait, for as
+        // long as the pause lasted.
+        if matches!(
+            r.as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<UploadStop>()),
+            Some(UploadStop::ClockStopped)
+        ) {
+            let state = client.job_clock_state(ps.id()).await.ok();
+            let stopping = super::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
+            if wait_out_pause(state.as_ref(), stopping) {
+                if !std::mem::replace(&mut paused_said, true) {
+                    tracing::warn!(
+                        "{}: Keccak STARK session: the protocol is paused; keeping the finished \
+                         proof and waiting for the pause to end",
+                        short(job_id)
+                    );
+                }
+                tokio::time::sleep(PAUSE_LOOK).await;
+                continue;
+            }
+        }
+        break r;
+    }
     .map_err(|e| {
         // Keep the lock (no release) while its clock is stopped or its state is unreadable.
         match e.downcast_ref::<UploadStop>() {
@@ -732,12 +1175,11 @@ pub(super) async fn keccak_stark_stage(
         report.upload_secs
     );
 
-    // Pinned read before the fulfil: the fact at a block no older than the last session receipt.
-    let at = uploaded.txs.last().map(|t| t.block);
-    let fact =
-        zkminer_chain::pq_session::verified_at(client, route.facts, checked.claim, at).await?;
+    // The uploader read the fact before returning, at a block no older than the session's last
+    // transaction (its own or, when a nonce was used by one it holds no receipt for, the chain's):
+    // no second read here, which pinned at the last receipt this run saw could miss it.
     ensure!(
-        fact != 0,
+        uploaded.fact_block != 0,
         "no fact for claim {} before the fulfil",
         checked.claim
     );
@@ -752,6 +1194,19 @@ fn short(id: B256) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The journal beside a recorded seal is named by its digest: none of its bytes are written.
+    #[test]
+    fn a_recorded_seal_names_its_journal_by_digest_only() {
+        let journal = b"guest-chosen bytes".repeat(100);
+        let digest = journal_digest(&journal);
+        assert_eq!(digest.len(), 32);
+        assert!(!digest
+            .windows(8)
+            .any(|w| journal.windows(8).any(|j| j == w)));
+        let src = include_str!("pq.rs");
+        assert!(!src.contains(concat!("d.join(\"journal", ".bin\")")));
+    }
+
     use super::*;
 
     /// A stage that failed on its receipt (refused by the unit, or failing the host check twice)
@@ -772,6 +1227,276 @@ mod tests {
         let upload =
             anyhow::anyhow!("the session's transaction reverted").context("the Keccak STARK stage");
         assert!(!is_receipt_defect(&upload));
+    }
+
+    /// What a restart resumes the session from is written with a few tries; one that cannot be
+    /// written at all is paged, and the stage goes on from memory (it used to end the stage, and
+    /// the lock was released with its proof done).
+    #[tokio::test]
+    async fn a_resume_record_that_cannot_be_written_does_not_end_the_stage() {
+        let root = std::env::temp_dir().join(format!("pq-resume-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let job = B256::repeat_byte(0x31);
+        let claim = B256::repeat_byte(0x32);
+        let dir = root.join(format!("{job:x}"));
+        let files = resume_files(
+            &root,
+            ProofSystem::Risc0KeccakStark,
+            job,
+            claim,
+            &[1, 2],
+            b"j",
+            &[],
+        );
+        record_for_resume(job, &files).await;
+        assert_eq!(
+            std::fs::read(dir.join("seal.bin")).unwrap(),
+            [1u32.to_le_bytes(), 2u32.to_le_bytes()].concat()
+        );
+        assert_eq!(
+            std::fs::read(dir.join(JOURNAL_DIGEST)).unwrap(),
+            journal_digest(b"j")
+        );
+        assert_eq!(
+            std::fs::read_to_string(claim_index(&root, claim)).unwrap(),
+            format!("{job:x}")
+        );
+        // Its directory a file: nothing can be written, and the call still returns.
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, b"a file").unwrap();
+        let started = Instant::now();
+        record_for_resume(job, &[(blocked.join("seal.bin"), vec![1])]).await;
+        assert!(started.elapsed() >= Duration::from_secs(2), "tried again");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A Rewrap is started only with time for its shortest run and its session's upload after it.
+    #[test]
+    fn a_rewrap_needs_time_for_its_session() {
+        assert_eq!(rewrap_need(396), Duration::from_secs(60 + 396));
+    }
+
+    /// A session held back by a pause waits for it in the stage, the finished proof kept; a
+    /// Disabled adapter, an unreadable clock or a stop hand the lock back as before.
+    #[test]
+    fn a_pause_is_waited_out_with_the_proof_kept() {
+        use zkminer_chain::jobs::{GovernanceHold, JobClockState};
+        let st = |hold, tail| JobClockState { hold, tail };
+        assert!(wait_out_pause(
+            Some(&st(Some(GovernanceHold::Paused), 0)),
+            false
+        ));
+        assert!(wait_out_pause(Some(&st(None, 120)), false));
+        assert!(!wait_out_pause(
+            Some(&st(Some(GovernanceHold::Paused), 0)),
+            true
+        ));
+        assert!(!wait_out_pause(
+            Some(&st(Some(GovernanceHold::AdapterDisabled), 0)),
+            false
+        ));
+        assert!(!wait_out_pause(Some(&st(None, 0)), false));
+        assert!(!wait_out_pause(None, false));
+    }
+
+    /// A `Rewrap` the machine slept through teaches the claim gate nothing: its unit's seconds hold
+    /// the sleep (it used to be the slowest Rewrap ever, and the reserve for every one after it).
+    #[test]
+    fn a_rewrap_slept_through_is_no_sample() {
+        let r = |slept_secs: f64| zkminer_prover::pq_unit::Rewrapped {
+            stark_receipt: Vec::new(),
+            stage_secs: 200.0,
+            grind_secs: 195.0,
+            wall_secs: 210.0,
+            slept_secs,
+            grind_card: None,
+        };
+        assert_eq!(rewrap_sample(&r(0.0)), Some((5.0, 210.0)));
+        assert_eq!(rewrap_sample(&r(600.0)), None);
+    }
+
+    /// A single-leg job's Groth16 seal (on the inline path the worker's own, unchecked) is not
+    /// recorded for a restart; the hybrid's, which its caller checked, is.
+    #[test]
+    fn only_the_hybrids_checked_groth16_seal_is_recorded() {
+        let root = std::path::Path::new("pq-seals");
+        let names = |ps: ProofSystem| -> Vec<String> {
+            resume_files(
+                root,
+                ps,
+                B256::repeat_byte(1),
+                B256::repeat_byte(2),
+                &[7, 8],
+                b"journal",
+                &[9; 260],
+            )
+            .into_iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+        };
+        let single = names(ProofSystem::Risc0KeccakStark);
+        assert_eq!(
+            single,
+            vec![
+                "seal.bin".to_string(),
+                JOURNAL_DIGEST.to_string(),
+                format!("claim-{:x}", B256::repeat_byte(2)),
+            ]
+        );
+        let hybrid = names(ProofSystem::Risc0Hybrid);
+        assert!(hybrid.iter().any(|n| n == "groth16.bin"), "{hybrid:?}");
+    }
+
+    /// A session tip set above the fee ceiling is said at start (the uploader holds it to the
+    /// ceiling); the defaults, and a tip at the ceiling, are not.
+    #[test]
+    fn a_session_tip_above_the_fee_ceiling_is_said() {
+        let ceiling = 4_000_000_000;
+        assert!(tip_warnings(&Default::default(), ceiling).is_empty());
+        let typo = zkminer_config::pq::PqConfig {
+            pq_upload_tip_wei: Some(10_000_000_000),
+            pq_upload_fixed_tip_wei: Some(4_000_000_000),
+            ..Default::default()
+        };
+        let w = tip_warnings(&typo, ceiling);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("pq_upload_tip_wei = 10000000000") && w[0].contains("fee ceiling"),
+            "{}",
+            w[0]
+        );
+    }
+
+    /// A unit's refusal, or a receipt of the unit's failing the host check twice, is the proof's
+    /// defect only when the miner's own check of the GPU worker's receipt fails too; for a receipt
+    /// that check verifies it is the unit's, held against no card and no caller.
+    #[test]
+    fn a_unit_failure_on_a_receipt_the_miner_verified_is_not_the_proofs() {
+        let refused = || {
+            anyhow::Error::from(zkminer_prover::pq_unit::RewrapRefused(
+                "does not verify".into(),
+            ))
+            .context("the Keccak stage on the CPU unit")
+        };
+        let ours = judged(refused(), &Err(anyhow::anyhow!("does not decode")));
+        assert!(is_receipt_defect(&ours), "{ours:#}");
+        let theirs = judged(refused(), &Ok(()));
+        assert!(!is_receipt_defect(&theirs), "{theirs:#}");
+        assert!(
+            format!("{theirs:#}").contains("verified itself"),
+            "{theirs:#}"
+        );
+        let twice = || {
+            anyhow::anyhow!("the CPU unit's receipt proves claim 0x01")
+                .context(ReceiptDefect)
+                .context("the CPU unit's receipt failed the host check twice")
+        };
+        assert!(is_receipt_defect(&judged(
+            twice(),
+            &Err(anyhow::anyhow!("proves claim 0x02"))
+        )));
+        assert!(!is_receipt_defect(&judged(twice(), &Ok(()))));
+        // The miner's own check verifies nothing that is not a receipt of the claim.
+        assert!(succinct_verifies(b"mock succinct", B256::ZERO).is_err());
+        let big = succinct_verifies(&vec![0; MAX_SUCCINCT_BYTES + 1], B256::ZERO).unwrap_err();
+        assert!(
+            format!("{big:#}").contains("more than the CPU unit takes"),
+            "{big:#}"
+        );
+    }
+
+    /// A Rewrap may run at least 600 s once the unit works on it, and twice what the claim gate
+    /// reserves for one on this machine: on 4 cores the gate's own p99 is 835 s, which a fixed
+    /// 600 s cut short; a slow Rewrap seen in this run raises it too.
+    #[test]
+    fn a_rewrap_may_run_twice_the_time_the_gate_reserves_for_it() {
+        use super::super::pq_gate::pq_wrap_secs;
+        assert_eq!(rewrap_limit(pq_wrap_secs(16, None, None)), REWRAP_TIMEOUT);
+        assert_eq!(pq_wrap_secs(4, None, None), 835);
+        assert_eq!(
+            rewrap_limit(pq_wrap_secs(4, None, None)),
+            Duration::from_secs(1670)
+        );
+        assert_eq!(
+            rewrap_limit(pq_wrap_secs(16, None, Some(900.0))),
+            Duration::from_secs(1800)
+        );
+    }
+
+    /// Nothing ran (the unit busy with other jobs' stages until the deadline, or the host short of
+    /// the charge before the start): not a try. A shortage during a Rewrap, or any other failure,
+    /// is one.
+    #[test]
+    fn a_rewrap_that_never_ran_is_told_apart_from_a_failed_one() {
+        use zkminer_prover_protocol::types::{HostMemoryKind, HostMemoryShortage};
+        let busy: anyhow::Error = zkminer_prover::pq_unit::UnitBusy {
+            waited: Duration::from_secs(9),
+        }
+        .into();
+        assert!(rewrap_not_run(&busy.context("the Keccak stage")));
+        let shortage = |attempted| {
+            anyhow::Error::new(HostMemoryShortage {
+                kind: HostMemoryKind::Ram,
+                attempted,
+                slot_key: "risc0:pq-unit".into(),
+                needed: zkminer_prover::pq_unit::UNIT_RSS_BYTES,
+                reserved: 0,
+                available: 0,
+            })
+        };
+        assert!(rewrap_not_run(&shortage(false)));
+        assert!(!rewrap_not_run(&shortage(true)));
+        assert!(!rewrap_not_run(&anyhow::anyhow!(
+            "the CPU unit died during a Rewrap"
+        )));
+    }
+
+    /// A stage read that fails once is read again and the stage goes on; one that keeps failing
+    /// until the stage's deadline hands the lock back (a `HandBack`, which is not released)
+    /// instead of failing the stage.
+    #[tokio::test]
+    async fn a_failed_stage_read_is_tried_again_and_handed_back_not_released() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use zkminer_prover::slept::Deadline;
+        let calls = AtomicU32::new(0);
+        let once = stage_read(
+            "the fact",
+            &Deadline::after(Duration::from_secs(60)),
+            || async {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    bail!("error sending request")
+                }
+                Ok(7u64)
+            },
+        )
+        .await;
+        assert_eq!(once.unwrap(), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let calls = AtomicU32::new(0);
+        let never = stage_read(
+            "the fact",
+            &Deadline::after(Duration::from_secs(3)),
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err::<u64, _>(anyhow::anyhow!("429 Too Many Requests"))
+            },
+        )
+        .await;
+        let e = never.unwrap_err();
+        let h = e
+            .downcast_ref::<super::super::HandBack>()
+            .expect("handed back");
+        assert!(h.0.contains("the fact") && h.0.contains("429"), "{h}");
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "read again before giving up"
+        );
+        // A code table that is not the stage's is a verdict: never mistaken for a hand-back.
+        let wrong = anyhow::Error::new(CodeTableMismatch).context("does not hash");
+        assert!(wrong.downcast_ref::<CodeTableMismatch>().is_some());
+        assert!(wrong.downcast_ref::<super::super::HandBack>().is_none());
     }
 
     #[test]
@@ -917,7 +1642,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let seal: Vec<u8> = checked.words.iter().flat_map(|w| w.to_le_bytes()).collect();
         std::fs::write(dir.join("seal.bin"), &seal).unwrap();
-        std::fs::write(dir.join("journal.bin"), b"").unwrap();
+        std::fs::write(dir.join(JOURNAL_DIGEST), journal_digest(b"")).unwrap();
 
         let (again, enc) = resume_from_disk(&dir, b"", &table, claim, true).expect("resumed");
         assert_eq!(again.words, checked.words);
@@ -940,7 +1665,7 @@ mod tests {
         let a_dir = root.join(format!("{a:x}"));
         std::fs::create_dir_all(&a_dir).unwrap();
         std::fs::write(a_dir.join("seal.bin"), &seal).unwrap();
-        std::fs::write(a_dir.join("journal.bin"), b"").unwrap();
+        std::fs::write(a_dir.join(JOURNAL_DIGEST), journal_digest(b"")).unwrap();
         assert!(
             recorded_seal(&root, b, b"", &table, claim, true).is_none(),
             "no index yet"

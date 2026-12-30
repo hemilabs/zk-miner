@@ -7,7 +7,7 @@
 //! of the stake; without the aggregate, one program or one submitter could do the same with many jobs
 //! each under the cap. The cap is `max(fraction × total stake, MIN_COLLATERAL_AMOUNT)`:
 //! - the fraction is [`FRACTION_ENV`] ([`DEFAULT_FRACTION`] unset; `0` turns the cap off), read once
-//!   and warned about when it is not a number from 0 up;
+//!   and warned about (the cap then 5%, `REFUSED_FRACTION`) when it is not a fraction from 0 to 1;
 //! - the floor is the deployment's per-job minimum, which every claim locks whatever its price, so a
 //!   stake that can lock one job at all (100–199 HEMI on 743111) can still claim one.
 //!
@@ -62,6 +62,11 @@ pub(crate) const FRACTION_ENV: &str = "ZKMINER_MAX_JOB_COLLATERAL_FRACTION";
 /// all of it.
 pub(crate) const DEFAULT_FRACTION: f64 = 0.5;
 
+/// The share used when [`FRACTION_ENV`] is set to a value that is not a fraction from 0 to 1 (`5`
+/// meant as 5%, `half`): the strictest share an operator would mean, not the default ten times
+/// looser, so a slip never loosens the cap.
+pub(crate) const REFUSED_FRACTION: f64 = 0.05;
+
 /// The share of the total stake every lock held here may come to together when the config does not
 /// say (`[prover] max_locked_stake_fraction`, whose default is the same).
 pub(crate) const DEFAULT_STAKE_FRACTION: f64 = 0.5;
@@ -69,9 +74,10 @@ pub(crate) const DEFAULT_STAKE_FRACTION: f64 = 0.5;
 /// The config key naming the stake-wide share, for log lines.
 pub(crate) const STAKE_FRACTION_KEY: &str = "[prover] max_locked_stake_fraction";
 
-/// The share `raw` (the variable's value) names: unset is the default; a finite number from 0 up is
+/// The share `raw` (the variable's value) names: unset is the default; a number from 0 to 1 is
 /// itself; anything else is `Err` with the text, and the caller falls back to the default after
-/// saying so.
+/// saying so. Above 1 is refused as the config's `max_locked_stake_fraction` is: `5` meant as 5%
+/// would be a cap of five times the stake, which no job reaches, so the cap would be off unsaid.
 pub(crate) fn parse_fraction(raw: Option<&str>) -> Result<f64, String> {
     let Some(raw) = raw else {
         return Ok(DEFAULT_FRACTION);
@@ -79,7 +85,7 @@ pub(crate) fn parse_fraction(raw: Option<&str>) -> Result<f64, String> {
     raw.trim()
         .parse::<f64>()
         .ok()
-        .filter(|f| f.is_finite() && *f >= 0.0)
+        .filter(|f| (0.0..=1.0).contains(f))
         .ok_or_else(|| raw.to_string())
 }
 
@@ -206,20 +212,32 @@ static FLOOR: Mutex<Option<u128>> = Mutex::new(None);
 /// Whether the floor-sets-the-cap notice was logged.
 static FLOOR_NOTED: AtomicBool = AtomicBool::new(false);
 
+/// What is said of a [`FRACTION_ENV`] value `raw` that [`parse_fraction`] refuses: at start and
+/// by `zkminer doctor`.
+pub(crate) fn refused_fraction_text(raw: &str) -> String {
+    format!(
+        "{FRACTION_ENV}={raw:?} is not a fraction of the stake from 0 to 1 (0.05 for 5%, 0 turns \
+         the cap off): one job, program or submitter may lock at most {:.0}% of the stake until \
+         it is fixed",
+        REFUSED_FRACTION * 100.0
+    )
+}
+
+/// Reads the share now (warning of a refused value), for the start's override warnings.
+pub(crate) fn note_fraction() {
+    let _ = fraction();
+}
+
 fn fraction() -> f64 {
-    *FRACTION.get_or_init(|| {
-        match parse_fraction(std::env::var(FRACTION_ENV).ok().as_deref()) {
+    *FRACTION.get_or_init(
+        || match parse_fraction(std::env::var(FRACTION_ENV).ok().as_deref()) {
             Ok(f) => f,
             Err(raw) => {
-                tracing::warn!(
-                    "{FRACTION_ENV}={raw:?} is not a number from 0 up: one job may lock at most {:.0}% \
-                     of the stake (the default)",
-                    DEFAULT_FRACTION * 100.0
-                );
-                DEFAULT_FRACTION
+                tracing::warn!("{}", refused_fraction_text(&raw));
+                REFUSED_FRACTION
             }
-        }
-    })
+        },
+    )
 }
 
 /// Sets the share of the total stake every lock held here may come to together
@@ -1214,7 +1232,8 @@ mod tests {
         assert_eq!(parse_fraction(Some(" 1 ")), Ok(1.0));
         assert_eq!(parse_fraction(Some("0")), Ok(0.0));
         // Unreadable: refused, with the text, for the caller's warning.
-        for bad in ["", "half", "-0.5", "NaN", "inf", "50%"] {
+        // Above 1 too: `5` meant as 5% would be a cap no job reaches.
+        for bad in ["", "half", "-0.5", "NaN", "inf", "50%", "5", "1.01", "100"] {
             assert_eq!(parse_fraction(Some(bad)), Err(bad.to_string()), "{bad:?}");
         }
     }

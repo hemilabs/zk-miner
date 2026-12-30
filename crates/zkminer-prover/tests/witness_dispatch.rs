@@ -1,6 +1,7 @@
 //! A witness proof through the pool (`WorkerPool::prove_witness_min_vram`), against the mock worker:
 //! the bundle reaches the worker in the frame, a proof comes back as a proof, and a run that did not
-//! reproduce its bundle comes back as a typed `JournalDiverged`, not an error, with the slot healthy.
+//! reproduce its bundle comes back as a typed `JournalDiverged`, not an error, with the slot healthy
+//! (and its worker, which answered without a proof, replaced).
 //!
 //! Run with: `cargo test -p zkminer-prover --features testing --test witness_dispatch`
 #![cfg(feature = "testing")]
@@ -81,11 +82,9 @@ fn a_diverged_witness_run_is_a_typed_outcome_and_the_slot_stays_healthy() {
     }
     assert_eq!(used.as_deref(), Some("mock:generic"));
     assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
-    assert_eq!(
-        pool.test_has_handle("mock:generic"),
-        Some(true),
-        "the worker was not replaced"
-    );
+    // Not the slot's failure (above), but the worker that answered without a proof answers no
+    // later job: the next one starts a fresh worker.
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
 
     // The same pool still proves inline jobs.
     let out = pool

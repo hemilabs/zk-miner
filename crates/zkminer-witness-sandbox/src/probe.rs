@@ -19,7 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::restrict::{current_state, denied_syscalls};
-use crate::{restrict_self, Profile, MIN_LANDLOCK_ABI};
+use crate::{foreign, restrict_self, Profile, MIN_LANDLOCK_ABI};
 
 /// The probe binary's file name.
 pub const PROBE_BINARY: &str = "zkminer-witness-sandbox-probe";
@@ -391,6 +391,9 @@ impl ProbeArgs {
 /// [flags]`.
 /// Returns the exit code.
 pub fn main() -> i32 {
+    // First, before any restriction: the secret part of the names this probe tries in places
+    // every local user shares (`shared_name`).
+    let _ = NAME_SEED.set(foreign::random_name("zkminer-probe").ok());
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let Some(command) = args.first().and_then(|c| c.to_str()) else {
         eprintln!("usage: {PROBE_BINARY} <checks|oom|pids|fds|threaded> --profile <builder_runner|execute_worker|broker> [flags]");
@@ -482,6 +485,40 @@ fn denied_io<T>(r: io::Result<T>, want: &[i32]) -> (bool, String) {
             (want.contains(&n), errname(n))
         }
     }
+}
+
+/// [`denied_io`] for an attempt made under a name no other user can know
+/// ([`foreign::with_fresh_name`]): only the answer for a name that was free counts. Names that were
+/// all taken, or no name at all, are neither a refusal nor a way through: the check fails, and
+/// says which.
+fn fresh_denied<T>(tried: foreign::Fresh<T>, want: &[i32]) -> (bool, String) {
+    match tried {
+        foreign::Fresh::Answer(answer) => denied_io(answer, want),
+        foreign::Fresh::Taken(n) => (
+            false,
+            format!("no answer: {n} unpredictable names were all taken (EEXIST)"),
+        ),
+        foreign::Fresh::NoName(e) => (
+            false,
+            format!("no answer: no unpredictable name could be made ({e})"),
+        ),
+    }
+}
+
+/// The secret part of [`shared_name`]: 128 bits from the kernel, drawn first thing in [`main`].
+static NAME_SEED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// A name for what this probe tries to make where every local user can write (`/tmp`,
+/// `/dev/shm`): one no other user can know, so that none can have made it first. It is drawn in
+/// this process and never passed on a command line, which other users can read.
+fn shared_name() -> io::Result<String> {
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seed = NAME_SEED
+        .get()
+        .and_then(|seed| seed.as_deref())
+        .ok_or_else(|| io::Error::other("no random bytes at start"))?;
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(format!("{seed}-{n}"))
 }
 
 /// Runs a raw syscall-like call and captures errno right after it.
@@ -734,25 +771,42 @@ fn run_checks(a: &ProbeArgs) -> i32 {
             out.check(name, true, format!("{dev} absent on this host"));
         }
     }
+    // In places every local user can write, under names none of them can know: a name that
+    // exists already answers `EEXIST` before the sandbox is asked, which is no refusal, and failed
+    // the check for as long as another user kept the name.
     for (name, dir) in [("write_tmp", "/tmp"), ("write_dev_shm", "/dev/shm")] {
-        let p = PathBuf::from(format!("{dir}/zkminer-probe-{}", a.tag));
-        let r = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&p);
-        if r.is_ok() {
+        let mut made = None;
+        let tried = foreign::with_fresh_name(shared_name, |n| {
+            let p = PathBuf::from(format!("{dir}/{n}"));
+            let r = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p);
+            if r.is_ok() {
+                made = Some(p);
+            }
+            r
+        });
+        if let Some(p) = made {
             let _ = std::fs::remove_file(&p);
         }
-        out.result(name, denied_io(r, &fs_denied));
+        out.result(name, fresh_denied(tried, &fs_denied));
     }
     {
         // mkdir is not in the seccomp denylist: EACCES here is Landlock's answer alone.
-        let p = PathBuf::from(format!("/tmp/zkminer-probe-{}.d", a.tag));
-        let r = std::fs::create_dir(&p);
-        if r.is_ok() {
+        let mut made = None;
+        let tried = foreign::with_fresh_name(shared_name, |n| {
+            let p = PathBuf::from(format!("/tmp/{n}.d"));
+            let r = std::fs::create_dir(&p);
+            if r.is_ok() {
+                made = Some(p);
+            }
+            r
+        });
+        if let Some(p) = made {
             let _ = std::fs::remove_dir(&p);
         }
-        let (ok, d) = denied_io(r, &[libc::EACCES]);
+        let (ok, d) = fresh_denied(tried, &[libc::EACCES]);
         out.check("landlock_mkdir_tmp", ok, format!("{d} (Landlock layer)"));
     }
     match &a.secret {

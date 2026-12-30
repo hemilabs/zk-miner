@@ -29,7 +29,7 @@ use zkminer_prover::witness_exec::{
 };
 use zkminer_prover_protocol::{
     sys_rand::risc0_seed, WitnessExecuteFailure, WitnessExecuteRequest, WitnessExecuteResponse,
-    GUEST_EXIT_HALTED, WITNESS_EXECUTE_ARG, WITNESS_EXECUTE_HANDLES_ARG,
+    GUEST_EXIT_HALTED, WITNESS_EXECUTE_ARG, WITNESS_EXECUTE_BUILD_ARG, WITNESS_EXECUTE_HANDLES_ARG,
 };
 
 const WORKER: &str = env!("CARGO_BIN_EXE_zkminer-prove-risc0-cpu");
@@ -111,7 +111,10 @@ fn job(
     (File::open(&path).unwrap(), req)
 }
 
+/// Every start goes through here: this process is not the miner, so it says it has no secrets for
+/// the sandbox's guard to look at (the real `~/.zkminer` is left alone).
 fn spec(name: &str) -> ExecSpec {
+    zkminer_prover::windows_sandbox::test_no_secrets_to_protect();
     ExecSpec {
         name: format!("wexec-{name}-{}", std::process::id()),
         memory_max: MEMORY_MAX,
@@ -469,4 +472,51 @@ fn the_worker_refuses_to_run_outside_its_sandbox() {
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains("AppContainer"));
     }
+}
+
+/// In its AppContainer but in a job with no memory cap (not as the launcher starts it), the worker
+/// refuses as it does outside one, before it reads anything.
+#[test]
+fn the_worker_refuses_to_run_outside_a_confining_job() {
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    use zkminer_witness_winsandbox as ws;
+
+    ws::grant_program_once(Path::new(WORKER), ws::Role::ExecuteWorker).unwrap();
+    let (mut said_read, said_write) = std::io::pipe().unwrap();
+    let (_response_read, response_write) = std::io::pipe().unwrap();
+    let child = ws::spawn_with_stderr(
+        Path::new(WORKER),
+        ws::Role::ExecuteWorker,
+        ws::Limits {
+            memory_bytes: None,
+            active_processes: 1,
+            cpu_weight: None,
+        },
+        &[response_write.as_raw_handle()],
+        Some(said_write.as_raw_handle()),
+        |h| {
+            vec![
+                WITNESS_EXECUTE_ARG.into(),
+                WITNESS_EXECUTE_BUILD_ARG.into(),
+                WITNESS_EXECUTE_HANDLES_ARG.into(),
+                h[0].to_string().into(),
+            ]
+        },
+    )
+    .unwrap();
+    drop((said_write, response_write));
+    let code = ws::wait_or_kill(&child, TIMEOUT).unwrap();
+    let mut said = String::new();
+    let _ = said_read.read_to_string(&mut said);
+    assert_eq!(
+        code,
+        Some(WitnessExecuteFailure::Sandbox.code() as u32),
+        "{said}"
+    );
+    assert!(
+        said.contains("not confined by the execute worker's job")
+            && said.contains("no memory limit"),
+        "{said}"
+    );
 }

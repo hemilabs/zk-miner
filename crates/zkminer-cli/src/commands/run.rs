@@ -33,6 +33,8 @@ mod pq;
 mod pq_share;
 // The Keccak STARK ids' claim gate, pricing and time reserve.
 mod pq_gate;
+// The inline fulfil: what the miner checks itself before it publishes a proof.
+mod fulfil;
 
 /// The collateral cap: what one job, the unsettled jobs of one program or submitter, and every lock
 /// held here together, may lock.
@@ -41,12 +43,39 @@ pub(crate) mod collateral;
 /// Disk for risc0 proof segments, reserved for every proof planned or running, inline and witness.
 mod segment_disk;
 
+/// An inline SP1 job's ELF is held to its `programId` (its verifying key) before it is measured or
+/// claimed.
+mod sp1_bind;
+
+/// The measure workers are shared between submitters, and measurements that keep running out of
+/// time hold their submitter and program.
+mod measure_share;
+
 /// The slash latch: after a slash, no new claims until `zkminer resume-claims` (review r6 M6-1).
 pub(crate) mod slash_latch;
 
 /// Pages when the chain is lost while locks are held (review r6 D2), and on Windows recycles the
 /// workers when that lasts (G-1).
 mod chain_watch;
+
+/// The miner's own tasks, watched: a long-lived one that dies is paged and the miner stops to be
+/// started again; a job's lifecycle that panics hands its lock back to recovery.
+pub(crate) mod supervise;
+
+/// What a recovery pass reads of the chain's history: none of it before a start has decided the
+/// journal's own locks, then newest first, a bounded part per pass.
+mod recovery_scan;
+use recovery_scan::RecoveryScan;
+
+/// A start that cannot reach the chain waits for it while the journal holds locks (review r7 D4).
+mod start_reach;
+
+/// A start whose config is refused while the journal holds locks drives them on a fallback.
+pub(crate) mod start_config;
+
+/// The longest the start waits for the GPU hardware probe (driver queries for the dashboard) before
+/// it goes on without it: the brain, which drives the journal's locks, starts only after it.
+const HARDWARE_PROBE_DEADLINE: Duration = Duration::from_secs(60);
 
 /// A miner run as root: a `PAGE:` on a bare host (review r4 LD2).
 #[cfg(target_os = "linux")]
@@ -55,9 +84,21 @@ pub(crate) mod privilege;
 /// Linux: the key's files readable by others, and who can replace the miner (review r6 LS1, LS3).
 #[cfg(target_os = "linux")]
 pub(crate) mod file_access;
+/// Which machine this is, stamped into the job journal: a copy of the home on another machine takes
+/// up no lock its journal does not record.
+pub(crate) mod machine;
+/// A laptop on battery: no new claims (Windows).
+pub(crate) mod power_source;
 /// Windows: a refused account's held locks, each released at its keep horizon (review 6 CR6-1).
 #[cfg(windows)]
 mod refused;
+/// Windows: who besides the miner's account can reach the retention store and segment directory.
+#[cfg(any(windows, test))]
+pub(crate) mod store_access;
+/// Windows: the folders the operator names for the workers to write, checked at start, by
+/// `doctor` and before `stop --keep-locks`.
+#[cfg(windows)]
+pub(crate) mod worker_folders;
 
 /// Safety margin (seconds) before lock_deadline beyond which we will not start
 /// or continue work, to leave room for the fulfill tx to land before slashing.
@@ -208,6 +249,26 @@ pub(crate) fn gpu_memory_wait(
     }
 }
 
+/// What a held lock does whose proof was refused host memory (RAM, or commit on Windows) that
+/// nothing of the miner's holds, after waiting `waited` for it: the GPU-memory rule
+/// ([`gpu_memory_wait`]: wait while `left` covers the shortest usable `estimate`, then release as
+/// the host's), or while the job clock is held (`clock_held`); with no estimate or no deadline,
+/// [`HOST_MEMORY_HOPELESS_WAIT`] (`CapReached` past it). It used to be that spell always: a lock with
+/// hours left was released a minute after a game or a VM took the memory its proof needed.
+pub(crate) fn host_memory_held_wait(
+    waited: Duration,
+    estimate: Option<Duration>,
+    left: Option<Duration>,
+    clock_held: bool,
+) -> GpuMemoryWait {
+    match (estimate, left) {
+        (Some(_), _) if clock_held => GpuMemoryWait::Wait,
+        (Some(_), Some(_)) => gpu_memory_wait(estimate, left, 0, false),
+        _ if waited < HOST_MEMORY_HOPELESS_WAIT => GpuMemoryWait::Wait,
+        _ => GpuMemoryWait::CapReached,
+    }
+}
+
 /// Whether [`gpu_memory_wait`] judges by the old cap for these arguments (no estimate or no
 /// deadline bounds the wait, or our own memory is in the way): only such waits are counted toward
 /// [`MAX_GPU_MEMORY_WAITS`], so a long wait bounded by the deadline, or one while the job clock is
@@ -254,6 +315,23 @@ fn shortest_usable_estimate(
         .filter(|(slot, _)| sizes.is_none_or(|m| m.get(*slot).is_some_and(|l| !l.is_empty())))
         .map(|(_, d)| *d)
         .min()
+}
+
+/// Whether a proof refused or stopped for host memory (`HostMemoryShortage`) waits for it free, no
+/// attempt spent: only when nothing ran (`attempted` false: an admission refusal), and while the
+/// job has not waited out [`HOST_MEMORY_WAIT_LIMIT`] or waits its turn behind proofs of ours
+/// (`behind_ours`, which the deadline budget bounds), or while memory something else on the host
+/// holds is still worth waiting for (`held_wait`: `host_memory_held_wait` says wait). A proof that
+/// ran into the shortage counts its attempt whoever took the memory: on Windows a worker can take
+/// commit where the miner does not see it, so the miner cannot tell soundly that it was not the
+/// job's own doing.
+fn host_memory_wait_is_free(
+    attempted: bool,
+    waited: Duration,
+    behind_ours: bool,
+    held_wait: bool,
+) -> bool {
+    !attempted && (waited < HOST_MEMORY_WAIT_LIMIT || behind_ours || held_wait)
 }
 
 /// How many times one job's proof may be retried free after the outage recycle stopped its worker
@@ -540,6 +618,72 @@ const RESTART_ALLOWANCE_SECS: u64 = 600;
 /// release the lock in time: every "start it by" an operator reads is the cutoff less this.
 pub(crate) const RESTART_BY_SECS: u64 = DEADLINE_RELEASE_MARGIN_SECS + RESTART_ALLOWANCE_SECS;
 
+/// `PAGE: NONCE-JAMMED` for a jam at `nonce` while `held` locks (or claims on their way) are held:
+/// their fulfils and releases wait behind it. `ceiling` is the tip ceiling in wei; `by` the
+/// earliest "start it by" of the held locks.
+fn nonce_jam_page(nonce: Option<u64>, held: usize, ceiling: u128, by: Option<String>) -> String {
+    let at = nonce.map_or_else(|| "a nonce".to_string(), |n| format!("nonce {n}"));
+    let by = by.map(|t| format!(", before {t}")).unwrap_or_default();
+    format!(
+        "PAGE: NONCE-JAMMED — a transaction of this key is stuck at {at}: no replacement can be \
+         sent within the fee ceiling ([chain] fee_ceiling_gwei, {:.2} gwei of tip), or another \
+         program or miner sends from this key. The fulfils and releases of the {held} lock(s) \
+         held wait behind it, and a lock neither fulfilled nor released by its cutoff is slashed \
+         in full. If fees spiked: raise fee_ceiling_gwei and restart the miner at once{by} \
+         (`zkminer stop --keep-locks`, then start it; a start may prove held locks again). If \
+         something else sends from this key, stop it. No new job is claimed meanwhile",
+        ceiling as f64 / 1e9
+    )
+}
+
+/// The spells of a miner too short of ETH to claim, with nothing held at risk: paged once a
+/// spell. A spell ends only once the balance has covered a claim for [`IdleFunds::REARM`]: near
+/// the threshold the verdict flips with every fee quote and every lock taken or settled, and each
+/// flip would otherwise page again.
+#[derive(Debug, Default)]
+struct IdleFunds {
+    paged: bool,
+    open_since: Option<std::time::Instant>,
+}
+
+impl IdleFunds {
+    const REARM: Duration = Duration::from_secs(30 * 60);
+
+    /// The balance covers a claim at `now`.
+    fn open(&mut self, now: std::time::Instant) {
+        let since = *self.open_since.get_or_insert(now);
+        if now.duration_since(since) >= Self::REARM {
+            self.paged = false;
+        }
+    }
+
+    /// The balance is short: whether to page now (the first time in a spell).
+    fn short_due(&mut self) -> bool {
+        self.open_since = None;
+        !std::mem::replace(&mut self.paged, true)
+    }
+}
+
+/// Whether to page a jam now: `jammed` is the stuck nonce (`None`: no jam, which forgets the last
+/// one paged), `held` the locks and claims held. Once per jammed nonce, only with something held,
+/// never when watching. Returns the nonce to page.
+fn jam_page_due(
+    jammed: Option<u64>,
+    held: usize,
+    watching: bool,
+    paged: &mut Option<Option<u64>>,
+) -> Option<Option<u64>> {
+    let Some(nonce) = jammed else {
+        *paged = None;
+        return None;
+    };
+    if held == 0 || watching || *paged == Some(Some(nonce)) {
+        return None;
+    }
+    *paged = Some(Some(nonce));
+    Some(Some(nonce))
+}
+
 /// "start it by HH:MM UTC" for the earliest of `cutoffs` (unix seconds, 0 = unknown), or `None`.
 pub(crate) fn start_by(cutoffs: impl IntoIterator<Item = u64>) -> Option<String> {
     cutoffs
@@ -589,23 +733,120 @@ fn keep_too_close(
     let horizon = keep_horizon();
     let past = zkminer_chain::client::chain_now_floor();
     let j = journal.lock().unwrap_or_else(|e| e.into_inner());
+    let raised = |id: B256| raised_from(id);
     j.iter()
         .filter(|e| {
-            if client.has_abandoned_nonce(e.job_id) {
-                return true;
-            }
-            if e.lock_deadline != 0 && e.lock_deadline <= past {
-                return false;
-            }
-            let cutoff = if e.lock_deadline != 0 {
-                e.lock_deadline
-            } else {
-                (e.claimed_at.max(0) as u64).saturating_add(MIN_JOB_WINDOW_SECS)
-            };
-            cutoff <= horizon
+            keep_is_too_close(
+                e,
+                raised(e.job_id),
+                client.has_abandoned_nonce(e.job_id),
+                past,
+                horizon,
+            )
         })
         .map(|e| e.job_id)
         .collect()
+}
+
+/// [`keep_too_close`] for one entry: `raised_from` is the deadline it had before this run raised
+/// it (`raise_recorded_deadline`), if it did. Judged on that earlier deadline: a raise rests on
+/// one read, and keeping a lock on a wrong-high one rides it to a slash; the release then re-reads
+/// pinned and keeps the lock after all if its live deadline leaves time.
+fn keep_is_too_close(
+    e: &crate::journal::JournalEntry,
+    raised_from: Option<u64>,
+    stashed_nonce: bool,
+    past: u64,
+    horizon: u64,
+) -> bool {
+    if stashed_nonce {
+        return true;
+    }
+    if let Some(earlier) = raised_from {
+        return earlier <= horizon;
+    }
+    if e.lock_deadline != 0 && e.lock_deadline <= past {
+        return false;
+    }
+    let cutoff = if e.lock_deadline != 0 {
+        e.lock_deadline
+    } else {
+        (e.claimed_at.max(0) as u64).saturating_add(MIN_JOB_WINDOW_SECS)
+    };
+    cutoff <= horizon
+}
+
+/// Each lock whose recorded deadline this run raised, with the deadline it had before (the
+/// earliest), for [`keep_too_close`].
+static RAISED_DEADLINES: Mutex<Option<HashMap<B256, u64>>> = Mutex::new(None);
+
+fn raised_from(job_id: B256) -> Option<u64> {
+    RAISED_DEADLINES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&job_id).copied())
+}
+
+/// Raise `job_id`'s recorded deadline after a read showed `read`, above it. An unknown (0)
+/// deadline takes the read. A known one rises only to what a view read pinned at our lock block
+/// shows, ours and Locked: an effective deadline only moves out, but a single answer from a lying,
+/// lagging or other-fork endpoint could be wrong-high, and a raised deadline is what a keep-locks
+/// stop and the exit verdict act on. No lock block, or no such read: not raised.
+async fn raise_recorded_deadline(
+    client: &ChainClient,
+    journal: &SharedJournal,
+    job_id: B256,
+    read: u64,
+) {
+    let recorded = {
+        let j = journal.lock().unwrap_or_else(|p| p.into_inner());
+        match j.entries.get(&job_id) {
+            Some(e) => e.lock_deadline,
+            None => return,
+        }
+    };
+    if read <= recorded {
+        return;
+    }
+    let to = if recorded == 0 {
+        read
+    } else {
+        match pinned_cutoff(client, journal, job_id).await {
+            Some(c) if c > recorded => c,
+            _ => return,
+        }
+    };
+    if recorded != 0 {
+        let mut g = RAISED_DEADLINES.lock().unwrap_or_else(|p| p.into_inner());
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= MEASURED_CYCLES_CAP {
+            m.clear();
+        }
+        m.entry(job_id).or_insert(recorded);
+    }
+    journal_update_entry(journal, job_id, |j| {
+        if let Some(e) = j.entries.get_mut(&job_id) {
+            e.lock_deadline = e.lock_deadline.max(to);
+        }
+    });
+}
+
+/// `job_id`'s effective deadline from a view read at or after our lock block that shows the lock
+/// ours and Locked; `None` with no lock block recorded or no such read.
+async fn pinned_cutoff(client: &ChainClient, journal: &SharedJournal, job_id: B256) -> Option<u64> {
+    let block = lock_block_of(journal, job_id);
+    if block == 0 {
+        return None;
+    }
+    match client.get_job_status_view_at(job_id, block).await {
+        Ok(v)
+            if v.prover == client.address && v.status == zkminer_chain::jobs::JOB_STATUS_LOCKED =>
+        {
+            Some(effective_cutoff(&v))
+        }
+        _ => None,
+    }
 }
 
 /// Exempt `ids` from a keep-locks stop (they are released, see [`keep_too_close`]).
@@ -629,9 +870,92 @@ pub(crate) const KEEP_SIGNAL_MSG: &str =
     "A stop signal arrived during a keep-locks stop: it goes on keeping the locks. `zkminer stop \
      --abandon` (or [a] on the dashboard) releases them instead; one more signal forces an exit.";
 
+/// What a closing window (or Windows shutting down) says during a keep-locks stop.
+#[cfg(windows)]
+pub(crate) const KEEP_CLOSE_MSG: &str =
+    "\nWINDOW CLOSING / SHUTDOWN during a keep-locks stop — the locks too close to their deadline \
+     to keep are released first, at once; the rest stay for the next start (Windows ends the \
+     process within seconds). Start the miner again soon.";
+
 /// How long a keep-locks stop waits for proofs already being submitted: their fulfil is on its way
 /// to the chain, and cutting it off would leave the job for the next start to sort out.
 const KEEP_LOCKS_SUBMIT_GRACE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Until when a keep-locks stop that a Ctrl+C at a console began waits before it commits, with
+/// nothing else to wait for: the operator was told that another press within the next 30 s
+/// releases the locks instead, and a miner gone by then (a keep with nothing being submitted
+/// commits in milliseconds) could not. Set by the console ladder (`signals_windows`) each time it
+/// says so; `None` for every other keep-locks stop. A close or a supervisor's signal ends it.
+static CONSOLE_KEEP_HOLD: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// Whether a keep-locks stop was asked for and has not committed yet: an abandon may still win.
+#[cfg(windows)]
+pub(crate) fn keep_pending() -> bool {
+    ladder_phase() == PHASE_KEEPING
+}
+
+/// Hold a keep-locks stop until `until` at least ([`CONSOLE_KEEP_HOLD`]).
+#[cfg(windows)]
+pub(crate) fn hold_console_keep_until(until: std::time::Instant) {
+    let mut hold = CONSOLE_KEEP_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+    *hold = Some(hold.map_or(until, |t| t.max(until)));
+}
+
+fn console_keep_hold() -> Option<std::time::Instant> {
+    *CONSOLE_KEEP_HOLD.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// How a keep-locks stop's wait ([`keep_wait_for_submitting`]) ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepWait {
+    /// Nothing left to wait for: go on with the keep.
+    Done,
+    /// The stop was escalated to an abandon meanwhile.
+    Abandoned,
+    /// A close (or a supervisor's signal) arrived during the wait of a keep the operator began:
+    /// go on as a keep a close began, the locks too close to keep released first, at once
+    /// (Windows ends a closing console's process seconds later).
+    Closing,
+}
+
+/// One look of a keep-locks stop's wait, at `now`: how it ends, or `Err(what it waits for)`. In
+/// `phase`, with `submitting` proofs being submitted (waited for until `grace_end`), the console
+/// ladder's `hold` ([`CONSOLE_KEEP_HOLD`]) and whether a close or a supervisor's signal arrived
+/// (`closing`), which leaves no time to hold for and ends the wait of a keep the operator began
+/// (`operators`).
+fn keep_wait_step(
+    phase: u8,
+    operators: bool,
+    submitting: usize,
+    now: std::time::Instant,
+    grace_end: std::time::Instant,
+    hold: Option<std::time::Instant>,
+    closing: bool,
+) -> Result<KeepWait, String> {
+    if phase == PHASE_ABANDONING {
+        return Ok(KeepWait::Abandoned);
+    }
+    if operators && closing {
+        return Ok(KeepWait::Closing);
+    }
+    if submitting > 0 && now < grace_end {
+        return Err(format!(
+            "keeping locks: waiting for {submitting} proof(s) being submitted"
+        ));
+    }
+    match hold.filter(|until| now < *until && !closing) {
+        Some(until) => {
+            let left = until.saturating_duration_since(now);
+            Err(format!(
+                "keeping locks: exiting in {} s, unless Ctrl+C is pressed again as said above to \
+                 release them instead",
+                left.as_secs() + u64::from(left.subsec_nanos() > 0)
+            ))
+        }
+        None => Ok(KeepWait::Done),
+    }
+}
 
 /// Where the shutdown ladder is. A stop asked for while it runs may only move it forward, and
 /// every move that decides between keeping and releasing locks is one compare-and-swap, so a
@@ -734,11 +1058,22 @@ pub(crate) fn tui_up() -> bool {
     TUI_UP.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Print a line, ignoring a terminal that has gone away (`println!` panics on EIO, and a closed
-/// terminal must not take the shutdown down with it).
+/// A line the run says to the operator (on the console or the dashboard's panel), in the log file
+/// as well, under the target the console's log layer leaves out ([`crate::logging::FILE_ONLY`]), so
+/// the console does not show it twice: the log files keep what the miner said, the stop's lines
+/// (the console ladder's included) and its reports, even where nobody saw the console.
+pub(crate) fn log_said(line: &str) {
+    let line = line.trim();
+    if !line.is_empty() {
+        tracing::info!(target: crate::logging::FILE_ONLY, "{line}");
+    }
+}
+
+/// Print a line, through the run's console queue (`console`): a terminal that has gone away
+/// (`println!` panics on EIO) or one that takes no output (a paused console window) must not take
+/// the shutdown down with it, nor hold it.
 pub(crate) fn say_out(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "{line}");
+    crate::console::out_line(line);
 }
 
 /// `zkminer_tui::restore_terminal`, on a helper thread, given 3 s: writing to a terminal that
@@ -753,9 +1088,8 @@ fn restore_terminal_bounded() {
 }
 
 /// [`say_out`] for stderr.
-fn writeln_err(line: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    writeln!(std::io::stderr(), "{line}")
+fn writeln_err(line: &str) {
+    crate::console::err_line(line);
 }
 
 /// If the dashboard ended during the stop (an error, a panic), carry on on the terminal: print
@@ -775,10 +1109,94 @@ async fn check_dashboard(state: &zkminer_tui::state::SharedState) {
     }
 }
 
+/// How the dashboard ended when no stop had begun: `run_tui` returned on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DashboardEnd {
+    /// With no error: only once a force exit took the terminal back (the process is exiting).
+    Closed,
+    /// Drawing on the terminal failed: its console or the terminal itself went away.
+    Failed,
+    /// Its task panicked.
+    Panicked,
+}
+
+/// What the miner does then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterDashboard {
+    /// Stop as a drain does: the proofs in flight finish, and the locks nothing works on are
+    /// released.
+    Drain,
+    /// Carry on without it, as a headless miner, paged (`DASHBOARD-GONE`).
+    Headless,
+}
+
+/// What the miner does when the dashboard ended before any stop began (`ended`), on Windows
+/// (`windows`) or elsewhere. On Windows nothing else tells the miner that its terminal went away
+/// when its console host is ended, by a crash or by a Low worker a requester's guest broke out of:
+/// no console event comes, every console write then fails, and a drain would release the locks no
+/// proof is running for at their penalty and exit, with nothing to start the miner again. So the
+/// miner carries on without the dashboard, and a stop is asked for with `zkminer stop` (or a
+/// console event, which still arrives when the window is closed). Elsewhere a terminal that went
+/// away also hangs the miner up (SIGHUP), which starts a drain: that stays as it was.
+fn after_dashboard_end(ended: DashboardEnd, windows: bool) -> AfterDashboard {
+    match ended {
+        DashboardEnd::Failed | DashboardEnd::Panicked if windows => AfterDashboard::Headless,
+        DashboardEnd::Closed | DashboardEnd::Failed | DashboardEnd::Panicked => {
+            AfterDashboard::Drain
+        }
+    }
+}
+
+/// The page, and the line for the terminal (when it still shows anything), of a dashboard that
+/// ended (`why`) and that the miner carries on without ([`AfterDashboard::Headless`]); `log` is
+/// where its log is written.
+fn dashboard_gone_message(why: &str, log: &Path) -> String {
+    format!(
+        "the dashboard ended ({why}) and the miner carries on without it: it keeps mining and \
+         driving its locks, with its log in {}. `zkminer status` shows what it holds; to stop it, \
+         run `zkminer stop` from another terminal (`--keep-locks` keeps the locks for the next \
+         start)",
+        log.display()
+    )
+}
+
+#[cfg(test)]
+mod dashboard_end_tests {
+    use super::*;
+
+    /// On Windows a dashboard that can no longer draw (its console host ended: no event, every
+    /// write fails) or that panicked costs no lock: the miner carries on headless. Elsewhere it
+    /// drains as before (the terminal going away hangs the miner up, which drains too), and a
+    /// dashboard closed for a force exit drains everywhere (the process is exiting anyway).
+    #[test]
+    fn a_dashboard_that_cannot_draw_costs_no_lock_on_windows() {
+        use AfterDashboard::*;
+        use DashboardEnd::*;
+        assert_eq!(after_dashboard_end(Failed, true), Headless);
+        assert_eq!(after_dashboard_end(Panicked, true), Headless);
+        assert_eq!(after_dashboard_end(Closed, true), Drain);
+        for how in [Failed, Panicked, Closed] {
+            assert_eq!(after_dashboard_end(how, false), Drain, "{how:?}");
+        }
+        let text = dashboard_gone_message(
+            "The pipe is being closed. (os error 232)",
+            Path::new(r"C:\Users\op\.zkminer\logs\zkminer.log.2026-12-24"),
+        );
+        assert!(
+            text.contains("os error 232")
+                && text.contains("carries on")
+                && text.contains("`zkminer stop`")
+                && text.contains(r"logs\zkminer.log.2026-12-24"),
+            "{text}"
+        );
+    }
+}
+
 /// Report a step of the shutdown to the operator: on the dashboard's shutdown panel while it is open,
 /// else on stdout. (Each caller also logs it.)
 pub(crate) async fn shutdown_say(state: &zkminer_tui::state::SharedState, msg: impl Into<String>) {
     let msg = msg.into();
+    log_said(&msg);
     check_dashboard(state).await;
     if tui_up() {
         // The first message of a stop opens the panel (the ladder sets its real stage as it starts).
@@ -836,13 +1254,14 @@ pub(crate) fn force_exit() -> ! {
     // The operator's force exit is not a crash either (`ProveStart`).
     end_counted_prove_starts();
     let now = zkminer_chain::client::chain_now_floor();
-    let journal = crate::journal::JobJournal::peek();
-    let live: Vec<u64> = journal
-        .iter()
-        .filter(|e| e.lock_deadline == 0 || e.lock_deadline > now)
-        .map(|e| e.lock_deadline)
-        .collect();
-    let _ = writeln_err(&format!(
+    // A held-locks-only run's own side file, when it writes one.
+    let held = crate::journal::JobJournal::report();
+    let live = held.live(now);
+    if let Some(caveat) = held.caveat() {
+        writeln_err(&format!("\n{caveat}"));
+        tracing::warn!("{caveat}");
+    }
+    let report = format!(
         "\nForce exit — in-flight jobs left locked on-chain{}.",
         if live.is_empty() {
             String::new()
@@ -856,11 +1275,16 @@ pub(crate) fn force_exit() -> ! {
                     .unwrap_or_else(|| "soon".into())
             )
         }
-    ));
+    );
+    // In the log file too: the console may show nothing (a service's), and the file is what is
+    // read afterwards.
+    tracing::error!(target: crate::logging::FILE_ONLY, "{}", report.trim());
+    writeln_err(&report);
     // A stake being sent or not yet confirmed: say what to check, and answer its request.
     if let Some(left) = zkminer_tui::stake::stake_in_flight() {
         if let Some(note) = zkminer_tui::stake::outstanding_note(&left) {
-            let _ = writeln_err(&note);
+            log_said(&note);
+            writeln_err(&note);
         }
         super::stake_request::answer_unfinished(&left);
     }
@@ -885,11 +1309,13 @@ pub(crate) fn force_exit() -> ! {
         .recv_timeout(std::time::Duration::from_secs(10))
         .is_err()
     {
-        let _ = writeln_err(
-            "worker reap did not finish in 10s — exiting anyway; check for an orphaned \
-             sp1-gpu-server holding VRAM.",
-        );
+        let note = "worker reap did not finish in 10s — exiting anyway; check for an orphaned \
+                    sp1-gpu-server holding VRAM.";
+        log_said(note);
+        writeln_err(note);
     }
+    // What it printed, written out (bounded), and the console's mode back.
+    crate::console::before_exit();
     std::process::exit(130);
 }
 
@@ -939,11 +1365,27 @@ pub(crate) fn parse_stop_mode(word: &str) -> Option<zkminer_tui::state::StopMode
 fn take_stop_request_file() -> Option<Result<zkminer_tui::state::StopMode, String>> {
     let path = stop_request_path();
     let word = std::fs::read_to_string(&path).ok()?;
+    // Only one this account wrote is obeyed ([`stop_request_is_own`]).
+    let own = stop_request_is_own(&path);
     if let Err(e) = std::fs::remove_file(&path) {
         // Left in place it would be read again every second.
         tracing::error!(
             "cannot remove the stop request {}: {e} — ignoring it",
             path.display()
+        );
+        return None;
+    }
+    if let Err(e) = own {
+        tracing::error!(
+            "ignored a stop request that is not this account's ({}): {e}. Run `zkminer stop` \
+             again as this account",
+            path.display()
+        );
+        // Answered, so a `zkminer stop` (an older one included) says it was refused rather than
+        // waiting for an exit that does not come.
+        write_stop_response(
+            word.trim(),
+            &Err(format!("the request was not this account's: {e}")),
         );
         return None;
     }
@@ -955,6 +1397,40 @@ fn take_stop_request_file() -> Option<Result<zkminer_tui::state::StopMode, Strin
         );
         format!("unknown stop mode {:?}", word.trim())
     }))
+}
+
+/// Whether the stop request at `path` was written by this account, as the one `zkminer stop`
+/// writes is. Unix: owned by this user (`~/.zkminer` is 0700, `hold_instance_lock`, so only this
+/// user or root could make it; its mode bits are not judged: an older `zkminer stop` wrote it 0644,
+/// and ignoring that one left a rollback unable to stop this build). Windows: owned by this account
+/// or Administrators with no entry for anyone else (`wallet::windows_key_file_exposure`; an
+/// inherited DACL from the private `~/.zkminer` is this account's too, as an older `zkminer stop`'s
+/// file has).
+fn stop_request_is_own(path: &Path) -> std::result::Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("it could not be examined: {e}"))?
+            .uid();
+        // SAFETY: geteuid cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if uid != me {
+            return Err(format!("owned by uid {uid}, not {me}"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Closed when anything cannot be read: this account's SID, the owner, the DACL.
+        match zkminer_config::wallet::secret_file_exposure(path) {
+            Ok(None) => {}
+            Ok(Some(exposure)) => return Err(exposure.why),
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = path;
+    Ok(())
 }
 
 /// Answer a `zkminer stop` request (tmp + rename, so it never reads half an answer).
@@ -1061,6 +1537,8 @@ fn spawn_spill_publisher(state: zkminer_tui::state::SharedState) {
     }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        // After a stall (a sleep of the PC) the next publish, not every missed one.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let Some(pool) = zkminer_prover::engine::worker_pool() else {
@@ -1103,8 +1581,23 @@ fn spawn_stop_watcher(
     sig_tx: tokio::sync::watch::Sender<u8>,
     state: zkminer_tui::state::SharedState,
 ) {
-    tokio::spawn(async move {
+    // Started again if it panics: nothing else notices its death, and `zkminer stop` then did
+    // nothing at all (its request file was never read; the instance lock still said a miner runs).
+    let sig_tx = Arc::new(sig_tx);
+    spawn_restarting("stop watcher", move || {
+        stop_watcher(sig_tx.clone(), state.clone())
+    });
+}
+
+/// The stop watcher's loop ([`spawn_stop_watcher`]).
+async fn stop_watcher(
+    sig_tx: Arc<tokio::sync::watch::Sender<u8>>,
+    state: zkminer_tui::state::SharedState,
+) {
+    {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        // After a stall (a sleep of the PC) the next look, not every missed one.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let from_dashboard = state.write().await.stop_request.take();
@@ -1133,13 +1626,118 @@ fn spawn_stop_watcher(
                     tokio::task::spawn_blocking(move || write_stop_response(word, &answer)).await;
             }
         }
-    });
+    }
+}
+
+/// How long a task [`spawn_restarting`] runs waits after a panic before it is started again.
+const RESTART_AFTER_PANIC: Duration = Duration::from_secs(5);
+
+/// Run the task `make` builds, and start it again whenever it panics (after
+/// [`RESTART_AFTER_PANIC`]), until it returns. For a task whose death nothing else would notice.
+/// The panic itself is paged by the hook (`PAGE: MINER-PANIC`); here it is said that the task was
+/// started again.
+fn spawn_restarting<F, Fut>(name: &'static str, make: F)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(restarting(name, make, RESTART_AFTER_PANIC));
+}
+
+/// [`spawn_restarting`]'s loop, with its wait; the number of times the task was started.
+async fn restarting<F, Fut>(name: &'static str, make: F, wait: Duration) -> u32
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut starts = 0u32;
+    loop {
+        starts = starts.saturating_add(1);
+        match tokio::spawn(make()).await {
+            Err(e) if e.is_panic() => {
+                tracing::warn!(
+                    "the miner's {name} task panicked (see PAGE: MINER-PANIC): starting it again"
+                );
+                tokio::time::sleep(wait).await;
+            }
+            _ => return starts,
+        }
+    }
 }
 
 #[cfg(test)]
 mod stop_ladder_tests {
     use super::*;
     use zkminer_tui::state::StopMode;
+
+    /// What a stop says reaches the log file too, on the dashboard and on the console, and so do
+    /// the console ladder's own lines (review W8 F2's rest): `shutdown_say` and the ladder's
+    /// `say_placed` log through `log_said`, whose target the console's log layer leaves out.
+    #[test]
+    fn what_a_stop_says_is_in_the_log_file_too() {
+        let src = include_str!("run.rs");
+        let say = &src[src.find("pub(crate) async fn shutdown_say(").unwrap()..];
+        let say = &say[..say.find("\n}\n").unwrap()];
+        assert!(say.contains("log_said(&msg);"), "{say}");
+        let said = &src[src.find("pub(crate) fn log_said(").unwrap()..];
+        assert!(said[..said.find("\n}\n").unwrap()].contains("crate::logging::FILE_ONLY"));
+        let ladder = include_str!("signals_windows.rs");
+        let placed = &ladder[ladder.find("async fn say_placed(").unwrap()..];
+        let placed = &placed[..placed.find("\n}\n").unwrap()];
+        assert!(placed.contains("super::run::log_said(&msg);"), "{placed}");
+        let logging = include_str!("../logging.rs");
+        assert!(logging.contains("&& m.target() != FILE_ONLY"));
+    }
+
+    /// A keep-locks stop a Ctrl+C at a console began, with nothing being submitted, waits out the
+    /// console ladder's hold before it commits, so that the press it announced can still release
+    /// the locks (review W8 F1); an abandon ends the wait at once, and a close or a supervisor's
+    /// signal leaves no time to hold for. A proof being submitted is waited for within its grace.
+    #[test]
+    fn a_console_keep_waits_out_the_window_for_the_releasing_press() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let grace = t0 + s(180);
+        let hold = Some(t0 + s(31));
+        // Nothing submitting, a hold: wait until it passes, then go on.
+        assert!(keep_wait_step(PHASE_KEEPING, true, 0, t0 + s(5), grace, hold, false).is_err());
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, true, 0, t0 + s(31), grace, hold, false),
+            Ok(KeepWait::Done)
+        );
+        // No hold (a `zkminer stop --keep-locks`, `k`): at once.
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, true, 0, t0, grace, None, false),
+            Ok(KeepWait::Done)
+        );
+        // The releasing press: abandoned, hold or not.
+        assert_eq!(
+            keep_wait_step(PHASE_ABANDONING, true, 0, t0 + s(5), grace, hold, false),
+            Ok(KeepWait::Abandoned)
+        );
+        // A close: no hold. The operator's wait ends at once, for the close's path (W8 F2:
+        // too-close locks first); the wait that path makes after its releases goes on.
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, true, 2, t0 + s(5), grace, hold, true),
+            Ok(KeepWait::Closing)
+        );
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, false, 0, t0 + s(5), grace, hold, true),
+            Ok(KeepWait::Done)
+        );
+        assert!(keep_wait_step(PHASE_KEEPING, false, 1, t0 + s(5), grace, hold, true).is_err());
+        // Proofs being submitted are waited for within the grace, a hold after them.
+        let why =
+            keep_wait_step(PHASE_KEEPING, true, 2, t0 + s(40), grace, hold, false).unwrap_err();
+        assert!(why.contains("2 proof(s) being submitted"), "{why}");
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, true, 2, t0 + s(181), grace, hold, false),
+            Ok(KeepWait::Done)
+        );
+        let why =
+            keep_wait_step(PHASE_KEEPING, true, 0, t0 + s(20), grace, hold, false).unwrap_err();
+        assert!(why.contains("exiting in 11 s"), "{why}");
+    }
 
     /// A drain on testnet found a witness job whose claim was sent a second before the stop and not
     /// confirmed yet: no claimed row, so "a lock nothing is working on". It went straight to the
@@ -1175,6 +1773,52 @@ mod stop_ladder_tests {
         ]
         .join("\n                ");
         assert!(src.contains(&needle));
+        // A lock whose lifecycle task is alive (a recovered re-drive before its row) is not idle.
+        let drain = &src[src.find(&needle).unwrap()..];
+        assert!(drain
+            .find(".filter(|id| !supervise::lifecycle_alive(*id))")
+            .is_some_and(|at| at < 400));
+    }
+
+    /// A one-time page is due once for a key, again for another one, and every time when the
+    /// key is not known.
+    #[test]
+    fn a_one_time_page_is_said_once_for_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("said");
+        assert!(first_said_for(&record, Some("0xaa")));
+        assert!(!first_said_for(&record, Some("0xaa")));
+        assert!(first_said_for(&record, Some("0xbb")), "a rotated key");
+        assert!(!first_said_for(&record, Some("0xbb")));
+        assert!(first_said_for(&record, None));
+    }
+
+    /// A stop request is this account's when it owns it: one written as an older `zkminer stop`
+    /// wrote it (a plain file, 0644 on Unix, inheriting its folder's ACL on Windows) is obeyed, not
+    /// ignored; on Windows one with an entry for another account is not.
+    #[test]
+    fn a_stop_request_this_account_wrote_is_its_own_whatever_its_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("stop-request");
+        std::fs::write(&plain, "keep-locks").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(stop_request_is_own(&plain), Ok(()));
+        assert!(stop_request_is_own(&dir.path().join("none")).is_err() || cfg!(windows));
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("icacls")
+                .arg(&plain)
+                .args(["/grant", "*S-1-1-0:(M)"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let why = stop_request_is_own(&plain).unwrap_err();
+            assert!(why.contains("S-1-1-0"), "{why}");
+        }
     }
 
     /// The only test touching the ladder's process-wide phase: stop requests move it forward only,
@@ -1274,15 +1918,70 @@ mod stop_ladder_tests {
 /// starts.
 static WATCH_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn watch_only() -> bool {
+pub(crate) fn watch_only() -> bool {
     WATCH_ONLY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// The lock journal could not be loaded (unreadable, or written by a newer build): this run drives
-/// the locks it holds — found on chain, and witness locks in the retention store — and takes no new
-/// claim, with its journal written beside the file (`JobJournal::write_aside`). Set once, before
-/// the brain starts.
-static HELD_LOCKS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why this run drives only the locks it holds and takes no new claim (held-locks-only), as
+/// [`HELD_JOURNAL`], [`HELD_CONFIG`], [`HELD_DIRECTORY`], [`HELD_ACCOUNT`] and [`HELD_SELECTOR`]
+/// bits; 0 when it claims. Set before the brain starts; only [`HELD_CONFIG`] is ever cleared
+/// (`start_config::reread`).
+static HELD_LOCKS_ONLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The lock journal could not be loaded (unreadable, or written by a newer build): the locks are
+/// found on chain and in the retention store, and the run's journal is written beside the file
+/// (`JobJournal::write_aside`).
+pub(crate) const HELD_JOURNAL: u8 = 1;
+/// The config was refused with locks on record: the run uses it clamped or the last one that
+/// started (`start_config`).
+pub(crate) const HELD_CONFIG: u8 = 2;
+/// Windows: a folder the workers write was refused (`worker_folders`): with the SP1 queue among
+/// them, no SP1 worker is started.
+pub(crate) const HELD_DIRECTORY: u8 = 4;
+/// Windows: the account was refused, and the run only releases what it holds (`refused`).
+pub(crate) const HELD_ACCOUNT: u8 = 8;
+/// `prover.risc0_groth16_selector` does not parse, with locks on record: they are driven on the
+/// linked risc0's selector. Never cleared: a config that reads again (`HELD_CONFIG`'s re-read)
+/// still names the same selector, so only a new start can claim again.
+pub(crate) const HELD_SELECTOR: u8 = 16;
+
+/// Hold this run to the locks it holds for `cause` (one of the `HELD_*` bits).
+pub(crate) fn hold_locks_only(cause: u8) {
+    HELD_LOCKS_ONLY.fetch_or(cause, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The claim hold's code and text for the `HELD_*` bits in `causes` (non-zero), the journal's first.
+fn held_locks_only_reason(causes: u8) -> (&'static str, &'static str) {
+    if causes & HELD_JOURNAL != 0 {
+        (
+            "JOURNAL",
+            "the lock journal could not be loaded: only the locks held are driven",
+        )
+    } else if causes & HELD_CONFIG != 0 {
+        (
+            "CONFIG",
+            "the config was refused (CONFIG-REFUSED): only the locks held are driven; fix the \
+             file, then start the miner again",
+        )
+    } else if causes & HELD_DIRECTORY != 0 {
+        (
+            "DIRECTORY",
+            "a folder the workers write was refused (see the page): only the locks held are \
+             driven; fix it, then start the miner again",
+        )
+    } else if causes & HELD_SELECTOR != 0 {
+        (
+            "SELECTOR",
+            "prover.risc0_groth16_selector is not a 4-byte hex selector (CONFIG-REFUSED): only \
+             the locks held are driven; fix or remove the setting, then start the miner again",
+        )
+    } else {
+        (
+            "ACCOUNT",
+            "this account is refused: the locks held are released near their cutoffs",
+        )
+    }
+}
 
 /// The drain's locks that nothing works on: of the `kept` locks, those with no claimed row
 /// (`has_row`) and no witness task driving them (`witness_owns`). A drain cannot finish these, so
@@ -1298,12 +1997,17 @@ fn idle_locks(
 }
 
 fn held_locks_only() -> bool {
-    HELD_LOCKS_ONLY.load(std::sync::atomic::Ordering::SeqCst)
+    HELD_LOCKS_ONLY.load(std::sync::atomic::Ordering::SeqCst) != 0
 }
 
 /// `zkminer run --forget-foreign-locks`: start although the job journal's locks belong to another
 /// address than this config's key (`JobJournal::key_changed_refusal`), accepting that they will be
 /// slashed unless that key drives them. Set once by `main`, before `run`.
+/// `run --adopt`: no other miner uses this key, so recovery takes up every lock of it, recorded in
+/// the journal or not, and a journal written on another machine becomes this one's.
+pub static ADOPT_UNRECORDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub static FORGET_FOREIGN_LOCKS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1331,12 +2035,121 @@ fn refuse_nonactive_from(env: Option<&str>, configured: bool) -> bool {
 
 /// Turn off, among the workers started, what `~/.zkminer/devices.toml` (the Settings screen's
 /// toggles, saved there) says, and have the screen save to it. An unreadable file is warned about
-/// and ignored (everything stays on).
-fn apply_device_toggles(s: &mut zkminer_tui::state::MinerState, path: &std::path::Path) {
+/// and ignored (everything stays on). Each card's toggle follows the card (`cards`: this start's
+/// PCI bus id of each device id), not its place in the list (`DeviceToggles::for_cards`); a file
+/// written before cards were recorded is applied by place and written again with them.
+fn apply_device_toggles(
+    s: &mut zkminer_tui::state::MinerState,
+    path: &std::path::Path,
+    cards: std::collections::BTreeMap<String, String>,
+) {
     s.devices_file = Some(path.to_path_buf());
+    s.device_cards = cards;
     match zkminer_config::devices::DeviceToggles::load(path) {
         Ok(None) => {}
-        Ok(Some(t)) => {
+        Ok(Some(saved)) => {
+            // A file of an earlier build names cards by place only: each id is bound to the card the
+            // cached benchmark recorded under it (whose hardware fingerprint must match this host's),
+            // and one it cannot be bound for is kept in the file but not applied, rather than turn
+            // off whichever card has that place now.
+            let file_cards = saved.cards.clone();
+            let needs_binding = saved
+                .disabled_devices
+                .iter()
+                .chain(saved.disabled_pairs.iter().map(|(d, _)| d))
+                .any(|d| d != "cpu" && !saved.cards.contains_key(d));
+            // Not without cards found (a mock or simulated run): nothing to bind to.
+            let (saved, unbound) = if needs_binding && !s.device_cards.is_empty() {
+                let known: std::collections::BTreeMap<String, String> =
+                    zkminer_prover::benchmark::load_cached_benchmark()
+                        .map(|suite| {
+                            suite
+                                .device_benchmarks
+                                .iter()
+                                .filter(|d| {
+                                    d.device_id.starts_with("gpu") && !d.pci_bus_id.is_empty()
+                                })
+                                .map(|d| {
+                                    (
+                                        d.device_id.clone(),
+                                        zkminer_prover::discovery::normalize_pci_bus_id(
+                                            &d.pci_bus_id,
+                                        ),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                let (bound, unbound) = saved.bind_old_ids(&known);
+                for (d, bus) in bound
+                    .cards
+                    .iter()
+                    .filter(|(d, _)| !saved.cards.contains_key(*d))
+                {
+                    let line = format!(
+                        "{}: written by an earlier build, it switches off {d}, which the benchmark \
+                         recorded as the card at {bus}: that card stays off wherever it is now. \
+                         Check the Settings screen",
+                        path.display()
+                    );
+                    tracing::warn!("{line}");
+                    s.add_log_logged(LogLevel::Warn, line);
+                }
+                if !unbound.is_empty() {
+                    let ids: std::collections::BTreeSet<&String> = unbound
+                        .disabled_devices
+                        .iter()
+                        .chain(unbound.disabled_pairs.iter().map(|(d, _)| d))
+                        .collect();
+                    let line = format!(
+                        "{}: written by an earlier build, it switches off {} by place only, and no \
+                         benchmark of this hardware says which card that was: NOT applied (the \
+                         card may have moved). Switch it off again in Settings if you want it off",
+                        path.display(),
+                        ids.into_iter().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                    tracing::warn!("{line}");
+                    s.add_log_logged(LogLevel::Warn, line);
+                }
+                (bound, unbound)
+            } else {
+                (saved, Default::default())
+            };
+            let (t, mut away) = saved.for_cards(&s.device_cards);
+            // Kept in the file as they were, unapplied.
+            away.disabled_devices.extend(unbound.disabled_devices);
+            away.disabled_pairs.extend(unbound.disabled_pairs);
+            let missing: Vec<String> = away
+                .disabled_devices
+                .iter()
+                .chain(away.disabled_pairs.iter().map(|(d, _)| d))
+                .filter_map(|d| away.cards.get(d))
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !missing.is_empty() {
+                let line = format!(
+                    "{}: what it turns off on {} is kept for when that card is back (not found \
+                     at this start)",
+                    path.display(),
+                    missing.join(", ")
+                );
+                tracing::info!("{line}");
+                s.add_log_logged(LogLevel::Info, line);
+            }
+            s.devices_kept = away;
+            s.devices_kept.other = t.other.clone();
+            // An earlier build's file (no card recorded for a card it names): written again with
+            // the cards, so the next start finds each by its bus id.
+            let rewritten = t.to_save(&s.device_cards, &s.devices_kept);
+            if rewritten.cards != file_cards && !s.device_cards.is_empty() {
+                if let Err(e) = rewritten.save(path) {
+                    tracing::warn!(
+                        "{e:#}: its toggles apply by the cards' places until it is saved"
+                    );
+                }
+            }
             if !t.is_empty() {
                 let off: Vec<String> = t
                     .disabled_devices
@@ -1368,8 +2181,9 @@ fn apply_device_toggles(s: &mut zkminer_tui::state::MinerState, path: &std::path
 }
 
 /// A WARN for each dangerous override set in this process's environment
-/// (`zkminer_config::env::DANGEROUS_OVERRIDES`): each turns off a check that protects the stake or
-/// the host, and should not outlive the reason it was set.
+/// (`zkminer_config::env::DANGEROUS_OVERRIDES`), and for each variable set to a value that lifts a
+/// limit (`LIFTED_LIMITS`): each turns off a check or a bound that protects the stake, the host or
+/// the key, and should not outlive the reason it was set.
 fn warn_dangerous_overrides() {
     for o in zkminer_config::env::active_dangerous_overrides() {
         let whose = if o.in_worker {
@@ -1381,6 +2195,18 @@ fn warn_dangerous_overrides() {
             "{}{whose} is set: {} is OFF. Unset it once you no longer need it",
             o.name,
             o.disables
+        );
+    }
+    for (l, value) in zkminer_config::env::active_lifted_limits() {
+        let whose = if l.in_worker {
+            " (passed to the prover workers)"
+        } else {
+            ""
+        };
+        tracing::warn!(
+            "{}={value:?}{whose} is set: {} is LIFTED. Unset it once you no longer need it",
+            l.name,
+            l.limit
         );
     }
 }
@@ -1405,6 +2231,32 @@ impl std::fmt::Display for HandBack {
     }
 }
 impl std::error::Error for HandBack {}
+
+/// The lifecycle's check that the descriptor it proves hashes to the job's on-chain hash, for a
+/// lock this miner holds. A mismatch is judged from endpoint answers alone (the descriptor came
+/// from one read, the hash from another), so it is handed back, as recovery's twin keeps the lock:
+/// recovery looks again, and its room rule releases the lock in time if it never matches. A plain
+/// error here released the lock at its penalty on an endpoint's word.
+fn held_descriptor_check(
+    descriptor: &zkminer_contracts::bindings::JobDescriptor,
+    expected: B256,
+) -> Result<()> {
+    verify_descriptor_hash(descriptor, expected)
+        .map_err(|e| HandBack(format!("descriptor hash mismatch: {e:#}")).into())
+}
+
+/// What an attempt that failed while the workers are being shut down (the miner is stopping)
+/// ends as: stopped, not failed, so its lock is handed back. The stop decides what becomes of it,
+/// as each stop's text says: a keep-locks stop keeps it, an abandon releases it itself, a force
+/// exit leaves it for the next start. A plain error here released it from the dying lifecycle
+/// during a force exit, in the seconds the workers took to end.
+fn stopped_by_closing(job_id: B256, what: &str) -> anyhow::Error {
+    HandBack(format!(
+        "{what} stopped for {}: the miner is shutting its workers down",
+        short_id(job_id)
+    ))
+    .into()
+}
 
 /// Set when a lock was handed back to recovery (a pause KEEP, an unreadable post-claim state). The
 /// brain then runs a recovery pass within `RECOVERY_REQUEST_FLOOR_TICKS` instead of waiting for the
@@ -1522,6 +2374,17 @@ fn keccak_stark_disabled_from(value: Option<&str>) -> bool {
 }
 
 /// The verified route of a Keccak STARK id, if it passed its last check.
+/// Whether a Keccak STARK id's session for the job is bound (nothing withheld, App. E.2): a
+/// journal-prefix job, whose claim names this prover, or a NONE-binding job, which only its
+/// assigned prover can lock. One rule for the claim gate's reserve, the stage, and the check that
+/// a recorded seal still resumes: a resume judged under another rule than the stage's would skip a
+/// proof the stage then cannot do without.
+fn keccak_session_bound(descriptor: &zkminer_contracts::bindings::JobDescriptor) -> bool {
+    zkminer_chain::binding::marker(descriptor.journalFields)
+        == Some(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
+        || descriptor.expectedJournalHash == alloy_primitives::B256::ZERO
+}
+
 fn keccak_stark_route(
     ps: zkminer_chain::auction::ProofSystem,
 ) -> Option<zkminer_chain::deployment::KeccakStarkRoute> {
@@ -1531,6 +2394,56 @@ fn keccak_stark_route(
         .iter()
         .find(|(p, _)| *p == ps)
         .map(|(_, r)| *r)
+}
+
+/// The verified route of `ps` for a lock this miner already holds: the one this process verified,
+/// else read now (`Ok(None)`: the chain refuses it; `Err`: it could not be read, after a few tries).
+/// Not verified in this process is not the same as refused: a failed read at the start, or the
+/// opt-out `ZKMINER_DISABLE_KECCAK_STARK` (which stops new claims only), released a finished proof's
+/// lock at the penalty. The claim gate's record (`PQ_ROUTES`) is left as it is.
+async fn held_lock_keccak_route(
+    client: &ChainClient,
+    ps: zkminer_chain::auction::ProofSystem,
+) -> Result<Option<zkminer_chain::deployment::KeccakStarkRoute>> {
+    if let Some(route) = keccak_stark_route(ps) {
+        return Ok(Some(route));
+    }
+    if RISC0_SELECTOR_REFUSAL.get().is_some() {
+        return Ok(None);
+    }
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let read = async {
+            let (adapter, status) = client.adapter_entry(ps).await?;
+            if !matches!(status, 1 | 2) {
+                return Err(anyhow::Error::new(
+                    zkminer_chain::deployment::ProofSystemRefused(format!(
+                        "{} adapter status is {status} (not Active/Deprecated)",
+                        ps.label()
+                    )),
+                ));
+            }
+            client
+                .verify_keccak_stark(ps, adapter, risc0_seal_selector())
+                .await
+        }
+        .await;
+        match read {
+            Ok(route) => return Ok(Some(route)),
+            Err(e)
+                if e.downcast_ref::<zkminer_chain::deployment::ProofSystemRefused>()
+                    .is_some() =>
+            {
+                tracing::warn!("{} refused for a held lock: {e:#}", ps.label());
+                return Ok(None);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("not read")))
 }
 
 /// Whether new claims of a Keccak STARK id may be made: the deployment verified, the id's adapter
@@ -1621,21 +2534,61 @@ async fn check_pq_unit() {
         return;
     }
     let expected = pq::host_pq_params();
-    let ready = tokio::task::spawn_blocking(move || pool.pq_unit().ensure_ready(expected))
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .and_then(|r| r);
-    let was = PQ_UNIT_READY.swap(ready.is_ok(), std::sync::atomic::Ordering::SeqCst);
-    match ready {
-        Ok(()) if !was => tracing::info!(
-            "Keccak STARK: the CPU unit answers this build's parameters — hash ids can be claimed"
-        ),
-        Err(e) => tracing::error!(
-            "PAGE: Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
-             risczero.keccak-stark.v1.r2 or risczero.groth16+keccak-stark.v1.r2 jobs"
-        ),
-        _ => {}
+    run_unit_check(
+        &PQ_UNIT_CHECKING,
+        move || pool.pq_unit().ensure_ready(expected),
+        PQ_UNIT_CHECK_WAIT,
+    )
+    .await;
+}
+
+/// A readiness check of the Keccak STARK CPU unit is running ([`run_unit_check`]).
+static PQ_UNIT_CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long a caller of [`check_pq_unit`] waits for its answer: an idle unit answers at once. One
+/// busy with a Rewrap holds its lock for up to 600 s, and the brain (claims, recovery, the nonce
+/// watchdog) must never wait that out: the check then finishes on its own and sets
+/// [`PQ_UNIT_READY`] when it does.
+const PQ_UNIT_CHECK_WAIT: Duration = Duration::from_secs(5);
+
+/// Run the unit readiness `check` on a blocking thread in a task of its own, one at a time (`running`;
+/// a call while one runs returns at once), and wait for it at most `wait`. Its answer sets
+/// [`PQ_UNIT_READY`] whenever it comes.
+async fn run_unit_check(
+    running: &'static std::sync::atomic::AtomicBool,
+    check: impl FnOnce() -> Result<()> + Send + 'static,
+    wait: Duration,
+) {
+    use std::sync::atomic::Ordering;
+    if running.swap(true, Ordering::SeqCst) {
+        return;
     }
+    struct Done(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let task = tokio::spawn(async move {
+        let _done = Done(running);
+        let ready = tokio::task::spawn_blocking(check)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .and_then(|r| r);
+        let was = PQ_UNIT_READY.swap(ready.is_ok(), Ordering::SeqCst);
+        match ready {
+            Ok(()) if !was => tracing::info!(
+                "Keccak STARK: the CPU unit answers this build's parameters — hash ids can be claimed"
+            ),
+            Err(e) => tracing::error!(
+                "PAGE: PQ-UNIT-NOT-READY — Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
+                 risczero.keccak-stark.v1.r2 or risczero.groth16+keccak-stark.v1.r2 jobs"
+            ),
+            _ => {}
+        }
+    });
+    // Dropped at the deadline, the task runs on.
+    let _ = tokio::time::timeout(wait, task).await;
 }
 
 /// The first 4 bytes of every SP1 circuit v6.1.0 Groth16 seal (`VERIFIER_HASH()[0:4]`), which the SP1
@@ -1670,12 +2623,12 @@ impl std::error::Error for InstanceLockBusy {}
 /// writes the journal or sends anything.
 pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
     static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
-    let dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".zkminer");
+    let dir = instance_dir(dirs::home_dir())?;
     // Private to this user: anyone who can open the lock file can hold it (flock needs no write
-    // access), and a held lock keeps a restarted miner from recovering its locks. (On Windows the
-    // profile directory is already private to its user.)
+    // access), and a held lock keeps a restarted miner from recovering its locks; and anyone who can
+    // write here can leave a stop request the miner obeys. On Windows the profile directory is
+    // private, but `~/.zkminer` may be a link to a folder on another disk, and one made below a
+    // volume's root lets every account of the PC modify it: made this account's alone below.
     #[cfg(unix)]
     {
         let mut builder = std::fs::DirBuilder::new();
@@ -1696,7 +2649,25 @@ pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
         }
     }
     #[cfg(windows)]
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    {
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        match zkminer_config::wallet::ensure_private_state_dir(&dir) {
+            Ok(was) if was.is_empty() => {}
+            Ok(was) => tracing::warn!(
+                "{} was open to other accounts of this PC ({}): it is this account's alone now \
+                 (with SYSTEM and Administrators). Another account could have left a stop request \
+                 there, held its files or read `.env` meanwhile",
+                dir.display(),
+                was.join("; ")
+            ),
+            Err(why) => anyhow::bail!(
+                "{} (where the miner keeps its journal, its lock and the requests it obeys) is not \
+                 private to this account: {why}. Refusing to start: another account of this PC \
+                 could stop the miner, keep it from starting, hold its journal or read its files",
+                dir.display()
+            ),
+        }
+    }
     let path = dir.join("miner.lock");
     #[cfg(unix)]
     let file = {
@@ -1712,12 +2683,7 @@ pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
             .with_context(|| format!("open {}", path.display()))?
     };
     #[cfg(windows)]
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
+    let file = open_instance_lock(&path)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -1739,11 +2705,151 @@ pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
     Ok(())
 }
 
+/// Windows: open (or create) the instance lock at `path` shared for reading and writing, not for
+/// deleting: while it is held, no program of this user can delete or rename it, so a second miner
+/// can never lock a new `miner.lock` beside a running one (two miners on one key), nor a deleted one
+/// hide the running miner from `stop`, `status`, `doctor` and the stake commands' guard, whose
+/// probes open it for writing and still find it held.
+#[cfg(windows)]
+fn open_instance_lock(path: &Path) -> Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // A program that has the file open with delete access (a sync or backup client moving the
+    // profile's files) makes the open fail for as long as it holds it: waited out a few seconds.
+    let started = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+        {
+            Ok(f) => return Ok(f),
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && started.elapsed() < INSTANCE_LOCK_OPEN_WAIT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(250))
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "open {}: another program has it open for deleting or renaming it (a \
+                         sync, backup or cleanup program working on this profile's files) and \
+                         did not let go in {} s; stop it, or keep it out of .zkminer, and start \
+                         again",
+                        path.display(),
+                        INSTANCE_LOCK_OPEN_WAIT.as_secs()
+                    )
+                })
+            }
+            Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+        }
+    }
+}
+
+/// Windows: how long a start waits for a program that holds `miner.lock` open with delete access.
+#[cfg(windows)]
+const INSTANCE_LOCK_OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `<home>/.zkminer`, where the instance lock and everything a holder of it writes go; an account
+/// with no home directory is refused rather than given the current folder (other users may be able
+/// to write there: a stop request, the journal, the slash latch).
+fn instance_dir(home: Option<PathBuf>) -> Result<PathBuf> {
+    match home {
+        Some(home) => Ok(home.join(".zkminer")),
+        None => anyhow::bail!(
+            "refusing to start: this account has no home directory (no user profile, e.g. a \
+             logon that did not load one), so the miner's lock, job journal, slash latch and stop \
+             requests would go to the current folder, where other users may be able to write \
+             them. Log on once as this account (Windows then creates its profile), or run the \
+             miner as an account that has one (README: Windows service)"
+        ),
+    }
+}
+
 /// Who holds `~/.zkminer/miner.lock` ("miner", "benchmark", "stake", ...), as its holder recorded.
 pub(crate) fn instance_lock_holder() -> Option<String> {
     std::fs::read_to_string(zkminer_home().join("miner.lock.holder"))
         .ok()
         .map(|s| s.trim().to_string())
+}
+
+#[cfg(test)]
+mod instance_lock_tests {
+    use super::*;
+
+    /// An account with no home directory is refused, saying why, rather than given the current
+    /// folder for its lock, journal, latch and stop requests.
+    #[test]
+    fn an_account_with_no_home_directory_is_refused() {
+        let why = instance_dir(None).unwrap_err().to_string();
+        assert!(
+            why.contains("no home directory") && why.contains("current folder"),
+            "{why}"
+        );
+        assert_eq!(
+            instance_dir(Some(PathBuf::from("h"))).unwrap(),
+            PathBuf::from("h").join(".zkminer")
+        );
+    }
+
+    /// Windows: a held lock cannot be deleted or renamed by this user's own programs (a second
+    /// miner would lock a new file beside the running one), while the probes of `stop`, `status`
+    /// and `doctor` still open it and see it held, and a second miner is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_miner_lock_cannot_be_deleted_or_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("miner.lock");
+        let held = open_instance_lock(&path).unwrap();
+        held.try_lock().unwrap();
+        assert!(std::fs::remove_file(&path).is_err(), "delete refused");
+        assert!(
+            std::fs::rename(&path, dir.path().join("miner.lock.old")).is_err(),
+            "rename refused"
+        );
+        assert!(path.exists());
+        let probe = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let second = open_instance_lock(&path).unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop((held, probe, second));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Windows: a program holding the file open with delete access is waited out, and named
+    /// in the error if it does not let go.
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_file_held_for_deleting_is_waited_out() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("miner.lock");
+        std::fs::write(&path, b"").unwrap();
+        // DELETE access, sharing nothing: as a program about to move the file.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(0x0001_0000)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            drop(holder);
+        });
+        let opened = open_instance_lock(&path);
+        release.join().unwrap();
+        assert!(opened.is_ok(), "{:?}", opened.err());
+    }
 }
 
 /// Whether new claims on a job of `proof_system_id` from `submitter` for `program_id` are held right
@@ -1763,6 +2869,7 @@ fn claims_held_for(
         || (backend == Some("sp1") && !sp1_claimable())
         || backend.is_some_and(|b| divergence_blocks_claim(submitter, program_id, b))
         || slash_latch::hold_short().is_some()
+        || power_source::claim_hold().is_some()
 }
 
 /// Whether the deployment itself last passed `verify_deployment` (this chain's live stack, wired to
@@ -2054,53 +3161,76 @@ where
 }
 
 /// Cap how many Open candidates any single `caller` (the submitter address) may occupy, dropping
-/// that caller's LOWEST-`current_price` jobs beyond `per_caller`. The global cap alone ranks purely
+/// that caller's lowest-ranked jobs ([`open_rank`]) beyond `per_caller`. The global cap alone ranked
 /// on `current_price = min_price`, which the SUBMITTER chooses — so one hostile address could flood
 /// `>= MAX_OPEN_JOBS` high-priced jobs it will never let us claim and, because the monitor is
 /// forward-only with no re-discovery, PERMANENTLY evict every other submitter's work. Bounding each
 /// caller's footprint first means one address can only ever displace its OWN entries. A no-op (one
 /// O(n) pass) when every caller is within cap; otherwise O(n log n) in the over-cap callers' jobs.
 fn enforce_per_caller_cap(v: &mut Vec<TrackedJob>, per_caller: usize) {
+    enforce_per_key_cap(v, per_caller, |j| j.info.caller);
+}
+
+/// Cap how many Open candidates one submitter's jobs of one program hold. Per (program,
+/// submitter): capped per program alone, one address's jobs of a program pushed out every other
+/// requester's jobs of it, and a busy program lost those past the cap until a restart.
+fn enforce_per_program_cap(v: &mut Vec<TrackedJob>, per_program: usize) {
+    enforce_per_key_cap(v, per_program, |j| (j.info.program_id, j.info.caller));
+}
+
+/// For each `key` holding more than `per_key` of `v`, drop all but its `per_key` best ([`open_key`]:
+/// a job that can be measured before one that cannot, then by price).
+fn enforce_per_key_cap<K: std::hash::Hash + Eq + Copy>(
+    v: &mut Vec<TrackedJob>,
+    per_key: usize,
+    key: impl Fn(&TrackedJob) -> K,
+) {
     use std::collections::{HashMap, HashSet};
-    let mut counts: HashMap<alloy::primitives::Address, usize> = HashMap::new();
+    let mut counts: HashMap<K, usize> = HashMap::new();
     for j in v.iter() {
-        *counts.entry(j.info.caller).or_insert(0) += 1;
+        *counts.entry(key(j)).or_insert(0) += 1;
     }
     // Cheap early-out: nobody is over the cap (the common case).
-    if counts.values().all(|&c| c <= per_caller) {
+    if counts.values().all(|&c| c <= per_key) {
         return;
     }
-    // For each over-cap caller, drop all but its `per_caller` highest-priced jobs.
-    let mut by_caller: HashMap<
-        alloy::primitives::Address,
-        Vec<(u128, usize, alloy::primitives::B256)>,
-    > = HashMap::new();
+    // (key, place in `v`, job) of each over-cap key's jobs.
+    type Ranked = ((u128, bool), usize, alloy::primitives::B256);
+    let mut by_key: HashMap<K, Vec<Ranked>> = HashMap::new();
     for (i, j) in v.iter().enumerate() {
-        by_caller
-            .entry(j.info.caller)
-            .or_default()
-            .push((j.current_price, i, j.info.job_id));
+        if counts[&key(j)] > per_key {
+            by_key
+                .entry(key(j))
+                .or_default()
+                .push((open_key(j), i, j.info.job_id));
+        }
     }
     let mut to_drop: HashSet<alloy::primitives::B256> = HashSet::new();
-    for (_caller, mut jobs) in by_caller {
-        if jobs.len() <= per_caller {
-            continue;
-        }
-        // Highest price first, and among equal prices the NEWEST (later in `v`) first: an old
-        // entry is likelier to be settled history than a live job. Everything past `per_caller`
-        // is dropped.
+    for (_key, mut jobs) in by_key {
+        // Best ranked first, and among equals the NEWEST (later in `v`) first: an old entry is
+        // likelier to be settled history than a live job. Everything past `per_key` is dropped.
         jobs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        for (_, _, jid) in jobs.into_iter().skip(per_caller) {
+        for (_, _, jid) in jobs.into_iter().skip(per_key) {
             to_drop.insert(jid);
         }
     }
     v.retain(|j| !to_drop.contains(&j.info.job_id));
 }
 
+/// The Open set's bounds, in the order they apply: each submitter's share, its share of one
+/// program, then the whole set, the lowest dropped ([`open_key`]).
+fn cap_open_set(v: &mut Vec<TrackedJob>) {
+    enforce_per_caller_cap(v, MAX_OPEN_JOBS_PER_CALLER);
+    enforce_per_program_cap(v, MAX_OPEN_JOBS_PER_PROGRAM);
+    retain_top_by_key(v, MAX_OPEN_JOBS, open_key);
+}
+
 /// Bound on the Open-candidate set (see the monitor ingest arm).
 const MAX_OPEN_JOBS: usize = 4096;
 /// Per-submitter share of [`MAX_OPEN_JOBS`].
 const MAX_OPEN_JOBS_PER_CALLER: usize = 512;
+/// Share of [`MAX_OPEN_JOBS`] one submitter's jobs of one program may hold.
+const MAX_OPEN_JOBS_PER_PROGRAM: usize = 512;
 /// Memory bound on the startup backfill's staged history (see [`admit_backfilled_jobs`]).
 const MAX_STAGED_BACKFILL: usize = 65_536;
 
@@ -2155,8 +3285,7 @@ async fn admit_backfilled_jobs(
                     admitted += 1;
                 }
             }
-            enforce_per_caller_cap(&mut s.open_jobs, MAX_OPEN_JOBS_PER_CALLER);
-            retain_top_by_key(&mut s.open_jobs, MAX_OPEN_JOBS, open_rank);
+            cap_open_set(&mut s.open_jobs);
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -2624,16 +3753,16 @@ fn fulfill_payload_over_cap(
 }
 
 /// `(programId, backend)` pairs whose on-chain `programId` cannot be satisfied by the ELF the submitter
-/// serves UNDER THAT BACKEND: the prover derived the verifying key / image id and it did not equal
-/// `programId`, so EVERY job for this program ON THIS BACKEND fails at PROVE — after the collateral-
-/// locking claim — and releases at a penalty. SP1 cannot detect this before claiming (deriving the vkey
-/// needs the minutes-long `setup`, far over the measure watchdog), so the binding is only proven on the
-/// prove path. Recording a mismatch here caps the loss to the jobs already claimed in the batch in flight
-/// when its first prove faults — ONE claim WAVE, not a release penalty per submitted job: once marked,
-/// the claim gate, the measure gate, the batch-claim task, and each per-job lifecycle task all skip every
-/// future job for it. Write-once per bad program, read once per candidate per tick — a process-wide static
-/// like the other brain-wide flags, bounded like the measured cache so a flood of distinct decoys cannot
-/// grow it.
+/// serves UNDER THAT BACKEND: the verifying key / image id derived from it does not equal
+/// `programId`, so EVERY job for this program ON THIS BACKEND would fail at PROVE — after the
+/// collateral-locking claim — and release at a penalty. Both backends learn it BEFORE a claim: the
+/// risc0 measure worker refuses to execute an ELF of another image id, and an SP1 ELF's key (the
+/// minutes-long `setup`, far over the measure watchdog) is derived once per ELF on a measure worker
+/// before its first job is measured or claimed (`sp1_bind`), which records a mismatch here. A prove
+/// worker's typed mismatch is recorded too. Once marked, the claim gate, the measure gate and each
+/// per-job lifecycle task all skip every future job for it. Write-once per bad program, read once per
+/// candidate per tick — a process-wide static like the other brain-wide flags, bounded like the
+/// measured cache so a flood of distinct decoys cannot grow it.
 ///
 /// KEYED BY BACKEND, not programId alone: `programId` and `proofSystemId` are INDEPENDENT, fully
 /// submitter-controlled fields (`resolve_backend` maps proofSystemId→backend with no binding to
@@ -2656,7 +3785,8 @@ fn vkey_mismatch_programs(
 }
 
 /// Record a `(programId, backend)` whose served ELF can never match its `programId` UNDER THAT BACKEND,
-/// learned from the TYPED prove-path worker error (`WorkerProofError::is_program_mismatch`) —
+/// learned from a measure worker's derivation of the ELF's key (`sp1_bind`) or from the TYPED
+/// prove-path worker error (`WorkerProofError::is_program_mismatch`) —
 /// authoritative and permanent, so the claim and measure gates skip/evict every future job for it. NOTE:
 /// a pre-fulfill eth_call revert must NOT be recorded here — a revert is a non-authoritative,
 /// non-deterministic signal (a reorg, a router pause, or a load-balanced RPC serving pre-claim state all
@@ -2692,6 +3822,205 @@ fn program_vkey_mismatched_for(
     proof_system_id: alloy::primitives::B256,
 ) -> bool {
     resolve_backend(proof_system_id).is_some_and(|b| program_vkey_mismatched(program_id, b))
+}
+
+/// Whether an unbound (NONE) job assigned to this prover may be claimed. A NONE job names its one
+/// prover, anyone can name any prover, and only the prover named can ever lock the job. While
+/// journal-bound jobs are claimed (`claim_predicate_jobs`, the default) such a job is one more job
+/// of the market, claimed on its merits. With them turned off the operator serves no stranger's
+/// work, so a job assigned to this prover is claimed only from a submitter the operator listed
+/// (`[chain] assigned_job_callers`, none by default): otherwise whoever names this prover would
+/// still have it measure, lock collateral for and prove their jobs, again after every reopen.
+fn assigned_job_admitted(
+    claim_predicate_jobs: bool,
+    assigned_job_callers: &[alloy::primitives::Address],
+    submitter: alloy::primitives::Address,
+) -> bool {
+    claim_predicate_jobs || assigned_job_callers.contains(&submitter)
+}
+
+/// What is said of a job `claim_predicate_jobs = false` holds back.
+const HELD_BY_CLAIM_PREDICATE_OFF: &str =
+    "not claimed while claim_predicate_jobs is off (journal-bound, or assigned by a submitter not \
+     in assigned_job_callers)";
+
+/// Whether a job names no program: a zero `programId`. No ELF is that program (an image id or a
+/// verifying-key hash is never zero), and the workers are handed no program id for one, so
+/// neither the measuring execute nor the prove would hold its ELF to the job. Such a job is not
+/// measured or claimed.
+fn names_no_program(program_id: alloy::primitives::B256) -> bool {
+    program_id == alloy::primitives::B256::ZERO
+}
+
+/// Whether a job's hash-verified descriptor names another program than its `JobSubmitted` event
+/// did (`event_program_id`, which everything before the claim is keyed by).
+fn descriptor_names_another_program(
+    descriptor: &zkminer_contracts::bindings::JobDescriptor,
+    event_program_id: alloy::primitives::B256,
+) -> bool {
+    descriptor.programId != event_program_id
+}
+
+/// What a measure worker makes of an ELF's program id, asked after a prove worker refused the ELF
+/// as not the job's program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeasureDerivation {
+    /// The id it derives.
+    Id(alloy::primitives::B256),
+    /// It refuses the bytes: not an ELF the backend derives an id for.
+    Refused,
+    /// No derivation to be had now.
+    Unavailable,
+}
+
+/// A prove worker's verdict that an ELF is not the job's program, checked against a measure
+/// worker's derivation of the same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MismatchCheck {
+    /// The measure worker derives another id too, or refuses the bytes: the program is marked.
+    Confirmed,
+    /// It derives the job's `programId`: the prove worker is wrong, and the program is not marked.
+    Contradicted,
+    /// No derivation was to be had: the lock is released on the prove worker's word as before,
+    /// and the program is not marked on it.
+    Unconfirmed,
+}
+
+fn prove_mismatch_check(
+    derived: MeasureDerivation,
+    program_id: alloy::primitives::B256,
+) -> MismatchCheck {
+    match derived {
+        MeasureDerivation::Id(id) if id == program_id => MismatchCheck::Contradicted,
+        MeasureDerivation::Id(_) | MeasureDerivation::Refused => MismatchCheck::Confirmed,
+        MeasureDerivation::Unavailable => MismatchCheck::Unconfirmed,
+    }
+}
+
+/// How long a risc0 measure worker is waited for to check a prove worker's mismatch verdict: the
+/// derivation is milliseconds, the workers may be measuring, and the lock is held meanwhile.
+const MISMATCH_CHECK_WAIT: Duration = Duration::from_secs(10);
+/// The most the whole check may take, a wait for a worker included.
+const MISMATCH_CHECK_BOUND: Duration = Duration::from_secs(15);
+
+/// How long the check of a prove worker's mismatch verdict may take on a lock whose cutoff is
+/// `lock_deadline`: [`MISMATCH_CHECK_BOUND`], and never past the point where the lock must be
+/// released (`deadline_proof_budget`), so the check takes nothing from the time kept for the
+/// release. With none left there is no check, and the lock is released as it was before.
+fn mismatch_check_bound(lock_deadline: u64) -> Duration {
+    deadline_proof_budget(lock_deadline)
+        .map_or(MISMATCH_CHECK_BOUND, |left| left.min(MISMATCH_CHECK_BOUND))
+}
+
+/// The program id a measure worker derives from `elf` under `backend`, for
+/// [`prove_mismatch_check`]. risc0: the image id, derived now on a risc0 measure worker. SP1: the
+/// verifying key as it was derived before the claim (`sp1_bind`); the minutes-long derivation is
+/// never started on a held lock. Never on a prove worker.
+async fn measure_workers_program_id(backend: &'static str, elf: &[u8]) -> MeasureDerivation {
+    use zkminer_prover_protocol::types as t;
+    let bytes = elf.to_vec();
+    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        let keccak = tokio::task::spawn_blocking(move || alloy::primitives::keccak256(&bytes))
+            .await
+            .ok();
+        return match keccak {
+            Some(k) => sp1_bind::known(k)
+                .await
+                .map_or(MeasureDerivation::Unavailable, MeasureDerivation::Id),
+            None => MeasureDerivation::Unavailable,
+        };
+    }
+    let Some(pool) = zkminer_prover::engine::worker_pool().filter(|p| {
+        backend == zkminer_prover_protocol::BACKEND_RISC0
+            && p.measure_worker_count(backend).is_some_and(|n| n > 0)
+    }) else {
+        return MeasureDerivation::Unavailable;
+    };
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + MISMATCH_CHECK_WAIT;
+        loop {
+            match pool.derive_program_id(backend, &bytes, Some(Duration::from_secs(10))) {
+                Ok(d) => return MeasureDerivation::Id(B256::from(d.program_id)),
+                Err(e) if e.downcast_ref::<t::ProgramIdRefused>().is_some() => {
+                    return MeasureDerivation::Refused
+                }
+                Err(e) => {
+                    let busy = e.downcast_ref::<t::MeasureSlotsBusy>().is_some()
+                        || e.downcast_ref::<t::HostMemoryShortage>()
+                            .is_some_and(|h| !h.attempted)
+                        || e.downcast_ref::<t::MeasureWorkerGone>().is_some();
+                    let retry = Duration::from_millis(250);
+                    if busy && std::time::Instant::now() + retry < deadline {
+                        std::thread::sleep(retry);
+                        continue;
+                    }
+                    tracing::warn!(
+                        "checking a prove worker's program mismatch: no {backend} measure worker \
+                         derived the ELF's id ({})",
+                        zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
+                    );
+                    return MeasureDerivation::Unavailable;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or(MeasureDerivation::Unavailable)
+}
+
+/// What the lifecycle does with an SP1 job right before its claim, from what this host derived of
+/// the verifying key of the ELF it would prove (`sp1_bind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sp1ClaimGate {
+    /// The key is the job's `programId`.
+    Claim,
+    /// It is this other key: the ELF is not the job's program, and no job of the program is claimed.
+    NotTheProgram(alloy::primitives::B256),
+    /// Not derived here (yet): the job waits. Never a claim.
+    Wait,
+}
+
+fn sp1_claim_gate(
+    vkey: Option<alloy::primitives::B256>,
+    program_id: alloy::primitives::B256,
+) -> Sp1ClaimGate {
+    match vkey {
+        Some(vkey) if vkey == program_id => Sp1ClaimGate::Claim,
+        Some(vkey) => Sp1ClaimGate::NotTheProgram(vkey),
+        None => Sp1ClaimGate::Wait,
+    }
+}
+
+/// Derive an SP1 ELF's verifying key in the background, for a measured job that reached its claim
+/// without one (the key was dropped from the bounded set since). Under the same budget as the
+/// measure path's derivation (`sp1_bind::bind`), and only while no job waits in the brain's line
+/// of set-ups; a key that is not the program's marks it.
+fn schedule_sp1_setup(
+    program_id: alloy::primitives::B256,
+    submitter: alloy::primitives::Address,
+    elf_keccak: alloy::primitives::B256,
+    elf: Vec<u8>,
+) {
+    tokio::spawn(async move {
+        let (aside, spent) = (sp1_bind::Asker::Aside, measure_share::Spent::default());
+        if let sp1_bind::Binding::Mismatch(vkey) = sp1_bind::bind(
+            program_id,
+            submitter,
+            elf_keccak,
+            Arc::new(elf),
+            aside,
+            &spent,
+        )
+        .await
+        {
+            tracing::warn!(
+                "SP1 program {}: the ELF its registry entry names has verifying key {vkey}, not \
+                 this program id — its jobs are not measured or claimed",
+                short_id(program_id)
+            );
+            mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);
+        }
+    });
 }
 
 /// Cooldown for a pre-fulfill eth_call sim-revert verdict. A revert is NOT an authoritative,
@@ -2805,6 +4134,11 @@ fn note_claim_retry_after(
 /// failures over fresh programs and addresses, or our own hardware failing) page and hold new claims
 /// for programs not already PROVEN by a successful fulfil in this process (and not marked since) — so
 /// the hold cannot be used to stop honest, established work.
+///
+/// The marks, the failures behind them and the hold's recent failures are kept in the slash latch's
+/// record (`slash_latch::BreakerRecord`), so a restart does not clear them; "proven" is not (a
+/// restart proves programs again). What the breaker does not bound — a program bought "proven" with
+/// one honest job, releases with no mark — the daily penalty budget does (`slash_latch`).
 const DIVERGENCE_WINDOW: Duration = Duration::from_secs(3600);
 const DIVERGENCE_HOLD_COUNT: usize = 3;
 const DIVERGENCE_MARK_MAX: Duration = Duration::from_secs(24 * 3600);
@@ -2910,12 +4244,429 @@ fn note_post_claim_divergence_for(
     );
     if distinct >= DIVERGENCE_HOLD_COUNT {
         tracing::error!(
-            "PAGE: {distinct} programs failed after a clean measurement within {}h — claiming only \
+            "PAGE: POST-CLAIM-FAILURES — {distinct} programs failed after a clean measurement within {}h \
+             — claiming only \
              programs already proven in this session (hostile guests, or our own GPUs failing). \
              This lifts by itself once fewer than {DIVERGENCE_HOLD_COUNT} programs have failed in \
-             the last {}h; a restart also clears it",
+             the last {}h (a restart keeps it; `zkminer resume-claims` clears it)",
             DIVERGENCE_WINDOW.as_secs() / 3600,
             DIVERGENCE_WINDOW.as_secs() / 3600,
+        );
+    }
+    let record = divergence_record(st, std::time::Instant::now(), unix_now_secs());
+    drop(g);
+    slash_latch::save_breaker(record);
+}
+
+/// The job journal this run loaded was written on another machine (`JobJournal::written_elsewhere`):
+/// a copy of the home, whose locks it does not record are another miner's.
+pub(crate) static JOURNAL_FROM_ELSEWHERE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Why recovery must not take up a lock of this key that the journal does not record (`None`: take
+/// it up, as a lock the journal lost: a snapshot of this machine restored, a cleared journal).
+/// `after_start`: its claim is newer than this run, which writes an entry before each claim it sends;
+/// `claimed_here`: this run sent it (a replica behind its release); `journal_elsewhere`: the journal
+/// came from another machine; `second_sender`: another miner was seen on this key; `adopting`: the
+/// operator started with `--adopt` (no other miner uses the key).
+fn unrecorded_lock_refusal(
+    after_start: bool,
+    claimed_here: bool,
+    journal_elsewhere: bool,
+    second_sender: bool,
+    adopting: bool,
+) -> Option<&'static str> {
+    if claimed_here {
+        None
+    } else if after_start {
+        // Even under `--adopt`: this run sent every claim it made after its start.
+        Some("it was claimed while this miner ran, by a claim it did not send")
+    } else if adopting {
+        None
+    } else if second_sender {
+        Some("another miner was already seen using this key")
+    } else if journal_elsewhere {
+        Some(
+            "this home's job journal was written on another machine (a copy of the home: a cloned \
+             virtual machine or disk, or a home copied from another PC), whose miner holds the locks \
+             it does not record",
+        )
+    } else {
+        None
+    }
+}
+
+/// Locks recovery found and did not take up ([`unrecorded_lock_refusal`]): paged once each.
+static REFUSED_UNRECORDED: std::sync::Mutex<Option<std::collections::HashSet<B256>>> =
+    std::sync::Mutex::new(None);
+
+/// A lock of this key that the journal does not record is not taken up (`why`): neither proven nor
+/// released here, for it may be another miner's live lock. Paged as SECOND-SENDER once per lock; the
+/// slash latch then holds new claims until `resume-claims`.
+fn refuse_unrecorded_lock(job_id: B256, why: &str, cutoff: u64) {
+    {
+        let mut g = REFUSED_UNRECORDED.lock().unwrap_or_else(|p| p.into_inner());
+        let set = g.get_or_insert_with(Default::default);
+        if set.len() >= MEASURED_CYCLES_CAP || !set.insert(job_id) {
+            return;
+        }
+    }
+    slash_latch::note_second_sender(format!(
+        "lock {} of this key is not in this home's job journal and {why}: it is not proven or \
+         released here. Two miners on one key release and prove each other's locks: stop the other \
+         one. If no other miner uses this key (the home was moved or restored from a backup), \
+         restart with `zkminer run --adopt` before its cutoff ({}) or it is slashed, then `{}`",
+        short_id(job_id),
+        if cutoff == 0 {
+            "not read".to_string()
+        } else {
+            zkminer_chain::exit::fmt_unix(cutoff)
+        },
+        slash_latch::RESUME_COMMAND,
+    ));
+}
+
+/// Whether `job_id` is among the entries of a journal from another machine, set aside at the start
+/// (`JobJournal::held_for_copy`).
+fn held_for_copy(journal: &SharedJournal, job_id: B256) -> bool {
+    journal
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .held_for_copy
+        .contains_key(&job_id)
+}
+
+/// After a recovery pass whose scan is `scan`: once the whole lookback window has been read, an
+/// `--adopt` start has adopted what it found (detection is on again for the rest of the run), and a
+/// journal from another machine whose set-aside entries cover every lock of this key that was
+/// found (none refused, no second miner seen) is this machine's: its entries are taken back and
+/// driven, and claims resume. One that does not stays set aside, and claims stay held.
+fn after_recovery_pass(journal: &SharedJournal, scan: Option<&RecoveryScan>) {
+    RECOVERY_PASSED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if !scan.is_some_and(RecoveryScan::window_read) {
+        return;
+    }
+    crate::journal::adopt_done();
+    if !JOURNAL_FROM_ELSEWHERE.load(std::sync::atomic::Ordering::SeqCst)
+        || slash_latch::second_sender_seen()
+        || REFUSED_UNRECORDED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|r| !r.is_empty())
+    {
+        return;
+    }
+    let n = {
+        let mut j = journal.lock().unwrap_or_else(|p| p.into_inner());
+        let n = j.take_back_copy();
+        j.machine = machine::this_machine();
+        save_journal_or_warn(&j);
+        n
+    };
+    JOURNAL_FROM_ELSEWHERE.store(false, std::sync::atomic::Ordering::SeqCst);
+    slash_latch::set_copy_hold(false);
+    tracing::warn!(
+        "the job journal from another machine records every lock of this key found on chain and no \
+         other miner was seen: it is this machine's now; its {n} lock(s) are driven and claiming \
+         resumes"
+    );
+    request_recovery();
+}
+
+/// How often [`ReleasePointWatch`] reads the chain's clock.
+const RELEASE_POINT_POLL: Duration = Duration::from_secs(5);
+
+/// One proof attempt's `abort_at` held to the chain's clock as well: `abort_at` is an `Instant`,
+/// which stands still while a virtual machine is paused or saved (Hyper-V documents it), so a proof
+/// resumed after that runs on past the job's release point, to a slash instead of a release. This
+/// sets [`Self::passed`] (read by the dispatcher's watchdog, `ReleasePointScope`) once the LOWER
+/// chain-time estimate is past the same point: both the wall clock and the chain's headers must say
+/// so, so a wall clock stepped forward alone cuts nothing. Ends with the attempt (drop).
+struct ReleasePointWatch {
+    passed: Arc<std::sync::atomic::AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ReleasePointWatch {
+    fn start(abort_at: Option<std::time::Instant>, job_id: B256) -> Self {
+        let passed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = abort_at.map(|at| {
+            let point = release_point_on_chain(
+                zkminer_chain::client::chain_now(),
+                at.saturating_duration_since(std::time::Instant::now()),
+            );
+            let passed = passed.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(RELEASE_POINT_POLL).await;
+                    if zkminer_chain::client::chain_now_floor() >= point {
+                        tracing::warn!(
+                            "job {}: the chain's clock is past this proof's release point though \
+                             this machine's monotonic clock is not (was it paused or saved?): \
+                             stopping the proof while the lock can still be released",
+                            short_id(job_id)
+                        );
+                        passed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                }
+            })
+        });
+        Self { passed, task }
+    }
+}
+
+impl Drop for ReleasePointWatch {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
+
+/// The chain time (unix seconds) an attempt started at `chain_now` with `left` before its
+/// `abort_at` must stop at.
+fn release_point_on_chain(chain_now: u64, left: Duration) -> u64 {
+    chain_now.saturating_add(left.as_secs())
+}
+
+/// A measurement's in-flight marker in [`MeasuringJobs`], removed when it drops (the task ended,
+/// returned or panicked).
+struct MeasuringMark {
+    map: MeasuringJobs,
+    dh: B256,
+}
+
+impl Drop for MeasuringMark {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.map.lock() {
+            m.remove(&self.dh);
+        }
+    }
+}
+
+/// The jobs of `journal` whose proof is still ahead: an entry not yet at its fulfil.
+fn proofs_ahead(journal: &crate::journal::JobJournal) -> std::collections::HashSet<B256> {
+    journal
+        .entries
+        .iter()
+        .filter(|(_, e)| e.state != crate::journal::JournalState::Fulfilling)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// How often [`held_locks_proven`] looks at the journal.
+const HELD_PROVEN_POLL: Duration = Duration::from_secs(5);
+
+/// A recovery pass of this run has ended: the locks it found to drive have their lifecycles.
+static RECOVERY_PASSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The longest [`held_locks_proven`] waits: the start-up benchmark is not put off for good.
+const HELD_PROVEN_MAX: Duration = Duration::from_secs(3600);
+
+/// Resolves once no lock the journal holds now has a proof in flight: after the first recovery
+/// pass (which spawns their lifecycles), when none of them has a live lifecycle short of its fulfil,
+/// or after [`HELD_PROVEN_MAX`]. A kept lock that nothing proves (its cards switched off, kept for
+/// recovery) holds nothing back. The start-up benchmark waits for it. `None` when no lock is held.
+/// Never resolves during a stop.
+fn held_locks_proven(
+    journal: &SharedJournal,
+) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+    let held = proofs_ahead(&journal.lock().unwrap_or_else(|p| p.into_inner()));
+    if held.is_empty() {
+        return None;
+    }
+    let journal = journal.clone();
+    Some(Box::pin(async move {
+        let started = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(HELD_PROVEN_POLL).await;
+            if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if started.elapsed() >= HELD_PROVEN_MAX {
+                return;
+            }
+            if !RECOVERY_PASSED.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
+            let ahead = proofs_ahead(&journal.lock().unwrap_or_else(|p| p.into_inner()));
+            if !held
+                .iter()
+                .any(|id| ahead.contains(id) && supervise::lifecycle_alive(*id))
+            {
+                return;
+            }
+        }
+    }))
+}
+
+/// Unix seconds now (0 before 1970).
+fn unix_now_secs() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+/// The backend name `name` as the breaker keys it, if it is one.
+fn breaker_backend(name: &str) -> Option<&'static str> {
+    ["risc0", "sp1", "openvm"].into_iter().find(|b| *b == name)
+}
+
+/// The breaker's state as kept across restarts, at `now` (`now_unix` on the wall clock): marks still
+/// in force, failures still inside their windows, the newest [`slash_latch::BREAKER_KEPT`] of each.
+fn divergence_record(
+    st: &DivergenceState,
+    now: std::time::Instant,
+    now_unix: u64,
+) -> slash_latch::BreakerRecord {
+    use slash_latch::{BreakerRecord, Failure, ProgramMark, SubmitterMark, BREAKER_KEPT};
+    let ahead =
+        |t: std::time::Instant| now_unix.saturating_add(t.saturating_duration_since(now).as_secs());
+    let ago =
+        |t: std::time::Instant| now_unix.saturating_sub(now.saturating_duration_since(t).as_secs());
+    let newest = |mut v: Vec<(u64, usize)>| {
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.truncate(BREAKER_KEPT);
+        v
+    };
+    let programs: Vec<_> = st.programs.iter().filter(|(_, e)| e.1 > now).collect();
+    let keep = newest(
+        programs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, e))| (ahead(e.1), i))
+            .collect(),
+    );
+    let programs = keep
+        .into_iter()
+        .map(|(until, i)| {
+            let ((program, backend), (strikes, _)) = programs[i];
+            ProgramMark {
+                program: *program,
+                backend: backend.to_string(),
+                strikes: *strikes,
+                until,
+            }
+        })
+        .collect();
+    let submitters: Vec<_> = st.submitters.iter().filter(|(_, e)| e.1 > now).collect();
+    let keep = newest(
+        submitters
+            .iter()
+            .enumerate()
+            .map(|(i, (_, e))| (ahead(e.1), i))
+            .collect(),
+    );
+    let submitters = keep
+        .into_iter()
+        .map(|(until, i)| {
+            let (submitter, (strikes, _)) = submitters[i];
+            SubmitterMark {
+                submitter: *submitter,
+                strikes: *strikes,
+                until,
+            }
+        })
+        .collect();
+    let mut failers: Vec<Failure> = st
+        .failers
+        .iter()
+        .flat_map(|((program, backend), list)| {
+            list.iter()
+                .filter(|(t, _)| now.saturating_duration_since(*t) < DIVERGENCE_MARK_MAX)
+                .map(move |(t, a)| Failure {
+                    program: *program,
+                    backend: backend.to_string(),
+                    submitter: *a,
+                    at: ago(*t),
+                })
+        })
+        .collect();
+    failers.sort_unstable_by_key(|f| std::cmp::Reverse(f.at));
+    failers.truncate(BREAKER_KEPT);
+    let mut recent: Vec<Failure> = st
+        .recent
+        .iter()
+        .filter(|(t, _)| now.saturating_duration_since(*t) < DIVERGENCE_WINDOW)
+        .map(|(t, p)| Failure {
+            program: *p,
+            backend: String::new(),
+            submitter: alloy::primitives::Address::ZERO,
+            at: ago(*t),
+        })
+        .collect();
+    recent.sort_unstable_by_key(|f| std::cmp::Reverse(f.at));
+    recent.truncate(BREAKER_KEPT);
+    BreakerRecord {
+        programs,
+        submitters,
+        failers,
+        recent,
+        unknown: Default::default(),
+    }
+}
+
+/// The breaker's state from its kept `record`, at `now` (`now_unix` on the wall clock). A mark is
+/// never longer than [`DIVERGENCE_MARK_MAX`] from now, whatever the wall clock did; a failure stamped
+/// ahead of the clock counts as now.
+fn divergence_from_record(
+    record: &slash_latch::BreakerRecord,
+    now: std::time::Instant,
+    now_unix: u64,
+) -> DivergenceState {
+    let until = |u: u64| {
+        u.checked_sub(now_unix)
+            .filter(|left| *left > 0)
+            .map(|left| now + Duration::from_secs(left).min(DIVERGENCE_MARK_MAX))
+    };
+    let at = |a: u64| now.checked_sub(Duration::from_secs(now_unix.saturating_sub(a)));
+    let mut st = DivergenceState::default();
+    for m in &record.programs {
+        if let (Some(b), Some(t)) = (breaker_backend(&m.backend), until(m.until)) {
+            st.programs.insert((m.program, b), (m.strikes, t));
+        }
+    }
+    for m in &record.submitters {
+        if let Some(t) = until(m.until) {
+            st.submitters.insert(m.submitter, (m.strikes, t));
+        }
+    }
+    let mut failers = record.failers.clone();
+    failers.sort_unstable_by_key(|f| f.at);
+    for f in &failers {
+        if let (Some(b), Some(t)) = (breaker_backend(&f.backend), at(f.at)) {
+            if now.saturating_duration_since(t) < DIVERGENCE_MARK_MAX {
+                st.failers
+                    .entry((f.program, b))
+                    .or_default()
+                    .push((t, f.submitter));
+            }
+        }
+    }
+    let mut recent = record.recent.clone();
+    recent.sort_unstable_by_key(|f| f.at);
+    for f in &recent {
+        if let Some(t) = at(f.at) {
+            if now.saturating_duration_since(t) < DIVERGENCE_WINDOW {
+                st.recent.push_back((t, f.program));
+            }
+        }
+    }
+    st
+}
+
+/// Take up the breaker's kept marks at the start of a run (after `slash_latch::init`).
+fn restore_divergence() {
+    let Some(record) = slash_latch::breaker_record() else {
+        return;
+    };
+    let st = divergence_from_record(&record, std::time::Instant::now(), unix_now_secs());
+    let (programs, submitters) = (st.programs.len(), st.submitters.len());
+    *DIVERGENCE.lock().unwrap_or_else(|p| p.into_inner()) = Some(st);
+    if programs + submitters > 0 {
+        tracing::warn!(
+            "post-claim failures of earlier runs still hold {programs} program(s) and \
+             {submitters} submitter(s) (each until its mark expires)"
         );
     }
 }
@@ -2938,6 +4689,10 @@ fn divergence_blocks_claim(
     backend: &'static str,
 ) -> bool {
     let mut g = DIVERGENCE.lock().unwrap_or_else(|p| p.into_inner());
+    // `zkminer resume-claims` cleared the holds: this run forgets them too.
+    if slash_latch::take_breaker_cleared() {
+        *g = None;
+    }
     let Some(st) = g.as_mut() else {
         return false;
     };
@@ -2951,10 +4706,13 @@ fn divergence_blocks_claim(
     st.distinct_recent() >= DIVERGENCE_HOLD_COUNT && !st.proven.contains(&key)
 }
 
-/// FULL/FIELDS-bound jobs seen while bound-job claiming is off. A property of the job's immutable
-/// descriptor, cached by jobId after its ONE descriptor fetch: the candidate loop then skips the job
-/// before the price-ordered measure budget, so a pile of high-priced bound decoys cannot starve an
-/// honest job's measurement. Consulted with the live setting (fixed for a run today: the config's).
+/// Jobs seen while bound-job claiming is off that it holds back: FULL/FIELDS-bound ones, and NONE
+/// ones assigned to this prover by a submitter the operator did not list (see
+/// [`assigned_job_admitted`]). A property of the job's immutable descriptor and submitter, cached
+/// by jobId after its ONE descriptor fetch: the candidate loop then skips the job
+/// before the price-ordered measure budget, so a pile of high-priced decoys of either kind cannot
+/// starve an honest job's measurement. Consulted with the live setting (fixed for a run today: the
+/// config's).
 static BOUND_JOBS: std::sync::Mutex<
     Option<(
         std::collections::HashSet<B256>,
@@ -3126,7 +4884,8 @@ static PAGES: std::sync::Mutex<std::collections::VecDeque<(i64, String)>> =
 
 /// Queue a PAGE line for the dashboard's log and banner.
 pub(crate) fn note_page(msg: String) {
-    let at = chrono::Utc::now().timestamp();
+    // As `pages.log` stamps it: after the acknowledgement, whatever the clock says.
+    let at = crate::logging::page_time(&crate::logging::logs_dir(), chrono::Utc::now().timestamp());
     let mut q = PAGES.lock().unwrap_or_else(|p| p.into_inner());
     if q.len() >= 64 {
         q.pop_front();
@@ -3170,14 +4929,141 @@ fn cut_candidates<T: Copy>(candidates: &mut Vec<T>, rotation: &mut usize) {
 /// The Open-set ranking key: a job settled as bound (FULL/FIELDS while bound-job claiming is off, by
 /// its one descriptor fetch), or one set aside on a verdict that lasts (assigned elsewhere, too slow
 /// to prove), ranks LAST, so a pile of high-priced decoys like these can never push a claimable job
-/// out of the capped Open set. A job merely backing off a temporary refusal keeps its price: it is
-/// the one just put back, and eviction from the Open set is for good.
+/// out of the capped Open set. So does a job that cannot be measured now ([`open_unmeasurable`]:
+/// its program has no ELF source, or no registry `elf_hash` yet), which the candidate loop skips at
+/// no cost and at full price: jobs naming a program nobody registered, priced above honest work,
+/// held every lower-priced job out of the set for as long as their submitter left them Open. A job
+/// merely backing off a temporary refusal keeps its price: it is the one just put back, and
+/// eviction from the Open set is for good.
 fn open_rank(j: &TrackedJob) -> u128 {
-    if job_is_bound(j.info.job_id) || job_set_aside(j.info.job_id) {
+    if job_is_bound(j.info.job_id) || job_set_aside(j.info.job_id) || open_unmeasurable(j) {
         0
     } else {
         j.current_price
     }
+}
+
+/// The key the Open set is bounded by: [`open_rank`], and between jobs of one rank, a job of a
+/// program whose ELF this miner has fetched first. Price decides between jobs that can be measured:
+/// ranked above every price, a few fetched programs' cheapest jobs pushed out every new program's,
+/// at any price.
+fn open_key(j: &TrackedJob) -> (u128, bool) {
+    (open_rank(j), program_has_known_source(j.info.program_id))
+}
+
+/// Whether nothing of `j` can be measured now, so it cannot be claimed: its program's registry
+/// entry lists no ELF source, or (SP1) names no `elf_hash` yet ([`open_rank`]). Not a source that
+/// is only backing off (a storage outage, the download allowance): that heals when it answers,
+/// and ranked last and aged out, a program's jobs were dropped for an outage of a few hours.
+fn open_unmeasurable(j: &TrackedJob) -> bool {
+    program_lists_no_source(j.info.program_id) || sp1_elf_hash_missing_recently(j.info.program_id)
+}
+
+/// Programs whose registry entry was read and lists no ELF source (not registered, or no URIs),
+/// and when it was last read so ([`open_unmeasurable`]). A fetch that succeeds clears it.
+static NO_SOURCE_LISTED: std::sync::Mutex<
+    Option<std::collections::HashMap<B256, std::time::Instant>>,
+> = std::sync::Mutex::new(None);
+
+/// How long a registry read that listed no source stands: past the no-source mark's own lifetime,
+/// after which the next measure attempt reads the registry again.
+const NO_SOURCE_LISTED_TTL: Duration = Duration::from_secs(2 * 600);
+
+fn note_program_lists_no_source(program_id: B256) {
+    let mut g = NO_SOURCE_LISTED.lock().unwrap_or_else(|p| p.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    bounded_insert(
+        m,
+        program_id,
+        std::time::Instant::now(),
+        MEASURED_CYCLES_CAP,
+    );
+}
+
+fn program_lists_no_source(program_id: B256) -> bool {
+    NO_SOURCE_LISTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&program_id))
+        .is_some_and(|at| at.elapsed() < NO_SOURCE_LISTED_TTL)
+}
+
+/// Programs whose ELF this run fetched (`note_registry_fetch_ok`): ones it can measure, unless its
+/// source has gone since ([`open_key`]). Bounded like the brain maps.
+static PROGRAMS_WITH_SOURCE: std::sync::Mutex<Option<std::collections::HashMap<B256, ()>>> =
+    std::sync::Mutex::new(None);
+
+fn note_program_has_source(program_id: B256) {
+    if let Some(m) = NO_SOURCE_LISTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()
+    {
+        m.remove(&program_id);
+    }
+    let mut g = PROGRAMS_WITH_SOURCE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    bounded_insert(
+        g.get_or_insert_with(Default::default),
+        program_id,
+        (),
+        MEASURED_CYCLES_CAP,
+    );
+}
+
+fn program_has_known_source(program_id: B256) -> bool {
+    PROGRAMS_WITH_SOURCE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&program_id))
+}
+
+/// How long a job may stay in the Open set while nothing of it can be measured
+/// ([`open_unmeasurable`]) before it is dropped: an honest requester registers its program, or gives
+/// it a source, well within it; a decoy that keeps failing ages out instead of staying listed for
+/// good. A spell ends when the job has been measurable for [`OPEN_UNMEASURABLE_RESET`].
+const OPEN_UNMEASURABLE_AGE_OUT: Duration = Duration::from_secs(6 * 3600);
+/// See [`OPEN_UNMEASURABLE_AGE_OUT`]: longer than the marks' own lifetime (`NO_ELF_SOURCE_TTL`,
+/// after which the next measure attempt reads the registry again), so a program read again and
+/// found still without a source carries on its spell.
+const OPEN_UNMEASURABLE_RESET: Duration = Duration::from_secs(30 * 60);
+
+/// The spells in which Open jobs could not be measured: when each began, and when it was last seen.
+static OPEN_UNMEASURABLE_SINCE: std::sync::Mutex<
+    Option<std::collections::HashMap<B256, (std::time::Instant, std::time::Instant)>>,
+> = std::sync::Mutex::new(None);
+
+/// The Open jobs to drop now: those that have not been measurable for
+/// [`OPEN_UNMEASURABLE_AGE_OUT`], by the pass at `now` over `open` (whether each job can be measured
+/// now). What is remembered is kept to the jobs in `open`.
+fn open_jobs_aged_out(open: &[(B256, bool)], now: std::time::Instant) -> Vec<B256> {
+    let mut g = OPEN_UNMEASURABLE_SINCE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spells = g.get_or_insert_with(Default::default);
+    let listed: std::collections::HashSet<B256> = open.iter().map(|(id, _)| *id).collect();
+    spells.retain(|id, _| listed.contains(id));
+    let mut aged = Vec::new();
+    for &(id, unmeasurable) in open {
+        if !unmeasurable {
+            continue;
+        }
+        let spell = spells.entry(id).or_insert((now, now));
+        if now.saturating_duration_since(spell.1) >= OPEN_UNMEASURABLE_RESET {
+            *spell = (now, now);
+        }
+        spell.1 = now;
+        if now.saturating_duration_since(spell.0) >= OPEN_UNMEASURABLE_AGE_OUT {
+            aged.push(id);
+        }
+    }
+    for id in &aged {
+        spells.remove(id);
+    }
+    aged
 }
 
 /// A job's tag for the dispatcher's memory line (`with_job_tag`): the first 8 bytes of its id.
@@ -3198,6 +5084,11 @@ fn lock_end(
     us: alloy::primitives::Address,
 ) -> Option<zkminer_tui::state::MinerJobStatus> {
     use zkminer_tui::state::MinerJobStatus;
+    // An entry this run took over from another address (`--forget-foreign-locks`) was never this
+    // prover's lock: how it ended is not its history, and not a slash of its stake.
+    if crate::journal::taken_over(job_id) {
+        return None;
+    }
     let j = journal.lock().unwrap_or_else(|p| p.into_inner());
     let e = j.entries.get(&job_id)?;
     let held = e.state != crate::journal::JournalState::Claiming;
@@ -3212,9 +5103,15 @@ fn lock_end(
         Some(MinerJobStatus::EndedPastDeadline)
     } else if held {
         // A release of ours that this process sent noted its penalty before the send; one it did
-        // not (an earlier run's) is not known here.
+        // not (an earlier run's) is not known here. One this process sent counts toward the daily
+        // penalty budget (once: one already counted is not counted again); a lock gone with no
+        // release of ours sent may be another party's grace release, which costs nothing.
+        let noted = slash_latch::noted_release_penalty(job_id);
+        if noted.is_some() {
+            slash_latch::note_release_found(job_id, noted);
+        }
         Some(MinerJobStatus::Released {
-            penalty: slash_latch::noted_release_penalty(job_id).unwrap_or(0),
+            penalty: noted.unwrap_or(0),
         })
     } else {
         None
@@ -3310,8 +5207,10 @@ async fn record_lock_ends(
 /// lock on record). Asleep it proves nothing, and its locks run past their deadlines to a slash.
 ///
 /// - Windows: the request belongs to the thread that makes it (`SetThreadExecutionState`), so a
-///   thread of its own makes it and keeps it. The display may still turn off, and a sleep asked for
-///   (the power button, the Start menu) still happens.
+///   thread of its own makes it and keeps it ([`AwakeCtl`]). Woken by every change, it acts at once,
+///   and a claim waits for it before its transaction is sent ([`AwakeForClaim`]); a request Windows
+///   refuses is logged once at WARN and asked for again every 5 s while it is wanted. The display may
+///   still turn off, and a sleep asked for (the power button, the Start menu) still happens.
 /// - macOS: `/usr/bin/caffeinate -i -w <this pid>` runs while it holds (an idle-sleep assertion, as
 ///   `pmset -g assertions` lists it), and is ended when it holds nothing. `-w` ends it with this
 ///   process however this one ends (a crash, SIGKILL), so the assertion never outlives the miner.
@@ -3321,47 +5220,8 @@ async fn record_lock_ends(
 fn keep_awake(holding: bool) {
     #[cfg(windows)]
     {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static HOLDING: AtomicBool = AtomicBool::new(false);
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        HOLDING.store(holding, Ordering::Relaxed);
-        STARTED.call_once(|| {
-            let spawned = std::thread::Builder::new()
-                .name("keep-awake".into())
-                .spawn(|| {
-                    extern "system" {
-                        fn SetThreadExecutionState(flags: u32) -> u32;
-                    }
-                    const ES_CONTINUOUS: u32 = 0x8000_0000;
-                    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-                    let mut asked = false;
-                    loop {
-                        let want = HOLDING.load(Ordering::Relaxed);
-                        if want != asked {
-                            let flags = if want {
-                                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-                            } else {
-                                ES_CONTINUOUS
-                            };
-                            // SAFETY: takes a flag word only; no pointers, no ownership.
-                            unsafe { SetThreadExecutionState(flags) };
-                            tracing::debug!(
-                                "{}",
-                                if want {
-                                    "holding collateral: keeping Windows from sleeping"
-                                } else {
-                                    "no collateral held: Windows may sleep again"
-                                }
-                            );
-                            asked = want;
-                        }
-                        std::thread::sleep(Duration::from_secs(5));
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!("could not keep Windows awake while holding collateral: {e}");
-            }
-        });
+        AWAKE.set_holding(holding);
+        start_awake_thread();
     }
     #[cfg(target_os = "macos")]
     {
@@ -3423,6 +5283,525 @@ fn keep_awake(holding: bool) {
     let _ = holding;
 }
 
+/// `SetThreadExecutionState`'s flags: a continuous request for the system (not the display), or
+/// none (`ES_CONTINUOUS` alone withdraws it).
+#[cfg(any(windows, test))]
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+#[cfg(any(windows, test))]
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+/// The flags that ask for `want`.
+#[cfg(any(windows, test))]
+fn awake_flags(want: bool) -> u32 {
+    if want {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    }
+}
+
+/// After a `SetThreadExecutionState` call that returned `ret` (0: refused): whether the request is
+/// in place, and whether to say so at WARN, once per run of refusals (`warned`, re-armed by a call
+/// that succeeds).
+#[cfg(any(windows, test))]
+fn awake_outcome(ret: u32, warned: &mut bool) -> (bool, bool) {
+    if ret != 0 {
+        *warned = false;
+        return (true, false);
+    }
+    let warn = !*warned;
+    *warned = true;
+    (false, warn)
+}
+
+/// While the request is wanted it is made again this often: a sleep someone asks for may end it
+/// (Windows ends power requests at a sleep entered by the user), and nothing else renews it.
+#[cfg(any(windows, test))]
+const AWAKE_REASSERT_EVERY: Duration = Duration::from_secs(60);
+
+/// More `Instant` time than awake time by this much between two looks of the keep-awake thread (a
+/// few seconds apart) means the machine slept in between: the request is made again at once.
+#[cfg(windows)]
+const AWAKE_RESUME_GAP: Duration = Duration::from_secs(10);
+
+/// What the keep-awake thread asks Windows for on one look, if anything: `Some(true)` makes the
+/// request, `Some(false)` withdraws it. `in_place`: the request stands as far as the thread knows;
+/// `since`: since it was last made; `slept`: the machine slept since the last look; `every`:
+/// [`AWAKE_REASSERT_EVERY`]. A standing request is a held state, made again every `every` and right
+/// after a sleep, never a one-off call.
+#[cfg(any(windows, test))]
+fn awake_step(
+    want: bool,
+    in_place: bool,
+    since: Duration,
+    slept: bool,
+    every: Duration,
+) -> Option<bool> {
+    match (want, in_place) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (true, true) if slept || since >= every => Some(true),
+        _ => None,
+    }
+}
+
+/// How long a claim waits for the keep-awake thread to have acted before its transaction is sent:
+/// the thread is woken at once and its call takes microseconds; a thread that cannot keep up does
+/// not hold the claim longer than this.
+#[cfg(windows)]
+const CLAIM_AWAKE_WAIT: Duration = Duration::from_secs(1);
+
+/// What the keep-awake thread is asked for ([`keep_awake`]'s last word, and the claims on their way
+/// to the chain), and how far it has got. `asked` counts the changes, `seen` the last one the thread
+/// acted on.
+#[cfg(any(windows, test))]
+struct AwakeState {
+    holding: bool,
+    claims: usize,
+    asked: u64,
+    seen: u64,
+}
+
+/// Windows: the keep-awake thread's controls (see [`keep_awake`]). Generic over the system call so
+/// a test can run the thread's loop against a fake one.
+#[cfg(any(windows, test))]
+struct AwakeCtl {
+    state: Mutex<AwakeState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(any(windows, test))]
+impl AwakeCtl {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(AwakeState {
+                holding: false,
+                claims: 0,
+                asked: 0,
+                seen: 0,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, AwakeState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// [`keep_awake`]'s word: the thread is woken only when it changes.
+    fn set_holding(&self, holding: bool) {
+        let mut s = self.lock();
+        if s.holding != holding {
+            s.holding = holding;
+            s.asked += 1;
+            self.changed.notify_all();
+        }
+    }
+
+    /// A claim is about to be sent: awake from now on whatever the brain's last count said, and
+    /// once the thread has acted on it (up to `wait`). Whether it acted in time.
+    fn claim_started(&self, wait: Duration) -> bool {
+        let mut s = self.lock();
+        s.claims += 1;
+        s.asked += 1;
+        let asked = s.asked;
+        self.changed.notify_all();
+        let (s, _) = self
+            .changed
+            .wait_timeout_while(s, wait, |s| s.seen < asked)
+            .unwrap_or_else(|p| p.into_inner());
+        s.seen >= asked
+    }
+
+    /// The claim's send is over: its lock (if it took) is on record, which the brain's count keeps.
+    fn claim_ended(&self) {
+        let mut s = self.lock();
+        s.claims = s.claims.saturating_sub(1);
+        s.asked += 1;
+        self.changed.notify_all();
+    }
+
+    /// The thread's loop, with `call` for `SetThreadExecutionState`: acts on each change at once;
+    /// looks at least every `retry`, asking again for a refused request while it is wanted; makes a
+    /// standing request again every `every`, and at once after the machine slept (`slept`: since the
+    /// last look), as [`awake_step`] decides; until `stop`.
+    fn run(
+        &self,
+        mut call: impl FnMut(u32) -> u32,
+        retry: Duration,
+        every: Duration,
+        mut slept: impl FnMut() -> bool,
+        stop: impl Fn() -> bool,
+    ) {
+        let mut in_place = false;
+        let mut warned = false;
+        let mut made_at = std::time::Instant::now();
+        let mut s = self.lock();
+        while !stop() {
+            let want = s.holding || s.claims > 0;
+            let asked = s.asked;
+            let woke = slept();
+            #[cfg(windows)]
+            if woke && want {
+                page_slept_while_holding();
+            }
+            if let Some(ask) = awake_step(want, in_place, made_at.elapsed(), woke, every) {
+                let (done, warn) = awake_outcome(call(awake_flags(ask)), &mut warned);
+                if done {
+                    if ask != in_place {
+                        tracing::debug!(
+                            "{}",
+                            if ask {
+                                "holding collateral: keeping Windows from sleeping"
+                            } else {
+                                "no collateral held: Windows may sleep again"
+                            }
+                        );
+                    } else if woke {
+                        tracing::info!(
+                            "the machine slept while this miner held collateral: asked Windows \
+                             again to keep it awake"
+                        );
+                    }
+                    in_place = ask;
+                    made_at = std::time::Instant::now();
+                } else {
+                    // Refused: what stands is not known, so a wanted request is made again at the
+                    // next look.
+                    if ask {
+                        in_place = false;
+                    }
+                    if warn {
+                        tracing::warn!(
+                            "Windows refused the request to stay awake while this miner holds \
+                             collateral (SetThreadExecutionState failed); asking again every {}s. \
+                             Until it takes, an idle sleep can let a held lock run past its \
+                             deadline: set Sleep to Never while the miner holds jobs",
+                            retry.as_secs()
+                        );
+                    }
+                }
+            }
+            s.seen = asked;
+            self.changed.notify_all();
+            s = self
+                .changed
+                .wait_timeout_while(s, retry, |s| s.asked == asked)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+}
+
+/// The keep-awake thread's controls ([`keep_awake`]).
+#[cfg(windows)]
+static AWAKE: AwakeCtl = AwakeCtl::new();
+
+/// How long the machine slept (or hibernated) before the keep-awake thread's last look.
+#[cfg(windows)]
+static SLEPT_FOR_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The machine slept or hibernated while this miner held collateral: paged, naming "Shut down"
+/// (with fast startup, Windows' default, it hibernates a service miner and its locks and restores
+/// it at the next power-on as if no time had passed).
+#[cfg(windows)]
+fn page_slept_while_holding() {
+    let secs = SLEPT_FOR_SECS.load(std::sync::atomic::Ordering::SeqCst);
+    let page = format!(
+        "PAGE: SLEPT-WHILE-HOLDING — Windows slept or hibernated for about {secs} s while this \
+         miner held collateral (a sleep, or a Shut down with fast startup, which hibernates a \
+         service miner with its locks): a lock whose deadline passed meanwhile is lost; the miner \
+         drives what is left. Stop the miner before turning the PC off (`zkminer stop --wait`)"
+    );
+    tracing::error!("{page}");
+    note_page(page);
+}
+
+/// Whether the keep-awake thread runs (a claim does not wait for one that could not start).
+#[cfg(windows)]
+static AWAKE_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the keep-awake thread, once.
+#[cfg(windows)]
+fn start_awake_thread() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("keep-awake".into())
+            .spawn(|| {
+                extern "system" {
+                    fn SetThreadExecutionState(flags: u32) -> u32;
+                }
+                // Sleep since the last look: `Instant` counts it on Windows, awake time does not
+                // (nor a hibernation: what "Shut down" does to a service with fast startup on).
+                let mut mark = zkminer_prover::slept::AwakeMark::now();
+                AWAKE.run(
+                    // SAFETY: takes a flag word only; no pointers, no ownership.
+                    |flags| unsafe { SetThreadExecutionState(flags) },
+                    Duration::from_secs(5),
+                    AWAKE_REASSERT_EVERY,
+                    move || {
+                        let slept = mark.slept();
+                        SLEPT_FOR_SECS.store(slept.as_secs(), std::sync::atomic::Ordering::SeqCst);
+                        mark = zkminer_prover::slept::AwakeMark::now();
+                        slept >= AWAKE_RESUME_GAP
+                    },
+                    || false,
+                );
+            });
+        match spawned {
+            Ok(_) => AWAKE_THREAD.store(true, std::sync::atomic::Ordering::SeqCst),
+            Err(e) => {
+                tracing::warn!("could not keep Windows awake while holding collateral: {e}")
+            }
+        }
+    });
+}
+
+/// Asked for before a claim transaction is signed and sent, and held until the send is over: the
+/// machine is kept from sleeping from before the claim goes out, not from the next brain pass
+/// (which counts the lock once it is on record). On Windows the keep-awake thread has acted on it
+/// when [`AwakeForClaim::ask`] returns (or a second has passed); elsewhere it is `keep_awake(true)`.
+#[must_use = "the machine is kept awake for the claim while this is held"]
+pub(crate) struct AwakeForClaim(());
+
+impl AwakeForClaim {
+    pub(crate) fn ask() -> Self {
+        #[cfg(windows)]
+        {
+            start_awake_thread();
+            let wait = if AWAKE_THREAD.load(std::sync::atomic::Ordering::SeqCst) {
+                CLAIM_AWAKE_WAIT
+            } else {
+                Duration::ZERO
+            };
+            if !AWAKE.claim_started(wait) && !wait.is_zero() {
+                tracing::debug!("the keep-awake thread had not acted before this claim was sent");
+            }
+        }
+        #[cfg(not(windows))]
+        keep_awake(true);
+        Self(())
+    }
+}
+
+impl AwakeForClaim {
+    /// The claim took: the machine stays awake for its lock from here on. The brain counts the lock
+    /// only at its next pass; until then its last count (nothing held, on a miner that held
+    /// nothing) would have withdrawn the request at the end of the send.
+    pub(crate) fn landed(self) {
+        #[cfg(windows)]
+        AWAKE.set_holding(true);
+        #[cfg(not(windows))]
+        keep_awake(true);
+    }
+}
+
+impl Drop for AwakeForClaim {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        AWAKE.claim_ended();
+    }
+}
+
+#[cfg(test)]
+mod keep_awake_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const ASK: u32 = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
+
+    /// Waits up to 5 s for `done` over the calls made so far.
+    fn until(calls: &Mutex<Vec<u32>>, done: impl Fn(&[u32]) -> bool) -> Vec<u32> {
+        let started = std::time::Instant::now();
+        loop {
+            let seen = calls.lock().unwrap().clone();
+            if done(&seen) || started.elapsed() > Duration::from_secs(5) {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A refused request is said once at WARN, again only after one that took.
+    #[test]
+    fn a_refused_request_is_warned_about_once() {
+        let mut warned = false;
+        assert_eq!(awake_outcome(0, &mut warned), (false, true));
+        assert_eq!(awake_outcome(0, &mut warned), (false, false));
+        assert_eq!(awake_outcome(0x8000_0000, &mut warned), (true, false));
+        assert_eq!(awake_outcome(0, &mut warned), (false, true));
+        assert_eq!(awake_flags(true), ASK);
+        assert_eq!(awake_flags(false), ES_CONTINUOUS);
+    }
+
+    /// The keep-awake thread against a fake `SetThreadExecutionState` that refuses its first call: a
+    /// claim gets the request made before it may go on, the refusal is asked again, the claim's end
+    /// withdraws it when nothing else is held, and while the brain counts a lock it stays.
+    #[test]
+    fn a_claim_is_kept_awake_before_it_is_sent() {
+        static CTL: AwakeCtl = AwakeCtl::new();
+        let calls = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (calls, stop) = (calls.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut first = true;
+                CTL.run(
+                    move |flags| {
+                        calls.lock().unwrap().push(flags);
+                        if std::mem::take(&mut first) {
+                            0
+                        } else {
+                            ES_CONTINUOUS
+                        }
+                    },
+                    Duration::from_millis(20),
+                    // No periodic re-request in this test (see the next).
+                    Duration::from_secs(3_600),
+                    || false,
+                    move || stop.load(Ordering::SeqCst),
+                );
+            })
+        };
+        assert!(
+            CTL.claim_started(Duration::from_secs(5)),
+            "the thread acted"
+        );
+        assert_eq!(
+            calls.lock().unwrap().first(),
+            Some(&ASK),
+            "asked before the send"
+        );
+        // Refused: asked again a retry later.
+        let seen = until(&calls, |c| c.len() >= 2);
+        assert_eq!(seen[..2], [ASK, ASK], "{seen:?}");
+        // The send is over and nothing is held: withdrawn.
+        CTL.claim_ended();
+        let seen = until(&calls, |c| c.last() == Some(&ES_CONTINUOUS));
+        assert_eq!(seen.last(), Some(&ES_CONTINUOUS), "{seen:?}");
+        // The brain counts a lock: asked for; a claim that starts and ends meanwhile changes nothing.
+        CTL.set_holding(true);
+        let seen = until(&calls, |c| c.last() == Some(&ASK));
+        assert_eq!(seen.last(), Some(&ASK), "{seen:?}");
+        let made = seen.len();
+        assert!(CTL.claim_started(Duration::from_secs(5)));
+        CTL.claim_ended();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(calls.lock().unwrap().len(), made, "nothing to change");
+        stop.store(true, Ordering::SeqCst);
+        CTL.set_holding(false);
+        thread.join().unwrap();
+    }
+
+    /// The request is a held state: made when wanted, withdrawn when not, made again every minute
+    /// while it stands and at once after the machine slept (a sleep someone asks for may end it),
+    /// and never made while nothing is held.
+    #[test]
+    fn a_standing_request_is_made_again_every_minute_and_after_a_sleep() {
+        let minute = AWAKE_REASSERT_EVERY;
+        let s = Duration::from_secs;
+        assert_eq!(awake_step(true, false, s(0), false, minute), Some(true));
+        assert_eq!(awake_step(false, true, s(0), false, minute), Some(false));
+        assert_eq!(awake_step(true, true, s(59), false, minute), None);
+        assert_eq!(awake_step(true, true, s(60), false, minute), Some(true));
+        assert_eq!(
+            awake_step(true, true, s(1), true, minute),
+            Some(true),
+            "woke"
+        );
+        assert_eq!(awake_step(false, false, s(600), true, minute), None);
+        // The thread, with a re-request every 40 ms and a sleep signalled once.
+        static CTL: AwakeCtl = AwakeCtl::new();
+        let calls = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let woke = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (calls, stop, woke) = (calls.clone(), stop.clone(), woke.clone());
+            std::thread::spawn(move || {
+                CTL.run(
+                    move |flags| {
+                        calls.lock().unwrap().push(flags);
+                        ES_CONTINUOUS
+                    },
+                    Duration::from_millis(10),
+                    Duration::from_millis(40),
+                    move || woke.swap(false, Ordering::SeqCst),
+                    move || stop.load(Ordering::SeqCst),
+                );
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "nothing held, nothing asked"
+        );
+        CTL.set_holding(true);
+        let seen = until(&calls, |c| c.len() >= 3);
+        assert!(
+            seen.len() >= 3 && seen.iter().all(|f| *f == ASK),
+            "{seen:?}"
+        );
+        let made = calls.lock().unwrap().len();
+        woke.store(true, Ordering::SeqCst);
+        let seen = until(&calls, |c| c.len() > made);
+        assert!(seen.len() > made, "made again after the sleep");
+        CTL.set_holding(false);
+        let seen = until(&calls, |c| c.last() == Some(&ES_CONTINUOUS));
+        assert_eq!(seen.last(), Some(&ES_CONTINUOUS), "{seen:?}");
+        let made = seen.len();
+        woke.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            made,
+            "not held: never made again"
+        );
+        stop.store(true, Ordering::SeqCst);
+        CTL.set_holding(true);
+        thread.join().unwrap();
+    }
+
+    /// Both claim paths ask before their claim transaction is sent: the inline lifecycle after its
+    /// breadcrumb, and the witness runtime.
+    #[test]
+    fn both_claim_paths_keep_the_machine_awake_before_the_claim() {
+        let src = include_str!("run.rs");
+        let job = &src[src.find("\nasync fn process_job_lifecycle(").unwrap()..];
+        let crumb = job.find("j.record_claim_intent(job_id").unwrap();
+        let ask = job
+            .find("let awake = AwakeForClaim::ask();")
+            .expect("the lifecycle asks");
+        let claim = job.find(".claim_job_idempotent(job_id").unwrap();
+        assert!(crumb < ask && ask < claim);
+        // A lock won keeps the request from the claim itself, not from the next brain pass.
+        assert!(job[claim..].find("awake.landed();").is_some());
+        let witness = include_str!("run/witness/runtime.rs");
+        let ask = witness
+            .find("let awake = run::AwakeForClaim::ask();")
+            .expect("the witness runtime asks");
+        let claim = witness
+            .find("self.client.claim_job_idempotent(jid, gate.reservation)")
+            .unwrap();
+        assert!(ask < claim);
+        assert!(witness[claim..].find("awake.landed();").is_some());
+    }
+
+    /// A claim that took leaves the request standing when its send ends, though the brain's last
+    /// count (from before the lock) said nothing is held.
+    #[test]
+    fn a_lock_won_stays_awake_after_its_send() {
+        static CTL: AwakeCtl = AwakeCtl::new();
+        assert!(!CTL.lock().holding);
+        CTL.claim_started(Duration::ZERO);
+        // What `landed` does on Windows, then the guard's drop.
+        CTL.set_holding(true);
+        CTL.claim_ended();
+        let s = CTL.lock();
+        assert!(s.holding || s.claims > 0, "still wanted");
+    }
+}
+
 /// macOS: `caffeinate -i -w <this pid>`, its output discarded, as a child of this process.
 #[cfg(target_os = "macos")]
 fn caffeinate() -> std::io::Result<std::process::Child> {
@@ -3443,7 +5822,9 @@ static KEPT_REASON: std::sync::Mutex<Option<std::collections::HashMap<B256, Stri
     std::sync::Mutex::new(None);
 
 fn note_kept_reason(job_id: B256, reason: impl Into<String>) {
-    let reason = reason.into();
+    // A hand-back's reason may quote an RPC's error text, and the dashboard draws the reason as it
+    // is kept: no control or bidi character, bounded, URLs cut to their host.
+    let reason = zkminer_chain::programs::clean_error_text(&reason.into());
     {
         let mut g = KEPT_REASON.lock().unwrap_or_else(|p| p.into_inner());
         let m = g.get_or_insert_with(Default::default);
@@ -3490,6 +5871,54 @@ fn kept_reason_of(job_id: B256) -> Option<String> {
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
         .and_then(|m| m.get(&job_id).cloned())
+}
+
+#[cfg(test)]
+mod kept_reason_tests {
+    use super::*;
+
+    /// A hand-back quotes what the RPC answered (`post-claim view unreadable: {e:#}`), and the
+    /// Jobs page draws the reason kept for the lock: it holds no escape sequence, line break or
+    /// bidi control, no URL path (a provider's key), and is bounded.
+    #[test]
+    fn a_kept_locks_reason_is_kept_clean() {
+        let id = B256::repeat_byte(0xC7);
+        let hand_back = HandBack(format!(
+            "post-claim view unreadable: getJobStatusView: error sending request for url \
+             (https://rpc.example.org/v2/SECRETKEY): server returned an error response: error \
+             code 1: \u{1b}]52;c;QUJD\u{7}\u{1b}[2K\r\n\u{202e}{}",
+            "x".repeat(4000)
+        ));
+        note_kept_reason(
+            id,
+            format!(
+                "kept ({}); the recovery pass takes it up again",
+                hand_back.0
+            ),
+        );
+        let kept = kept_reason_of(id).expect("recorded");
+        forget_kept_reason(id);
+        assert!(
+            !kept
+                .chars()
+                .any(|c| c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c)),
+            "{kept:?}"
+        );
+        assert!(
+            kept.starts_with("kept (post-claim view unreadable")
+                && kept.contains("(https://rpc.example.org/…)")
+                && !kept.contains("SECRETKEY"),
+            "{kept}"
+        );
+        assert!(kept.chars().count() <= 513, "{}", kept.chars().count());
+        // A plain reason is kept as it is.
+        note_kept_reason(id, "kept for the next start (keep-locks stop)");
+        assert_eq!(
+            kept_reason_of(id).as_deref(),
+            Some("kept for the next start (keep-locks stop)")
+        );
+        forget_kept_reason(id);
+    }
 }
 
 /// Programs whose registry lists no ELF source (unregistered, or registered without URIs), with when
@@ -3616,8 +6045,7 @@ async fn requeue_open_job(state: &zkminer_tui::state::SharedState, job: TrackedJ
     let mut s = state.write().await;
     if !s.open_jobs.iter().any(|j| j.info.job_id == job.info.job_id) {
         s.open_jobs.push(job);
-        enforce_per_caller_cap(&mut s.open_jobs, MAX_OPEN_JOBS_PER_CALLER);
-        retain_top_by_key(&mut s.open_jobs, MAX_OPEN_JOBS, open_rank);
+        cap_open_set(&mut s.open_jobs);
     }
 }
 
@@ -4385,16 +6813,32 @@ pub(crate) fn refused_account_mode(
     refusal: String,
     journal: Option<Result<JobJournal, crate::journal::JournalLoadError>>,
 ) -> std::result::Result<String, String> {
+    const ALLOW: &str = zkminer_prover::windows_sandbox::ALLOW_PRIVILEGED_ACCOUNT_ENV;
     match journal {
         None => Err(refusal),
         Some(Err(e)) => Err(format!(
             "{refusal}\n\nThe job journal could not be read ({e}), so the locks it records (if \
              any) are not released: start this build as a dedicated standard user, or the build \
-             that wrote it with {ALLOW}=1, to drive them",
-            ALLOW = zkminer_prover::windows_sandbox::ALLOW_PRIVILEGED_ACCOUNT_ENV
+             that wrote it with {ALLOW}=1, to drive them"
         )),
-        Some(Ok(j)) if j.entries.is_empty() => Err(refusal),
-        Some(Ok(_)) => Ok(refusal),
+        Some(Ok(j)) => {
+            // Entries this build cannot read may be locks too: neither held nor released here.
+            let refusal = match j.unparsed.len() {
+                0 => refusal,
+                n => format!(
+                    "{refusal}\n\nThe job journal also holds {n} entr{} this build cannot read \
+                     (kept as written), whose locks, if any, are neither held nor released here: \
+                     start this build as a dedicated standard user, or the build that wrote them \
+                     with {ALLOW}=1, to drive them",
+                    if n == 1 { "y" } else { "ies" }
+                ),
+            };
+            if j.entries.is_empty() {
+                Err(refusal)
+            } else {
+                Ok(refusal)
+            }
+        }
     }
 }
 
@@ -4410,6 +6854,220 @@ pub async fn release_for_refused_account(
     release_held: bool,
 ) -> Result<()> {
     refused::hold_and_release(config_path, refusal, release_held).await
+}
+
+/// Windows, on this host's file system: a configuration file another account could replace (its
+/// directory grants Authenticated Users Modify, as a folder made at a drive's root inherits) stops
+/// the start, naming the file and the command that mends it; the same file in a directory of this
+/// account's alone, and a key held in the environment, do not.
+#[cfg(all(test, windows))]
+mod config_replace_tests {
+    use super::*;
+
+    #[test]
+    fn a_configuration_others_can_replace_stops_the_start() {
+        let base = tempfile::tempdir().unwrap();
+        let (kept, open) = (base.path().join("kept"), base.path().join("open"));
+        for dir in [&kept, &open] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("config.toml"), b"").unwrap();
+        }
+        let out = std::process::Command::new("icacls")
+            .arg(&open)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let config = ZkMinerConfig::default();
+        assert_eq!(config_replace_refusal(None, &config), None);
+        // Whatever stands above the temporary directory on this host is not this test's.
+        let before = config_replace_refusal(Some(&kept.join("config.toml")), &config);
+        let why = config_replace_refusal(Some(&open.join("config.toml")), &config).unwrap();
+        assert!(why.starts_with("refusing to start with the "), "{why}");
+        if before.is_none() {
+            assert!(
+                why.contains("Authenticated Users (S-1-5-11)")
+                    && why.contains("with the configuration file")
+                    && why.contains(&format!(
+                        "icacls \"{}\"",
+                        open.join("config.toml").display()
+                    )),
+                "{why}"
+            );
+        }
+        // A key file below the open directory stops it too.
+        let mut keyed = ZkMinerConfig::default();
+        keyed.wallet.key_source = "file".to_string();
+        keyed.wallet.key_file_path = Some(open.join("config.toml").display().to_string());
+        let why = config_replace_refusal(Some(&kept.join("config.toml")), &keyed).unwrap();
+        assert!(
+            before.is_some() || why.contains("with the key file"),
+            "{why}"
+        );
+        assert!(
+            why.contains(r"keep it in `%USERPROFILE%\.zkminer`"),
+            "{why}"
+        );
+    }
+
+    /// With locks on record a replaceable configuration does not end the start: it goes on
+    /// held-locks-only, on the last config that started where its own file is the one refused and
+    /// one is kept, else on itself with its fees held to the built-in ceiling; never with a key that
+    /// cannot be trusted to be the locks'. With nothing on record it ends the start.
+    #[test]
+    fn a_replaceable_configuration_with_locks_runs_held_locks_only() {
+        let refusal =
+            || "refusing to start with the configuration file C:\\zk\\config.toml".to_string();
+        let held = start_config::LocksOnRecord {
+            count: 2,
+            unknown: false,
+            cutoffs: vec![1_900_000_000],
+        };
+        let mut planted = ZkMinerConfig::default();
+        planted.chain.fee_ceiling_gwei = Some(10_000.0);
+        planted.chain.rpc_url = "https://planted.example".to_string();
+        let mut kept = ZkMinerConfig::default();
+        kept.chain.rpc_url = "https://kept.example".to_string();
+        let no_last = || -> Result<ZkMinerConfig> { anyhow::bail!("none kept") };
+        let trusted = |_: &ZkMinerConfig| true;
+        // Nothing on record: the start ends, with the refusal.
+        let none = start_config::LocksOnRecord::default();
+        let ended =
+            replaceable_config_held(refusal(), planted.clone(), &none, true, no_last, trusted);
+        assert_eq!(ended.unwrap_err(), refusal());
+        // Its own file refused, the last config that started kept: that one, as it is.
+        let (config, page) = replaceable_config_held(
+            refusal(),
+            planted.clone(),
+            &held,
+            true,
+            || Ok(kept.clone()),
+            trusted,
+        )
+        .unwrap();
+        assert_eq!(config.chain.rpc_url, "https://kept.example");
+        assert!(
+            page.starts_with("PAGE: CONFIG-REPLACEABLE — refusing to start")
+                && page
+                    .contains("With 2 lock(s) on record this run drives them and claims nothing")
+                && page.contains("the last config that started"),
+            "{page}"
+        );
+        // None kept: this one, its fees held to the built-in ceiling.
+        let (config, page) =
+            replaceable_config_held(refusal(), planted.clone(), &held, true, no_last, trusted)
+                .unwrap();
+        assert_eq!(config.chain.rpc_url, "https://planted.example");
+        assert_eq!(
+            config.chain.fee_ceiling_gwei,
+            Some(zkminer_chain::client::DEFAULT_FEE_CEILING_GWEI)
+        );
+        assert!(
+            page.contains("its fee ceiling held to the built-in one"),
+            "{page}"
+        );
+        // Only the key file refused: the configuration's own file is fine, the last one not used.
+        let (config, _) = replaceable_config_held(
+            refusal(),
+            planted.clone(),
+            &held,
+            false,
+            || Ok(kept.clone()),
+            trusted,
+        )
+        .unwrap();
+        assert_eq!(config.chain.rpc_url, "https://planted.example");
+        // A key that cannot be trusted to be the locks': the start ends, saying so.
+        let text =
+            replaceable_config_held(refusal(), planted.clone(), &held, true, no_last, |_| false)
+                .unwrap_err();
+        assert!(
+            text.starts_with(&refusal()) && text.contains("signs nothing"),
+            "{text}"
+        );
+        // An unreadable journal counts as locks on record.
+        let unknown = start_config::LocksOnRecord {
+            unknown: true,
+            ..Default::default()
+        };
+        let (_, page) =
+            replaceable_config_held(refusal(), planted, &unknown, true, no_last, trusted).unwrap();
+        assert!(page.contains("a job journal that cannot be read"), "{page}");
+    }
+
+    /// The key: from the environment it may sign; a key file that is not there, not.
+    #[test]
+    fn a_held_key_is_used_only_when_it_can_be_trusted() {
+        let env = ZkMinerConfig::default();
+        assert_eq!(env.wallet.key_source, "env");
+        assert!(held_key_usable(&env, None));
+        let mut missing = ZkMinerConfig::default();
+        missing.wallet.key_source = "file".to_string();
+        missing.wallet.key_file_path = Some(r"C:\zkminer-no-such-dir\key".to_string());
+        assert!(!held_key_usable(&missing, None));
+        assert!(!held_key_usable(
+            &missing,
+            Some(alloy::primitives::Address::repeat_byte(7))
+        ));
+    }
+
+    /// The witness broker's configuration is held to the same rule: in a folder others can
+    /// write, witness serving does not start with it.
+    #[test]
+    fn a_broker_configuration_others_can_replace_is_not_used() {
+        let base = tempfile::tempdir().unwrap();
+        let open = base.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        let broker = open.join("broker.toml");
+        std::fs::write(&broker, b"").unwrap();
+        let mut config = ZkMinerConfig::default();
+        assert_eq!(broker_replace_refusal(&config), None, "no [broker]");
+        config.broker = Some(zkminer_config::witness::BrokerSection {
+            config: broker.clone(),
+            binary: None,
+            memory_bytes: 1 << 30,
+        });
+        let before = broker_replace_refusal(&config);
+        let out = std::process::Command::new("icacls")
+            .arg(&open)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let other = open.join("broker2.toml");
+        std::fs::write(&other, b"").unwrap();
+        config.broker.as_mut().unwrap().config = other.clone();
+        let why = broker_replace_refusal(&config).unwrap();
+        assert!(
+            before.is_some()
+                || (why.starts_with(&format!(
+                    "not starting the witness broker with {}",
+                    other.display()
+                )) && why.contains("Authenticated Users (S-1-5-11)")),
+            "{why}"
+        );
+    }
+
+    /// A configuration that could have been replaced pays no more than the miner's own default
+    /// ceiling; a lower setting is kept.
+    #[test]
+    fn an_untrusted_configuration_cannot_raise_the_fees() {
+        let ceiling = zkminer_chain::client::DEFAULT_FEE_CEILING_GWEI;
+        let mut chain = ZkMinerConfig::default().chain;
+        chain.fee_ceiling_gwei = Some(10_000.0);
+        chain.gas_price_gwei = Some(500.0);
+        cap_untrusted_fees(&mut chain);
+        assert_eq!(chain.fee_ceiling_gwei, Some(ceiling));
+        assert_eq!(chain.gas_price_gwei, Some(ceiling));
+        chain.fee_ceiling_gwei = Some(1.0);
+        chain.gas_price_gwei = None;
+        cap_untrusted_fees(&mut chain);
+        assert_eq!(chain.fee_ceiling_gwei, Some(1.0));
+        assert_eq!(chain.gas_price_gwei, None);
+        chain.fee_ceiling_gwei = None;
+        cap_untrusted_fees(&mut chain);
+        assert_eq!(chain.fee_ceiling_gwei, Some(ceiling));
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -4442,21 +7100,308 @@ mod refused_account_tests {
             text.starts_with(&refusal()) && text.contains("not released"),
             "{text}"
         );
+        // W1-CC-3: entries this build cannot read are said, not taken for none; with held locks
+        // beside them, the hold says so too.
+        let mut unread = JobJournal::default();
+        unread
+            .unparsed
+            .insert(B256::repeat_byte(8).to_string(), serde_json::Value::Null);
+        let text = refused_account_mode(refusal(), Some(Ok(unread.clone()))).unwrap_err();
+        assert!(
+            text.starts_with(&refusal()) && text.contains("1 entry this build cannot read"),
+            "{text}"
+        );
+        unread.record_claim_intent(B256::repeat_byte(9), 1_900_000_000, None);
+        let text = refused_account_mode(refusal(), Some(Ok(unread))).unwrap();
+        assert!(text.contains("neither held nor released"), "{text}");
     }
 }
 
-/// Windows, with Low-integrity workers: the key file (if `config` names one), `.env` and the journal
-/// labelled unreadable to them before any worker starts (`windows_sandbox::protect_secrets`). Every
-/// command that starts workers calls it first.
+/// Windows, with Low-integrity workers: the key file (if `config` names one), `.env`, the journal
+/// and the config file labelled unreadable to them, and the witness broker's config and key files
+/// given a DACL that keeps them out ([`broker_files`]), before any worker starts
+/// (`windows_sandbox::protect_secrets`). Every command that starts workers calls it first.
 #[cfg(windows)]
 pub(crate) fn protect_secrets(config: &ZkMinerConfig) {
     zkminer_prover::windows_sandbox::protect_secrets(
-        (config.wallet.key_source == "file")
-            .then(|| config.wallet.key_file_path.as_deref().map(Path::new))
-            .flatten(),
-        (config.wallet.key_source == "env").then_some(config.wallet.key_env_var.as_str()),
+        &config.wallet,
         &JobJournal::default_path(),
+        config.source.as_deref(),
+        &broker_files(config),
     );
+}
+
+/// Windows: why `zkminer run` does not start with the configuration file `config_file` (the one
+/// `config` was read from) and the key file `config` names: someone else, or a Low-integrity process
+/// of this account, could replace one of them or a directory on the way to it (the rule every
+/// program the miner starts is held to, `zkminer_prover_protocol::trust::refusal`: owner, who may
+/// write, rename or delete, links on the way, the mandatory label). Whoever can replace the
+/// configuration chooses the RPC endpoint the miner sends through and the programs it runs (one of
+/// them at the miner's own integrity), and whoever can replace the key file, the key it signs with.
+/// `None` if neither can be replaced. `zkminer doctor` says the same.
+#[cfg(windows)]
+pub(crate) fn config_replace_refusal(
+    config_file: Option<&Path>,
+    config: &ZkMinerConfig,
+) -> Option<String> {
+    let key = (config.wallet.key_source == "file")
+        .then(|| config.wallet.key_file_path.as_deref().map(PathBuf::from))
+        .flatten();
+    [
+        ("configuration file", config_file.map(Path::to_path_buf)),
+        ("key file", key),
+    ]
+    .into_iter()
+    // One that is missing is said where it is read.
+    .filter_map(|(what, path)| Some((what, path?)))
+    .filter(|(_, path)| std::fs::symlink_metadata(path).is_ok())
+    .find_map(|(what, path)| {
+        let found = match zkminer_prover_protocol::trust::refusal(&path) {
+            Ok(found) => found?,
+            Err(why) => {
+                return Some(format!(
+                    "refusing to start: who can change the {what} {} could not be told ({why})",
+                    path.display()
+                ))
+            }
+        };
+        Some(format!(
+            "refusing to start with the {what} {}: {}. Whoever can replace it chooses the RPC \
+             endpoint the miner sends through, the programs it runs and the key it signs with. \
+             {}; then start the miner again",
+            path.display(),
+            found.what(),
+            found.remedy_keeping(
+                "keep it in a directory this account made",
+                "keep it in `%USERPROFILE%\\.zkminer`, which only this account can write",
+            )
+        ))
+    })
+}
+
+/// Whether a one-time page about the key `address` is due: not when `record` (a state file in
+/// `~/.zkminer`) names that key already, which it then does. Due every time when the address is
+/// not known (nothing to remember it by) or the record cannot be written.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn first_said_for(record: &Path, address: Option<&str>) -> bool {
+    let Some(address) = address else {
+        return true;
+    };
+    if std::fs::read_to_string(record).is_ok_and(|said| said.trim() == address) {
+        return false;
+    }
+    let _ = std::fs::write(record, address);
+    true
+}
+
+/// The page of a `file` key whose key file is in a folder a sync client uploads
+/// (`wallet::cloud_synced_folder`): `KEY-IN-CLOUD-FOLDER`.
+fn key_in_cloud_folder_page(wallet: &zkminer_config::config::WalletConfig) -> Option<String> {
+    let path = wallet
+        .key_file_path
+        .as_deref()
+        .filter(|_| wallet.key_source == "file")?;
+    let folder = zkminer_config::wallet::cloud_synced_folder(Path::new(path))?;
+    Some(format!(
+        "PAGE: KEY-IN-CLOUD-FOLDER — the key file {path} is in {folder}: it is uploaded, kept in \
+         the service's version history and recycle bin, and reachable from every device of whoever \
+         holds that account. Consider the key exposed: move the stake to a new key made outside \
+         such folders (README, \"Upgrading\", has the steps), then delete this file and its copies \
+         in the service"
+    ))
+}
+
+/// Every command that starts another process (a worker, a probe, `nvidia-smi`, PowerShell) calls
+/// this as soon as it has its config, before it starts one: the key's variables, by every name the
+/// key is or was given as, leave this process's environment (`wallet::take_key_env`; an `env` key's
+/// value is kept for `load_signer`), so nothing it starts inherits a copy of the key. A name set
+/// besides the one an `env` key is read from (a copy left from before the key moved to a key file)
+/// is said: what started the miner still has it.
+pub(crate) fn take_key_env(config: &ZkMinerConfig) {
+    for name in zkminer_config::wallet::take_key_env(&config.wallet) {
+        tracing::warn!(
+            "{name} was set in this process's environment, which holds a copy of a key: it is \
+             removed from the miner's own environment, so no process it starts inherits it. Remove \
+             it from what started the miner (a profile script, a service's environment), and \
+             consider that key exposed if anything else could read that"
+        );
+    }
+}
+
+/// Windows: why the configuration file at `path` itself could be replaced (the rule
+/// [`config_replace_refusal`] holds it to), or `None`; a file that is not there is not.
+#[cfg(windows)]
+fn config_file_replaceable(path: &Path) -> Option<String> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    match zkminer_prover_protocol::trust::refusal(path) {
+        Ok(found) => found.map(|refusal| refusal.to_string()),
+        Err(why) => Some(why),
+    }
+}
+
+/// Windows: what a start whose configuration or key file could be replaced (`refusal`,
+/// [`config_replace_refusal`]) goes on with when `locks` are on record: held-locks-only, as a
+/// refused config does (`start_config`: it drives them and claims nothing), on the configuration
+/// returned, with the `CONFIG-REPLACEABLE` page. `Err(text)`: the start ends. What of a
+/// configuration that could have been replaced is trusted:
+/// - where its own file is the one refused (`config_file_refused`) and the last configuration
+///   that started is kept and passes the rule itself (`last_good`: a copy in `~/.zkminer`, only
+///   ever saved by a start whose configuration passed), that one, and nothing of the refused file;
+/// - otherwise this configuration as this start read and checked it (nothing more is read from
+///   its file during the run but `[witness] enabled`, which can only switch serving off), with its
+///   fee ceiling and gas price held to the built-in ceiling ([`cap_untrusted_fees`]), so a planted
+///   file cannot raise what its transactions pay; its endpoint is used as it is (one that lies or
+///   withholds costs no more than ending the start would);
+/// - its key only where `key_usable` ([`held_key_usable`]: from the environment, a key file the
+///   rule passes, or the key the journal's locks belong to; a key of another address than theirs
+///   is refused later anyway, as KEY-CHANGED);
+/// - the workers it names only as every worker is: through the trust rule.
+#[cfg(windows)]
+fn replaceable_config_held(
+    refusal: String,
+    config: ZkMinerConfig,
+    locks: &start_config::LocksOnRecord,
+    config_file_refused: bool,
+    last_good: impl FnOnce() -> Result<ZkMinerConfig>,
+    key_usable: impl Fn(&ZkMinerConfig) -> bool,
+) -> std::result::Result<(ZkMinerConfig, String), String> {
+    if !locks.any() {
+        return Err(refusal);
+    }
+    let held = if locks.unknown {
+        "a job journal that cannot be read (its locks are unknown)".to_string()
+    } else {
+        format!("{} lock(s) on record", locks.count)
+    };
+    let (mut config, on) = match config_file_refused.then(last_good) {
+        Some(Ok(kept)) => (
+            kept,
+            format!(
+                "the last config that started ({})",
+                start_config::last_good_path().display()
+            ),
+        ),
+        _ => (
+            config,
+            "this config as read at this start, its fee ceiling held to the built-in one"
+                .to_string(),
+        ),
+    };
+    if !key_usable(&config) {
+        return Err(format!(
+            "{refusal}\n\nWith {held}, this start does not drive them: the key file could be \
+             replaced and its key cannot be told to be the one they belong to, so it signs \
+             nothing. Mend its access and start the miner again before their cutoffs"
+        ));
+    }
+    if !on.starts_with("the last config") {
+        cap_untrusted_fees(&mut config.chain);
+    }
+    let page = format!(
+        "PAGE: CONFIG-REPLACEABLE — {refusal}. With {held} this run drives them and claims \
+         nothing, on {on}. Mend the access, then start the miner again to claim"
+    );
+    Ok((config, page))
+}
+
+/// Windows: the last configuration that started (`start_config::last_good_path`), read and checked
+/// as `run` reads its own, if it passes the rule itself ([`config_replace_refusal`]).
+#[cfg(windows)]
+fn load_trusted_last_good() -> Result<ZkMinerConfig> {
+    let path = start_config::last_good_path();
+    let config = ZkMinerConfig::load_for(Some(&path), zkminer_config::ConfigUse::Chain)?;
+    config.validate_for_chain()?;
+    if let Some(why) = config_replace_refusal(Some(&path), &config) {
+        anyhow::bail!("{why}");
+    }
+    Ok(config)
+}
+
+/// Windows: whether the key `config` names may sign for the journal's locks while the configuration
+/// or key file could have been replaced: a key from the environment (no file anyone could swap), a
+/// key file the rule passes, or a key file whose key is the address the journal's locks belong to
+/// (`prover`: only that key's holder could have made such a file).
+#[cfg(windows)]
+fn held_key_usable(config: &ZkMinerConfig, prover: Option<alloy::primitives::Address>) -> bool {
+    if config.wallet.key_source != "file" {
+        return true;
+    }
+    let Some(path) = config.wallet.key_file_path.as_deref().map(Path::new) else {
+        return false;
+    };
+    if matches!(zkminer_prover_protocol::trust::refusal(path), Ok(None)) {
+        return true;
+    }
+    let Some(owner) = prover else {
+        return false;
+    };
+    zkminer_config::wallet::load_signer(&config.wallet).is_ok_and(|key| key.address() == owner)
+}
+
+/// Windows: the fee settings of a configuration that could have been replaced: never above the
+/// built-in fee ceiling, whatever it says (a lower one is kept), so a planted configuration and a
+/// lying endpoint cannot make the run's transactions pay more than the miner would by default.
+#[cfg(windows)]
+fn cap_untrusted_fees(chain: &mut zkminer_config::config::ChainConfig) {
+    let cap = zkminer_chain::client::DEFAULT_FEE_CEILING_GWEI;
+    chain.fee_ceiling_gwei = Some(chain.fee_ceiling_gwei.unwrap_or(cap).min(cap));
+    chain.gas_price_gwei = chain.gas_price_gwei.map(|price| price.min(cap));
+}
+
+/// Windows: why the witness broker is not started with its configuration (`[broker] config`) and
+/// the key files it names ([`broker_files`]): someone else, or a Low-integrity process of this
+/// account, could replace one of them or a directory on the way to it (the rule the miner's own
+/// configuration is held to, [`config_replace_refusal`]). Whoever can replace them chooses the
+/// endpoints and provider keys the broker reads chain data through for witness jobs. `None` if
+/// none can be (one that is missing is said where it is read).
+#[cfg(windows)]
+pub(crate) fn broker_replace_refusal(config: &ZkMinerConfig) -> Option<String> {
+    broker_files(config)
+        .into_iter()
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .find_map(|path| {
+            let found = match zkminer_prover_protocol::trust::refusal(&path) {
+                Ok(found) => found?,
+                Err(why) => {
+                    return Some(format!(
+                        "who can change the broker's {} could not be told ({why})",
+                        path.display()
+                    ))
+                }
+            };
+            Some(format!(
+                "not starting the witness broker with {}: {}. Whoever can replace it chooses the \
+                 endpoints and keys witness data is read through. {}",
+                path.display(),
+                found.what(),
+                found.remedy_keeping(
+                    "keep it in a directory this account made",
+                    "keep it in `%USERPROFILE%\\.zkminer`, which only this account can write",
+                )
+            ))
+        })
+}
+
+/// Windows: the witness broker's config file (`[broker] config`) and every key file it names
+/// (`broker_proc::broker_key_files`), where `config` has a `[broker]` section. A config the miner
+/// cannot read or parse yields itself only: the broker then does not start either. A key file that
+/// is one of the miner's own secrets is left out: it is never given the DACL that lets the broker
+/// read it (and the broker does not start: `broker_proc::check_key_files`).
+#[cfg(windows)]
+pub(crate) fn broker_files(config: &ZkMinerConfig) -> Vec<PathBuf> {
+    let Some(broker) = &config.broker else {
+        return Vec::new();
+    };
+    let mut files = vec![broker.config.clone()];
+    if let Ok(keys) = zkminer_witness_host::broker_proc::broker_key_files(&broker.config) {
+        files.extend(
+            keys.into_iter()
+                .filter(|k| !zkminer_witness_host::broker_proc::is_miner_secret(k, config)),
+        );
+    }
+    files
 }
 
 /// Windows: page the crashes recorded since the last start (`windows_crash`), each once.
@@ -4474,13 +7419,120 @@ fn page_previous_crashes() {
     }
 }
 
+/// A run held to its locks by a config it could not read (a drive or share not there yet at boot):
+/// the config read again every `start_config::REREAD_EVERY`. Once it reads as the last config that
+/// started, which the run uses, claims resume (`CONFIG-READ`); read as anything else, the run goes on
+/// claiming nothing and pages once that a start is needed to use it.
+fn spawn_config_reread(config_path: Option<PathBuf>) {
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval_at(
+            tokio::time::Instant::now() + start_config::REREAD_EVERY,
+            start_config::REREAD_EVERY,
+        );
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let path = config_path.clone();
+            let Ok(again) =
+                tokio::task::spawn_blocking(move || start_config::reread(path.as_deref())).await
+            else {
+                continue;
+            };
+            match again {
+                start_config::Reread::Unreadable => continue,
+                start_config::Reread::Resume => {
+                    HELD_LOCKS_ONLY.fetch_and(!HELD_CONFIG, std::sync::atomic::Ordering::SeqCst);
+                    let page = "PAGE: CONFIG-READ — the config reads again, as the last config \
+                                that started, which this run uses: claiming again"
+                        .to_string();
+                    tracing::warn!("{page}");
+                    note_page(page);
+                }
+                start_config::Reread::Changed(why) => {
+                    let page = crate::logging::clean_line(&format!(
+                        "PAGE: CONFIG-REFUSED — the config that could not be read at the start: \
+                         {why}. Until then this run drives its locks and claims nothing"
+                    ));
+                    tracing::error!("{page}");
+                    note_page(page);
+                }
+            }
+            break;
+        }
+    });
+}
+
 pub async fn run(
     config_path: Option<&Path>,
     headless: bool,
     watch: Option<WatchOnly>,
 ) -> Result<()> {
-    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
+    // Windows: a temporary or mandatory profile keeps nothing of the miner's (refused before its
+    // "no config: run `zkminer init`", which would make a key Windows deletes); a roaming one
+    // carries the key to a server and every PC the account signs in to (warned).
+    #[cfg(windows)]
+    if let Some(flags) = zkminer_config::wallet::profile_type() {
+        let home = dirs::home_dir().unwrap_or_default();
+        match zkminer_config::wallet::profile_verdict(flags, &home) {
+            Err(why) => anyhow::bail!("{why}"),
+            Ok(Some(warning)) => tracing::warn!("{warning}"),
+            Ok(None) => {}
+        }
+    }
+    // Windows: a click in a classic console window must not hold the miner's console output
+    // (QuickEdit off until it exits; `console::before_exit` puts the mode back).
+    #[cfg(windows)]
+    crate::console::quick_edit_off_for_run();
+    // Windows: out of power throttling (EcoQoS), as each worker is when it starts.
+    #[cfg(windows)]
+    zkminer_prover::windows_sandbox::opt_out_of_power_throttling_here();
+    // With locks on record a refused config does not end the start: the run drives them, claiming
+    // nothing, on the config clamped or on the last one that started (`start_config`). A
+    // watch-only run holds nothing.
+    let locks = if watch.is_none() {
+        start_config::LocksOnRecord::read()
+    } else {
+        Default::default()
+    };
+    let (config, config_text) = match start_config::next_start(config_path, &locks) {
+        start_config::NextStart::Good(config, text, ignored) => {
+            if let Some(page) = ignored {
+                let page = crate::logging::clean_line(&page);
+                tracing::error!("{page}");
+                note_page(page);
+            }
+            (config, text)
+        }
+        start_config::NextStart::HeldOnly {
+            config,
+            page,
+            unreadable,
+        } => {
+            hold_locks_only(HELD_CONFIG);
+            let page = crate::logging::clean_line(&page);
+            tracing::error!("{page}");
+            note_page(page);
+            if unreadable {
+                spawn_config_reread(config_path.map(Path::to_path_buf));
+            }
+            (config, None)
+        }
+        start_config::NextStart::Refused(e) => {
+            // In the log file, `pages.log` and the event log too, not on stderr alone.
+            tracing::error!(
+                "{}",
+                crate::logging::clean_line(&format!(
+                    "PAGE: CONFIG-REFUSED — the miner did not start: {e:#}"
+                ))
+            );
+            return Err(e);
+        }
+    };
+    // Before any process is started: no copy of the key in what they inherit.
+    take_key_env(&config);
     warn_dangerous_overrides();
+    // The per-job share is read now, so a refused value is said beside the other overrides.
+    collateral::note_fraction();
     REFUSE_NONACTIVE_CONFIG.store(
         config.prover.refuse_nonactive_programs,
         std::sync::atomic::Ordering::Relaxed,
@@ -4497,13 +7549,59 @@ pub async fn run(
     if let Some(why) = zkminer_prover::discovery::sp1_metal_status() {
         tracing::info!("{why}");
     }
-    config.validate_for_chain()?;
+    // Windows: nothing is started or sent with a configuration or key file that someone else, or
+    // a Low-integrity process of this account, could have replaced (`config_replace_refusal`).
+    // With locks on record the start goes on held-locks-only, as for a refused config
+    // (`start_config`), on what of it may be trusted (`replaceable_config_held`).
+    #[cfg(windows)]
+    let (config, config_text) = match config_replace_refusal(config.source.as_deref(), &config) {
+        None => (config, config_text),
+        Some(why) => {
+            let prover = JobJournal::peek_checked().ok().and_then(|j| j.prover);
+            let config_file_refused = config
+                .source
+                .as_deref()
+                .is_some_and(|path| config_file_replaceable(path).is_some());
+            let held = replaceable_config_held(
+                why,
+                config,
+                &locks,
+                config_file_refused,
+                load_trusted_last_good,
+                |config| held_key_usable(config, prover),
+            );
+            match held {
+                Err(text) => {
+                    tracing::error!(
+                        "{}",
+                        crate::logging::clean_line(&format!("PAGE: CONFIG-REPLACEABLE — {text}"))
+                    );
+                    anyhow::bail!("{text}");
+                }
+                Ok((config, page)) => {
+                    hold_locks_only(HELD_CONFIG);
+                    let page = crate::logging::clean_line(&page);
+                    tracing::error!("{page}");
+                    note_page(page);
+                    // Not kept as the last config that started (`start_config::save_last_good`).
+                    (config, None)
+                }
+            }
+        }
+    };
     // Windows, with Low-integrity workers: the key file, `.env` and the journal unreadable to them.
     #[cfg(windows)]
     protect_secrets(&config);
     // Windows: a service account `main` was told to let through, or an elevated token, paged.
     #[cfg(windows)]
     zkminer_prover::windows_sandbox::page_account_risk();
+    // Windows, with Low-integrity workers: the console host of the miner's terminal labelled as the
+    // miner is, so that no worker can end it and the terminal with it (a warning if it cannot be).
+    #[cfg(windows)]
+    zkminer_prover::windows_sandbox::protect_console_host();
+    // And under a service, the service host that started it (NSSM), which a worker could end.
+    #[cfg(windows)]
+    zkminer_prover::windows_sandbox::protect_service_host();
     // Windows, as a service: a password that can expire fails a later start's logon (OJ-1).
     #[cfg(windows)]
     if zkminer_prover::windows_account::is_service_logon().unwrap_or(false) {
@@ -4516,33 +7614,65 @@ pub async fn run(
     // Windows: a crash of an earlier run, which its crash handler recorded.
     #[cfg(windows)]
     page_previous_crashes();
-    // Windows, an `env` key: a copy of its variable kept in the registry outlives its removal from
-    // this process, readable there by every user of this PC (the machine's or a service's
-    // environment) or by every process of this one (`setx`). Not a refusal: the key is out
-    // already, and refusing would only leave held locks undriven.
+    // Windows: a copy of the key's variable kept in the registry outlives its removal from this
+    // process, readable there by every user of this PC (the machine's or a service's environment)
+    // or by every process of this one (`setx`), under any name the key is or was given as, whatever
+    // the key source (a copy outlives a move of the key to a key file). Paged here; Low workers,
+    // which can read every one of them, are refused beside it (`windows_sandbox::protect_secrets`).
     #[cfg(windows)]
-    if config.wallet.key_source == "env" {
-        for copy in zkminer_config::wallet_win::persisted_key_env_copies(&config.wallet.key_env_var)
-        {
-            let steps = zkminer_config::wallet::key_env_move_steps(
-                &config.wallet.key_env_var,
-                &copy.location,
-            );
+    for var in zkminer_config::wallet::key_env_names(&config.wallet) {
+        for copy in zkminer_config::wallet_win::persisted_key_env_copies(&var) {
+            let steps =
+                zkminer_config::wallet::key_env_copy_steps(&config.wallet, &var, &copy.location);
             if copy.machine_wide {
                 tracing::error!(
-                    "PAGE: KEY-IN-MACHINE-ENVIRONMENT — {} holds the signing key's variable, \
-                     which every user of this PC can read; move the key to a key file only the \
+                    "PAGE: KEY-IN-MACHINE-ENVIRONMENT — {} holds a copy of the key's variable, \
+                     which every user of this PC can read. The key belongs in a key file only the \
                      miner's account can read: {steps}",
                     copy.location
                 );
             } else {
                 tracing::warn!(
-                    "{} holds the signing key's variable, which every process of this user can \
-                     read, Low-integrity workers included; move the key to a key file: {steps}",
+                    "{} holds a copy of the key's variable, which every process of this user can \
+                     read, Low-integrity workers included. The key belongs in a key file: {steps}",
                     copy.location
                 );
             }
         }
+    }
+    // Windows: PowerShell logging turned on by policy keeps a key typed into PowerShell in an event
+    // log others read. Paged once for a key (the miner cannot tell whether it went through
+    // PowerShell): acknowledged like any page, and said again only for another key; not a refusal.
+    #[cfg(windows)]
+    if let Some(text) = zkminer_config::wallet::powershell_logging_text(
+        &config.wallet,
+        &zkminer_config::wallet_win::powershell_logging(),
+    ) {
+        let address = load_signer(&config.wallet)
+            .ok()
+            .map(|s| format!("{:?}", s.address()));
+        if first_said_for(
+            &ZkMinerConfig::default_dir().join("powershell-log-said"),
+            address.as_deref(),
+        ) {
+            let msg = format!("PAGE: KEY-IN-POWERSHELL-LOG — {text}");
+            tracing::error!("{msg}");
+            note_page(msg);
+        }
+    }
+    // A key file in a folder a sync client uploads (OneDrive, a SharePoint library, Dropbox...):
+    // `init` refuses one, but a key file moved there later was uploaded with no word. Paged; not a
+    // refusal (the key is loaded already, and refusing would leave held locks undriven).
+    if let Some(msg) = key_in_cloud_folder_page(&config.wallet) {
+        tracing::error!("{msg}");
+        note_page(msg);
+    }
+    // Windows: a key file other accounts of this PC can open (its DACL: the label set on it keeps
+    // out only this user's Low-integrity workers). Paged as on Linux; not a refusal.
+    #[cfg(windows)]
+    if let Some(msg) = zkminer_config::wallet::key_file_readable_page(&config.wallet) {
+        tracing::error!("{msg}");
+        note_page(msg);
     }
     // Linux: a key file, or the unit's environment file, that other users of the host can read
     // or change (review r6 LS1). Not a refusal, as on Windows.
@@ -4551,11 +7681,21 @@ pub async fn run(
         tracing::error!("{msg}");
         note_page(msg);
     }
+    // Linux: a secret of the miner where a worker's confinement lets it read (beside a worker,
+    // below /opt or /usr, on the library path). Paged, and no worker that runs guests is started
+    // while it lies there, as on Windows beside a secret that could not be labelled.
+    #[cfg(target_os = "linux")]
+    for msg in file_access::worker_reach_pages(&config) {
+        tracing::error!("{msg}");
+        note_page(msg);
+    }
     if let Some(banner) = config.dev_mode_banner() {
         tracing::warn!("{banner}");
     }
     if watch.is_none() {
         hold_instance_lock("miner")?;
+        // Which config this miner runs on, for `zkminer stop --keep-locks` (`start_config`).
+        start_config::record_running_config(config_path);
         // Another miner of this user (another user's may well have its own key): a warning, as
         // it may use another key of ours too.
         let others = super::signer_guard::other_running_miners_of_this_user();
@@ -4609,12 +7749,14 @@ pub async fn run(
     // written beside the file: refusing to start would leave every held lock undriven until slashed.
     // A watch-only run holds nothing, and the journal on disk belongs to the miner that may be
     // running beside it: it starts empty and never saves (see `save_journal_or_warn`).
-    let loaded_journal = if watch.is_none() {
+    let mut journal_unusable = false;
+    let mut loaded_journal = if watch.is_none() {
         match JobJournal::load_checked() {
             Ok(j) => j,
             Err(e) => {
                 let aside = JobJournal::write_aside(&JobJournal::default_path());
-                HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                journal_unusable = true;
+                hold_locks_only(HELD_JOURNAL);
                 let msg = format!(
                     "PAGE: JOURNAL-UNUSABLE {e} — driving held locks only (found on chain and in the retention \
                      store): no new claim is taken, and this run's journal is written to {} (the file is left as \
@@ -4631,8 +7773,14 @@ pub async fn run(
     };
     let splash = zkminer_tui::splash::Splash::start(!headless);
     splash.status("Connecting to the chain");
+    // A worker is never taken for the node at a loopback rpc_url (the chain client's listener
+    // check), whatever its process shows of itself.
+    #[cfg(windows)]
+    zkminer_chain::rpc_path::listener::set_worker_pids(zkminer_prover::netwatch::worker_job_pids);
     let queue_horizon_secs = config.prover.queue_horizon_secs;
     collateral::set_stake_fraction(config.prover.max_locked_stake_fraction);
+    slash_latch::set_budget_fraction(config.prover.daily_penalty_budget_fraction);
+    slash_latch::set_budget_days_before_stop(config.prover.penalty_budget_days_before_stop);
     let client = match watch {
         Some(w) => {
             WATCH_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4640,11 +7788,9 @@ pub async fn run(
             // client signs with a throwaway key behind a transport that refuses every send.
             let address = match w.address {
                 Some(a) => {
-                    // No key is read, so `load_signer` does not scrub its variable: do it here, so
-                    // no worker (whatever the variable is named) inherits it.
-                    if config.wallet.key_source == "env" {
-                        zkminer_config::wallet::scrub_env_var(&config.wallet.key_env_var);
-                    }
+                    // No key is read: what `take_key_env` kept of it at the start is dropped (the
+                    // variable left the environment there, so no worker inherits it).
+                    zkminer_config::wallet::forget_taken_key();
                     a
                 }
                 None => load_signer(&config.wallet)?.address(),
@@ -4664,7 +7810,54 @@ pub async fn run(
             );
             ChainClient::new_watch_only(&config, address).await?
         }
-        None => ChainClient::new(&config, load_signer(&config.wallet)?).await?,
+        // With locks on record, an endpoint that does not answer yet (a start at boot or logon,
+        // before the network is up) is waited for instead of ending the run (`start_reach`).
+        None => {
+            // A key that cannot be loaded (a variable not set in this session, a file moved) ends
+            // the start, paged with what it leaves undriven (`start_config`).
+            let signer = match load_signer(&config.wallet) {
+                Ok(signer) => signer,
+                Err(e) => {
+                    let page = start_config::refused_page(
+                        &locks,
+                        "the signing key could not be loaded",
+                        &e,
+                    );
+                    tracing::error!("{page}");
+                    return Err(e);
+                }
+            };
+            match start_reach::connect(
+                &config,
+                signer,
+                &loaded_journal,
+                journal_unusable,
+                Some(&splash),
+            )
+            .await
+            {
+                Ok(client) => client,
+                Err(e) => {
+                    if let Some(stopped) = e.downcast_ref::<start_reach::StoppedWaiting>() {
+                        let code = stopped.code;
+                        // The banner erased first, so the report prints on a clean line.
+                        drop(splash);
+                        log_said(&stopped.report);
+                        say_out(&stopped.report);
+                        // Written out first (console and log file, bounded).
+                        crate::console::before_exit();
+                        std::process::exit(code);
+                    }
+                    let page = start_config::refused_page(
+                        &locks,
+                        "the chain endpoint or its settings were refused",
+                        &e,
+                    );
+                    tracing::error!("{page}");
+                    return Err(e);
+                }
+            }
+        }
     };
     // Review 7 WR-1: a journal whose locks belong to another address (the key changed: a new key
     // file, a config rewritten) is not taken over: recovery would drop each of those locks as
@@ -4687,12 +7880,85 @@ pub async fn run(
             }
             if let Some(previous) = loaded_journal.prover {
                 crate::journal::set_previous_owner(previous);
+                // Its entries were that address's locks, never this one's (`lock_end`).
+                crate::journal::set_taken_over(loaded_journal.entries.keys().copied());
             }
         }
         crate::journal::set_owner(client.address);
+        // A journal written on another machine (a copy of the home) takes up no lock it does not
+        // record, and keeps that machine's stamp, until a start with `--adopt`.
+        let this_machine = machine::this_machine();
+        let adopting = ADOPT_UNRECORDED.load(std::sync::atomic::Ordering::SeqCst);
+        crate::journal::set_machine(this_machine.clone(), adopting);
+        let mut copy_of_home = None;
+        if let Some(other) = loaded_journal
+            .written_elsewhere(this_machine.as_deref())
+            .map(str::to_string)
+        {
+            if adopting {
+                tracing::warn!(
+                    "the job journal was written on another machine ({other}); --adopt: it is this \
+                     machine's from now, and the locks of this key claimed before this start are \
+                     taken up whether it records them or not"
+                );
+                loaded_journal.machine = this_machine.clone();
+            } else {
+                copy_of_home = Some(other);
+            }
+        }
+        // Kept as the last config that started, for a later start whose config is refused while
+        // it holds locks (`start_config`). Not one this run clamped or fell back to.
+        if config_text.is_some() {
+            start_config::save_last_good(&config, config_text.as_deref());
+        }
+        // Each new entry records this deployment, and the journal's entries of another one are
+        // kept for a miner of it: neither driven nor dropped here.
+        crate::journal::set_deployment(client.chain_id, client.hemi_prove);
+        if let Some(msg) = loaded_journal.set_aside_other_deployments(
+            client.chain_id,
+            client.hemi_prove,
+            zkminer_chain::client::chain_now_floor(),
+        ) {
+            tracing::error!("{msg}");
+            note_page(msg);
+        }
+        // A copy of the home (a cloned virtual machine or disk) holds the locks of the miner it
+        // came from, which may be proving them: this run neither drives nor releases them (a stop
+        // released them at the penalty) and claims nothing, until recovery has read the chain's
+        // history and found no lock of the key the journal does not record (a moved home), or a
+        // start with `--adopt`.
+        if let Some(other) = copy_of_home {
+            JOURNAL_FROM_ELSEWHERE.store(true, std::sync::atomic::Ordering::SeqCst);
+            slash_latch::set_copy_hold(true);
+            let aside = loaded_journal.set_aside_for_copy();
+            let cutoffs = aside
+                .iter()
+                .take(8)
+                .map(|(j, d)| format!("{} by {}", short_id(*j), zkminer_chain::exit::fmt_unix(*d)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = format!(
+                "PAGE: SECOND-SENDER — the job journal was written on another machine ({other}; this \
+                 one is {}): a copy of this home. Its {} lock(s) ({cutoffs}) are neither proven nor \
+                 released here and nothing is claimed, until recovery has read the chain's history \
+                 and found no lock of this key the journal does not record (a moved home: they are \
+                 then taken up), or a start with `zkminer run --adopt`. If another miner runs with \
+                 this key, stop THIS one (`zkminer stop` releases none of them)",
+                this_machine.as_deref().unwrap_or("not known"),
+                aside.len(),
+            );
+            tracing::error!("{msg}");
+            note_page(msg);
+        }
+        // The locks this journal records are this miner's: one whose entry a later pass removes
+        // (a release reported on a lagging read) and finds still locked is not another miner's.
+        for id in loaded_journal.entries.keys() {
+            crate::journal::note_claimed_here(*id);
+        }
     }
     // Before the first state read, which it watches; a watch-only run never writes it.
     slash_latch::init(client.chain_id, client.address, !watch_only());
+    restore_divergence();
 
     splash.status("Verifying the deployment contracts");
     // Before ANY transaction (handoff §13 tests 1-2): the configured stack must be the live
@@ -4708,7 +7974,8 @@ pub async fn run(
             }
         }
         Err(e) => tracing::error!(
-            "PAGE: deployment verification failed ({e:#}) — NOT claiming new jobs; locks already \
+            "PAGE: DEPLOYMENT-UNVERIFIED — deployment verification failed ({e:#}) — NOT claiming new \
+             jobs; locks already \
              held are still recovered and driven. Re-checked every {}s.",
             DEPLOYMENT_RETRY.as_secs()
         ),
@@ -4716,10 +7983,33 @@ pub async fn run(
     // Resolve the RISC Zero groth16 seal selector (config override or the linked risc0's default,
     // 0x2f34b762 for 3.2) BEFORE verifying it against the live verifier: verifying the default while seals are
     // later prefixed with an override would pass the check and then revert every fulfil.
+    // One that does not parse does not end a start with locks on record (they would go undriven
+    // to their slash): the run drives them on the linked risc0's selector, the only one its
+    // workers' proofs verify under, and claims nothing.
     let sel = match config.prover.risc0_groth16_selector.as_deref() {
-        Some(s) => parse_seal_selector(s).ok_or_else(|| {
-            anyhow::anyhow!("prover.risc0_groth16_selector {s:?} is not a 4-byte hex selector")
-        })?,
+        Some(s) => match parse_seal_selector(s) {
+            Some(sel) => sel,
+            None => {
+                let why = crate::logging::clean_line(&format!(
+                    "prover.risc0_groth16_selector {s:?} is not a 4-byte hex selector"
+                ));
+                if !locks.any() {
+                    tracing::error!("PAGE: CONFIG-REFUSED — the miner did not start: {why}");
+                    anyhow::bail!("{why}");
+                }
+                hold_locks_only(HELD_SELECTOR);
+                let default = risc0_groth16_default_selector();
+                let page = format!(
+                    "PAGE: CONFIG-REFUSED — {why}. The locks on record are driven (RISC Zero seals \
+                     carry the linked risc0's selector 0x{}) and nothing new is claimed: fix or \
+                     remove the setting and start the miner again",
+                    alloy::hex::encode(default)
+                );
+                tracing::error!("{page}");
+                note_page(page);
+                default
+            }
+        },
         None => risc0_groth16_default_selector(),
     };
     let _ = SEAL_SELECTOR.set(sel);
@@ -4745,7 +8035,9 @@ pub async fn run(
     // through) say why up front, whatever the chain answers below; the check itself then refuses the
     // adapter with the same text on every re-check.
     if let Some(missing) = risc0_verifier_pin_startup_notice(risc0_seal_selector()) {
-        tracing::error!("PAGE: risczero.groth16.v1 cannot be served yet — {missing}");
+        tracing::error!(
+            "PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 cannot be served yet — {missing}"
+        );
     }
     splash.status("Verifying the RISC Zero verifier contract");
     // NOT fatal: a held lock must still be recovered (fulfilled, kept through a Disabled window, or
@@ -4762,7 +8054,8 @@ pub async fn run(
             alloy::hex::encode(risc0_seal_selector())
         ),
         Err(e) => tracing::error!(
-            "PAGE: risczero.groth16.v1 verification failed ({e:#}) — NOT claiming risc0 jobs; locks \
+            "PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 verification failed ({e:#}) — NOT claiming \
+             risc0 jobs; locks \
              already held are still recovered and driven. Re-checked every few minutes."
         ),
     }
@@ -4845,6 +8138,65 @@ pub async fn run(
     // proved at a smaller size.
     pool.use_sp1_shard_caps(zkminer_prover::sp1_shard_caps::default_path());
     pool.use_host_peaks(zkminer_prover::host_peaks::default_path());
+    // Windows: the folders the operator names for the workers to write (`[retention] segment_dir`,
+    // `SP1_GROTH16_QUEUE_DIR`): not where the Low workers could plant what the miner runs, not in a
+    // cloud-synced folder, and the queue not one another account can write (it could hold a slot
+    // file and stop every SP1 final wrap: the server waits without end). Refused now, not at the
+    // first worker (`run::worker_folders`, which `doctor` and `stop --keep-locks` run too); a
+    // missing queue directory is made this account's alone first, so no other account makes it.
+    // With locks on record the miner does not exit, which would leave each to its deadline: it
+    // drives them, taking no new claim and, when the queue is refused, starting no SP1 worker.
+    // (Merge note: on the branch with `run/start_config.rs`, this is its held-locks-only path.)
+    #[cfg(windows)]
+    let no_sp1 = {
+        if let Some(queue) = worker_folders::queue_dir() {
+            if std::fs::symlink_metadata(&queue).is_err() {
+                zkminer_config::wallet::create_private_dir(&queue).map_err(|e| {
+                    anyhow::anyhow!("SP1_GROTH16_QUEUE_DIR {}: {e}", queue.display())
+                })?;
+            }
+        }
+        let refused = worker_folders::refusals(&config);
+        // An earlier build labelled what these settings name Low-writable before any refusal
+        // existed; that label is taken off first (`take_back_own_low_label`), and said.
+        if zkminer_prover::windows_sandbox::low_il_workers() {
+            let named = config.retention.as_ref().map(|r| r.segment_dir.clone());
+            for dir in named.into_iter().chain(worker_folders::queue_dir()) {
+                if zkminer_prover::windows_sandbox::low_writable_dir_refusal(&dir).is_none() {
+                    continue;
+                }
+                match zkminer_prover::windows_sandbox::take_back_own_low_label(&dir) {
+                    Ok(false) => {}
+                    Ok(true) => tracing::warn!(
+                        "{} carried the Low label an earlier build of the miner put on it, now taken \
+                         off it and everything below it: delete every file in it you did not install and \
+                         unpack the release over it, since a Low-integrity process may have changed or \
+                         added files while it was there",
+                        dir.display()
+                    ),
+                    Err(e) => tracing::warn!(
+                        "{} carries the Low label an earlier build of the miner put on it, and it \
+                         could not be taken off ({e}): `icacls \"{}\" /setintegritylevel (OI)(CI)M`, \
+                         then delete every file in it you did not install and unpack the release over it",
+                        dir.display(),
+                        dir.display()
+                    ),
+                }
+            }
+        }
+        let locks = locks.any() || held_locks_only();
+        let no_sp1 = worker_folders::start_verdict(&refused, locks)
+            .map_err(|why| anyhow::anyhow!("{why}"))?;
+        if !refused.is_empty() {
+            hold_locks_only(HELD_DIRECTORY);
+            let msg = worker_folders::held_locks_page(&refused, no_sp1);
+            tracing::error!("{msg}");
+            note_page(msg);
+        }
+        no_sp1
+    };
+    #[cfg(not(windows))]
+    let no_sp1 = false;
     // A risc0 worker confines itself before its first guest, to what it is told of now: for witness
     // proofs, the retention store it reads `W` from and the segment directories it writes.
     if let Some(r) = &config.retention {
@@ -4853,11 +8205,19 @@ pub async fn run(
     // And there its inline proofs' segments go too (else under `~/.zkminer`): where the claim gate
     // reserves their disk.
     segment_disk::set_inline_root(config.retention.as_ref().map(|r| r.segment_dir.as_path()));
+    // Windows: a claim does not count on the page file growing into the segment space reserved.
+    zkminer_prover::memory::set_disk_held(segment_disk::disk_held);
     // Watch-only proves nothing, and only measures what this build serves: no worker for another
     // backend (SP1's has host-wide startup effects: it installs its bundled `sp1-gpu-server` and
     // reaps orphaned servers' sockets, beside whatever miner runs on this host).
     if watch_only() {
         pool.only_backends(served_backends());
+    } else if no_sp1 {
+        pool.only_backends(
+            served_backends()
+                .into_iter()
+                .filter(|b| *b != zkminer_prover_protocol::BACKEND_SP1),
+        );
     }
     splash.status("Looking for GPUs and prover workers");
     let status = splash.status_line();
@@ -4879,6 +8239,8 @@ pub async fn run(
     }
     let found = zkminer_tui::splash::found_summary(&pool.started_provers());
     let mut startup_problems = pool.startup_problems().to_vec();
+    // Whether the start pages that nothing here proves (below; `NO_PROVER_AT_START`).
+    let mut nothing_proves_paged = false;
     // What each card can prove, and why not, in every mode: the log has every row, the dashboard's
     // activity log and the splash the ones that need attention.
     {
@@ -4913,8 +8275,10 @@ pub async fn run(
             }
         }
         if !super::capability::anything_proves(&rows) && !watch_only() {
+            nothing_proves_paged = true;
             tracing::error!(
-                "PAGE: nothing on this host can prove a job this miner claims, so it will claim \
+                "PAGE: NOTHING-PROVES — nothing on this host can prove a job this miner claims, so it will \
+                 claim \
                  none. See the lines above, or run `zkminer doctor`."
             );
         }
@@ -4939,23 +8303,39 @@ pub async fn run(
         }
     }
     init_worker_pool(pool);
+    // The brain pages again when no prover is left here while it runs (`NoProverPage`): not for
+    // the state this page already stands for.
+    NO_PROVER_AT_START.store(
+        nothing_proves_paged && provers_here(&backend_sources(), &served_backends()).is_empty(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    // The fulfils and releases the last run sent for its locks (to the router the deployment check
+    // just read), taken back before this run sends anything: the uploaders' top-ups below come from
+    // this key. Like the held locks themselves, they are driven whatever that check said.
+    if !client.is_watch_only() {
+        adopt_recorded_sends(&client, &loaded_journal).await;
+    }
     // The Keccak STARK CPU unit, now that the pool that holds it exists (its ids' adapters were
     // checked above).
     check_pq_unit().await;
     // The Keccak STARK session uploader keys; what the last run recorded at their nonces is
-    // settled in the background.
-    pq::init_uploaders(
+    // settled in the background, and the keys are then kept funded (watched below).
+    let pq_funding_handle = pq::init_uploaders(
         &client,
         &config,
         zkminer_prover::engine::worker_pool().map_or(1, |p| p.proving_gpu_count()),
+        &state,
     );
     // SP1's one-time setup, in the background: SP1 jobs are not claimed until it is done (see the
     // pre-claim gate), and everything else proceeds meanwhile. Not when watching: it proves on the
     // GPU, and a watch-only run proves nothing.
     if !watch_only() {
         // On the splash, where a first run's downloads can be watched; headless, the background
-        // warm-up below does it while mining starts. It also retries what fails here.
-        if !headless {
+        // warm-up below does it while mining starts. It also retries what fails here. Not with
+        // locks on record: the set-up can take as long as its downloads and kernel builds, and
+        // until the brain starts nothing proves, fulfils or releases them (a lock kept by a
+        // keep-locks stop has ten minutes' allowance for the restart).
+        if setup_on_splash(headless, &loaded_journal, held_locks_only()) {
             let status = splash.status_line();
             let backends = [
                 zkminer_prover_protocol::BACKEND_SP1,
@@ -4971,17 +8351,25 @@ pub async fn run(
         spawn_sp1_warmup();
     }
 
-    // Long enough to read: once the TUI opens the splash is gone.
+    // Long enough to read: once the TUI opens the splash is gone. Not with locks on record, which
+    // wait for nothing: then each is logged instead.
     if !headless {
+        let pause = !locks_on_record(&loaded_journal, held_locks_only());
         for problem in &startup_problems {
             splash.status(format!("Problem: {problem}"));
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            if pause {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            } else {
+                tracing::warn!("start-up problem: {problem}");
+            }
         }
     }
     splash.status(format!("Reading GPU details (found {found})"));
     // Hardware probe — runs on a blocking thread to avoid freezing the system.
-    // NVML init + device queries + sysfs reads can take seconds on idle GPUs.
-    let (hw, tuning) = tokio::task::spawn_blocking(|| {
+    // NVML init + device queries + sysfs reads can take seconds on idle GPUs. Bounded: a driver
+    // call that never returns (a wedged card) must not keep the journal's locks from the brain,
+    // which this start reaches only after it; the dashboard then shows no hardware details.
+    let probe = tokio::task::spawn_blocking(|| {
         let hw = zkminer_tui::hardware::probe_static();
         let tuning: Vec<zkminer_tui::gpu_tuning::GpuTuningState> =
             zkminer_tui::gpu_tuning::probe_tuning_caps(&hw)
@@ -4989,9 +8377,27 @@ pub async fn run(
                 .map(zkminer_tui::gpu_tuning::GpuTuningState::new)
                 .collect();
         (hw, tuning)
-    })
-    .await
-    .expect("hardware probe panicked");
+    });
+    let (hw, tuning) = match tokio::time::timeout(HARDWARE_PROBE_DEADLINE, probe).await {
+        Ok(Ok(probed)) => probed,
+        // The details are the dashboard's only: a probe that panicked (its page says where) must
+        // not end the start before the journal's locks are driven.
+        Ok(Err(e)) => {
+            tracing::warn!(
+                "the GPU hardware probe failed ({e}): starting without the dashboard's hardware \
+                 details"
+            );
+            Default::default()
+        }
+        Err(_) => {
+            tracing::warn!(
+                "the GPU hardware probe (driver queries) did not finish within {}s: starting \
+                 without the dashboard's hardware details",
+                HARDWARE_PROBE_DEADLINE.as_secs()
+            );
+            Default::default()
+        }
+    };
 
     // Initialize state — brief write lock, no I/O.
     {
@@ -5068,6 +8474,9 @@ pub async fn run(
         apply_device_toggles(
             &mut s,
             &zkminer_config::devices::DeviceToggles::default_path(),
+            pool.as_ref()
+                .map(|p| p.device_bus_ids())
+                .unwrap_or_default(),
         );
         // Default TRUE: every open-market job is journal-bound, and each is claimed only when the
         // journal its (program, input) measured satisfies its binding.
@@ -5097,10 +8506,10 @@ pub async fn run(
                     s.block_number = block;
                 }
                 if let Some(eth) = data.eth_balance {
-                    s.eth_balance = Some(eth.to::<u128>());
+                    s.eth_balance = Some(eth.saturating_to::<u128>());
                 }
                 if let Some(hemi) = data.hemi_balance {
-                    s.hemi_balance = hemi.to::<u128>();
+                    s.hemi_balance = hemi.saturating_to::<u128>();
                 }
                 if let Some(stake) = data.stake {
                     // Surface the collateral picture at startup and warn if most of it is
@@ -5363,8 +8772,7 @@ pub async fn run(
                     // a deposit per job per address and is the documented residual; a fully
                     // Sybil-proof fix needs on-chain re-discovery or stake-weighting.) The global cap
                     // then bounds the aggregate, still dropping the cheapest across whoever remains.
-                    enforce_per_caller_cap(&mut s.open_jobs, MAX_OPEN_JOBS_PER_CALLER);
-                    retain_top_by_key(&mut s.open_jobs, MAX_OPEN_JOBS, open_rank);
+                    cap_open_set(&mut s.open_jobs);
                 }
                 // Event-driven pruning: a job claimed (by ANYONE — including our
                 // own claim, where this is an idempotent no-op) or cancelled is no longer
@@ -5441,6 +8849,9 @@ pub async fn run(
             tokio::time::Instant::now() + std::time::Duration::from_secs(7),
             std::time::Duration::from_secs(15),
         );
+        // After a stall (a sleep of the PC, which Windows' clock counts) one refresh, then every
+        // 15 s from it: in Burst mode every refresh missed went out back to back, a 429 storm.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let meter = refresh_client.rpc_meter();
         let mut cycle: u64 = 0;
         // Circuit-breaker state: the wall-clock instant of the last get_refresh_batch
@@ -5488,6 +8899,8 @@ pub async fn run(
                     // A fall held for the chain's events (also one carried over a restart): one
                     // small eth_getLogs, outside every lock; nothing when none is pending.
                     slash_latch::explain_pending(&refresh_client).await;
+                    slash_latch::settle_unread_penalties(&refresh_client).await;
+                    slash_latch::confirm_newest(&refresh_client).await;
                     let mut s = state_refresh.write().await;
                     // Apply each field only if its sub-call succeeded; a single
                     // failed read never wipes the others (they share one snapshot).
@@ -5498,10 +8911,10 @@ pub async fn run(
                         s.block_number = block;
                     }
                     if let Some(eth) = data.eth_balance {
-                        s.eth_balance = Some(eth.to::<u128>());
+                        s.eth_balance = Some(eth.saturating_to::<u128>());
                     }
                     if let Some(hemi) = data.hemi_balance {
-                        s.hemi_balance = hemi.to::<u128>();
+                        s.hemi_balance = hemi.saturating_to::<u128>();
                     }
                     // Stamp last_refresh ONLY when the stake sub-call
                     // actually returned — matching the startup path. `last_refresh` is the
@@ -5559,12 +8972,6 @@ pub async fn run(
         }
     });
 
-    // Before the brain starts, so it sees the claim hold. Not when watching: a watch-only run
-    // proves nothing.
-    if !watch_only() {
-        zkminer_tui::start_benchmark_if_incomplete(&state, !headless).await;
-    }
-
     // The journal is the AUTHORITATIVE record of what we hold on-chain: a breadcrumb is
     // written BEFORE every claim tx and removed only on fulfil or successful release, so it
     // brackets the on-chain lock exactly. `active_jobs` does NOT — a job is pushed there only
@@ -5577,6 +8984,17 @@ pub async fn run(
     let brain_state = state.clone();
     // Read at the start (see `loaded_journal`).
     let journal: SharedJournal = Arc::new(Mutex::new(loaded_journal));
+    // Every fulfil and release this run signs is recorded in its lock's entry before it goes out.
+    if !client.is_watch_only() {
+        client.set_signed_journal(Arc::new(SendRecorder(crate::journal::sends_dir())));
+    }
+    // Before the brain starts, so it sees the claim hold. Not when watching: a watch-only run
+    // proves nothing. With locks kept from the last run, after their proofs: the benchmark takes
+    // every card for its whole suite, and a kept lock waiting behind it can run out of time.
+    if !watch_only() {
+        zkminer_tui::start_benchmark_if_incomplete(&state, !headless, held_locks_proven(&journal))
+            .await;
+    }
     // Locks on record from the last run: awake through startup and recovery, before the first tick.
     keep_awake(
         !journal
@@ -5641,6 +9059,29 @@ pub async fn run(
     // Counter lives in a watch channel so the drain loop can observe escalation while it
     // waits, rather than being committed to a mode chosen at the first signal.
     let (sig_tx, mut sig_rx) = tokio::sync::watch::channel(0u8);
+    // The long-lived tasks, watched from here on: one that ends without having been asked to (a
+    // panic, a return) is paged and the miner stops to be started again (see `supervise`). The
+    // shutdown below aborts each of them through the handle kept here, which is being asked to.
+    let (
+        monitor_handle,
+        event_handle,
+        refresh_handle,
+        brain_handle,
+        watch_handle,
+        pq_funding_handle,
+    ) = {
+        let watched = supervise::Watched::new();
+        let handles = (
+            watched.add(supervise::MONITOR, monitor_handle),
+            watched.add(supervise::MONITOR_EVENTS, event_handle),
+            watched.add(supervise::REFRESH, refresh_handle),
+            watched.add(supervise::BRAIN, brain_handle),
+            watch_handle.map(|h| watched.add(supervise::CHAIN_WATCH, h)),
+            pq_funding_handle.map(|h| watched.add(supervise::PQ_FUNDING, h)),
+        );
+        watched.spawn(sig_tx.clone(), state.clone());
+        handles
+    };
     // Installed ONLY for headless. In TUI mode the terminal is in raw mode (ISIG cleared)
     // and `run_tui` exits on a KEY event, not a signal — a handler here would swallow
     // SIGTERM, leave the miner claiming through the supervisor's whole grace window, and
@@ -5854,16 +9295,23 @@ pub async fn run(
     if headless {
         // Watch-only takes no stop requests (it may share a home with the real miner, which
         // `zkminer stop` would stop).
-        println!(
-            "zkminer running in headless mode. Press Ctrl+C{} to stop (it finishes the jobs in \
-             flight first). SIGTERM (`kill`, `docker stop`, a plain systemd stop) releases every \
-             held job at once, at a 5-30% penalty each.",
+        // Windows, at a console a person is at: the first Ctrl+C keeps the locks.
+        #[cfg(windows)]
+        let first = super::signals_windows::first_interrupt_does();
+        #[cfg(not(windows))]
+        let first = "it finishes the jobs in flight first";
+        let banner = format!(
+            "zkminer running in headless mode. Press Ctrl+C{} to stop ({first}). SIGTERM (`kill`, \
+             `docker stop`, a plain systemd stop) releases every held job at once, each at its release \
+             penalty (5% of its collateral by default).",
             if watch_only() {
                 ""
             } else {
                 " (or run `zkminer stop`)"
             }
         );
+        tracing::info!(target: crate::logging::FILE_ONLY, "{banner}");
+        say_out(&banner);
         // Wait for the FIRST signal.
         #[cfg(any(unix, windows))]
         while *sig_rx.borrow() == 0 {
@@ -5916,18 +9364,46 @@ pub async fn run(
             Some(r) => {
                 // Terminal is restored (raw mode off) and the TUI no longer owns the keyboard.
                 TUI_UP.store(false, std::sync::atomic::Ordering::SeqCst);
-                match r {
-                    Ok(Ok(())) => tracing::warn!("the dashboard closed — stopping (draining)"),
-                    Ok(Err(e)) => {
-                        tracing::error!(
-                            "TUI exited with an error: {e:#} — continuing into shutdown"
-                        )
+                let (how, why) = match &r {
+                    Ok(Ok(())) => (DashboardEnd::Closed, String::new()),
+                    Ok(Err(e)) => (DashboardEnd::Failed, format!("{e:#}")),
+                    Err(e) => (DashboardEnd::Panicked, e.to_string()),
+                };
+                match after_dashboard_end(how, cfg!(windows)) {
+                    AfterDashboard::Drain => {
+                        match how {
+                            DashboardEnd::Closed => {
+                                tracing::warn!("the dashboard closed — stopping (draining)")
+                            }
+                            DashboardEnd::Failed => tracing::error!(
+                                "TUI exited with an error: {why} — continuing into shutdown"
+                            ),
+                            DashboardEnd::Panicked => {
+                                tracing::error!("TUI task failed: {why} — continuing into shutdown")
+                            }
+                        }
+                        raise_stage(&sig_tx, 1);
                     }
-                    Err(e) => {
-                        tracing::error!("TUI task failed: {e} — continuing into shutdown")
+                    AfterDashboard::Headless => {
+                        let gone = dashboard_gone_message(&why, &crate::logging::todays_log_path());
+                        tracing::error!("PAGE: DASHBOARD-GONE — {gone}");
+                        // For a terminal that still shows something (the dashboard panicked).
+                        say_out(&format!("\nDASHBOARD GONE — {gone}."));
+                        // The status line a headless run logs (dropping its handle detaches it).
+                        if config.prover.status_line_secs > 0 {
+                            drop(spawn_status_line(
+                                state.clone(),
+                                Duration::from_secs(config.prover.status_line_secs),
+                            ));
+                        }
+                        // As a headless run: until the first stop (`zkminer stop`, a console event).
+                        while *sig_rx.borrow() == 0 {
+                            if sig_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
-                raise_stage(&sig_tx, 1);
             }
         }
         // Release the signal handler so the drain below still has the abandon/force ladder.
@@ -6059,7 +9535,9 @@ pub async fn run(
         // A witness task works on its lock without a claimed row until its claim's receipt is in
         // (the claim is sent, and the drain must wait for it and then for its proof, as for an
         // inline claim in flight): a lock a witness task owns is never idle. Read here, not from
-        // the kept list, which the brain refreshes a tick late.
+        // the kept list, which the brain refreshes a tick late. Nor is one whose lifecycle task is
+        // alive without its row yet (recovery re-driving a kept lock reads its record and view
+        // first): abandoned, it was released at the penalty while its lifecycle went on proving it.
         let idle_held: std::collections::HashSet<B256> = {
             let s = state.read().await;
             idle_locks(
@@ -6067,6 +9545,9 @@ pub async fn run(
                 |id| s.active_jobs.iter().any(|j| j.info.job_id == id),
                 |id| witness_rt.as_ref().is_some_and(|w| w.drives_lock(id)),
             )
+            .into_iter()
+            .filter(|id| !supervise::lifecycle_alive(*id))
+            .collect()
         };
         let now_s = zkminer_chain::client::chain_now();
         // "Already past" decisions use the LOWER estimate, and only ABANDON can re-read the live
@@ -6126,7 +9607,41 @@ pub async fn run(
                 }
             }
         }
-        if !outstanding.is_empty() && outstanding.iter().all(|id| idle_held.contains(id)) {
+        // A stop begun because a task of the miner died (`supervise`): the proofs in flight finish as
+        // in any drain, and once nothing in this process works on what is left (or the drain's time
+        // is up) it is kept for the next start, whose recovery drives it, where an operator's drain
+        // would release it. Asked of the tasks themselves (a lifecycle, a witness task, a release
+        // being sent): the kept list above is the brain's, which may be the task that died.
+        let restart = supervise::restart_wanted();
+        if restart {
+            let working = outstanding
+                .iter()
+                .filter(|id| {
+                    supervise::lifecycle_alive(**id)
+                        || ReleaseGuard::running(**id)
+                        || witness_rt.as_ref().is_some_and(|w| w.drives_lock(**id))
+                })
+                .count();
+            if (working == 0 || std::time::Instant::now() >= drain_deadline)
+                && move_ladder_phase(
+                    &[PHASE_MINING, PHASE_DRAINING, PHASE_KEEPING],
+                    PHASE_KEEPING,
+                )
+                .is_ok()
+            {
+                tracing::warn!(
+                    "drain ended with {working} job(s) still worked on: keeping the locks held for \
+                     the next start"
+                );
+                kept = true;
+                break;
+            }
+        }
+        // (Not in a stop for a restart: what nothing works on is kept there, above.)
+        if !restart
+            && !outstanding.is_empty()
+            && outstanding.iter().all(|id| idle_held.contains(id))
+        {
             tracing::warn!(
                 "drain: only {} lock(s) nothing is working on remain — to the abandon step",
                 outstanding.len()
@@ -6213,7 +9728,7 @@ pub async fn run(
         // Only the entries that have reached the margin AND have no live lifecycle behind them need
         // action now — a live lifecycle self-releases at exactly this point, and a global abandon here
         // would release healthy siblings (a 5% penalty each) with proofs seconds from finishing.
-        let near_margin: Vec<B256> = {
+        let near_margin: Vec<(B256, u64)> = {
             let live: std::collections::HashSet<B256> = {
                 let s = state.read().await;
                 s.active_jobs.iter().map(|j| j.info.job_id).collect()
@@ -6244,10 +9759,10 @@ pub async fn run(
                     // re-read (release_and_clean) can tell a dead lock from a credited one.
                     now_s.saturating_add(DEADLINE_RELEASE_MARGIN_SECS) >= e.lock_deadline
                 })
-                .map(|e| e.job_id)
+                .map(|e| (e.job_id, e.lock_deadline))
                 .collect()
         };
-        for jid in near_margin {
+        for (jid, deadline) in near_margin {
             tracing::warn!(
                 "drain: {} has no live lifecycle and reached the release margin — releasing it now",
                 short_id(jid)
@@ -6266,7 +9781,12 @@ pub async fn run(
                             .await;
                     }
                 }
-                release_and_clean(&c, &st, &jr, jid).await;
+                // Nearest cutoff first in the pacer, as the abandon's releases are.
+                zkminer_chain::rpc_meter::with_urgency(
+                    release_urgency(deadline),
+                    release_and_clean(&c, &st, &jr, jid),
+                )
+                .await;
             });
             drain_released.insert(jid, (std::time::Instant::now(), handle));
         }
@@ -6351,48 +9871,39 @@ pub async fn run(
         abandoned = false;
         kept = true;
     }
-    if kept {
+    // A keep-locks stop a console close or a system shutdown made (Windows ends the process some
+    // 5 s after the event), or a supervisor's SIGTERM during one: the locks too close to keep are
+    // released FIRST, at once, and the proofs being submitted are waited for only with the time
+    // left (after the release pass below), not up to KEEP_LOCKS_SUBMIT_GRACE before it: those
+    // locks were otherwise slashed in full while the miner waited.
+    // (When, and the locks released first, for that wait.)
+    let mut wait_for_submitting_after: Option<(
+        std::time::Instant,
+        std::collections::HashSet<B256>,
+    )> = None;
+    // When the keep began: a close during the operator's wait below waits for the proofs being
+    // submitted only with what is left of the grace from here.
+    let keep_began = std::time::Instant::now();
+    let mut supervised_keep =
+        kept && (supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst));
+    if kept && !supervised_keep {
         shutdown_stage(&state, zkminer_tui::state::ShutdownStage::KeepingLocks).await;
-        let grace_end = std::time::Instant::now() + KEEP_LOCKS_SUBMIT_GRACE;
-        loop {
-            // Exempted at once, and again each second: a lifecycle reaching its release margin
-            // during this wait must be free to release, not held back by the keep.
-            exempt_from_keep(keep_too_close(&journal, &client));
-            if ladder_phase() == PHASE_ABANDONING {
-                tracing::warn!("keep-locks stop escalated — abandoning");
-                abandoned = true;
-                break;
-            }
-            let submitting = {
-                let s = state.read().await;
-                s.active_jobs
-                    .iter()
-                    .filter(|j| matches!(j.status, MinerJobStatus::Submitting))
-                    .count()
-            };
-            if submitting == 0 {
-                break;
-            }
-            if std::time::Instant::now() >= grace_end {
-                tracing::warn!(
-                    "keep-locks: {submitting} proof(s) still being submitted after {}s — exiting \
-                     anyway; the next start re-checks them",
-                    KEEP_LOCKS_SUBMIT_GRACE.as_secs()
-                );
-                break;
-            }
-            shutdown_status(
-                &state,
-                headless,
-                format!("keeping locks: waiting for {submitting} proof(s) being submitted"),
-            )
-            .await;
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-                _ = sig_rx.changed() => {}
-            }
-        }
-        if !abandoned {
+        let grace_end = keep_began + KEEP_LOCKS_SUBMIT_GRACE;
+        let waited = keep_wait_for_submitting(
+            &state,
+            &journal,
+            &client,
+            &mut sig_rx,
+            headless,
+            grace_end,
+            true,
+        )
+        .await;
+        abandoned = waited == KeepWait::Abandoned;
+        // The window closed (or a supervisor's signal came) while it waited: from here as a keep a
+        // close began, with what is left of the grace (review W8 F2).
+        supervised_keep = waited == KeepWait::Closing;
+        if waited == KeepWait::Done {
             // A lock this close to its cutoff would not survive a restart: the next start needs
             // the release margin plus its own start-up to release it, so keeping it trades a
             // release penalty for a slash (see `keep_too_close`). Those exempted during the wait
@@ -6421,6 +9932,35 @@ pub async fn run(
             }
         }
     }
+    if supervised_keep {
+        shutdown_stage(&state, zkminer_tui::state::ShutdownStage::KeepingLocks).await;
+        // As the wait below finds them after it: those within the horizon, and those exempted
+        // already that are still held.
+        let mut too_close = keep_too_close(&journal, &client);
+        {
+            let exempt = KEEP_LOCKS_EXEMPT.lock().unwrap_or_else(|p| p.into_inner());
+            let j = journal.lock().unwrap_or_else(|e| e.into_inner());
+            too_close.extend(
+                exempt
+                    .iter()
+                    .flatten()
+                    .filter(|id| j.entries.contains_key(*id))
+                    .copied(),
+            );
+        }
+        if !too_close.is_empty() {
+            exempt_from_keep(too_close.iter().copied());
+            let msg = format!(
+                "Releasing {} lock(s) too close to their deadline for a restart to save them, \
+                 first (the window is closing)...",
+                too_close.len()
+            );
+            tracing::warn!("keep-locks: {msg}");
+            shutdown_say(&state, msg).await;
+            release_only = Some(too_close.clone());
+        }
+        wait_for_submitting_after = Some((keep_began, too_close));
+    }
 
     // 3. ABANDON — release whatever is still ours, NEAREST DEADLINE FIRST.
     //
@@ -6434,6 +9974,35 @@ pub async fn run(
         let partial = release_only.is_some();
         if !partial && !abandoned {
             if kept {
+                // A closing window's keep released its too-close locks first: the proofs being
+                // submitted now, with the time left, then the locks that came within the keep's
+                // horizon meanwhile, as the first were.
+                if let Some((began, first)) = wait_for_submitting_after.take() {
+                    if keep_wait_for_submitting(
+                        &state,
+                        &journal,
+                        &client,
+                        &mut sig_rx,
+                        headless,
+                        began + KEEP_LOCKS_SUBMIT_GRACE,
+                        false,
+                    )
+                    .await
+                        == KeepWait::Abandoned
+                    {
+                        abandoned = true;
+                        continue;
+                    }
+                    let more: std::collections::HashSet<B256> = keep_too_close(&journal, &client)
+                        .into_iter()
+                        .filter(|id| !first.contains(id))
+                        .collect();
+                    if !more.is_empty() {
+                        exempt_from_keep(more.iter().copied());
+                        release_only = Some(more);
+                        continue;
+                    }
+                }
                 // Commit the keep, unless an abandon won the race to the phase meanwhile.
                 if move_ladder_phase(&[PHASE_KEEPING], PHASE_KEPT).is_err() {
                     tracing::warn!("keep-locks stop overtaken by an abandon — abandoning");
@@ -6472,9 +10041,11 @@ pub async fn run(
                 } else {
                     format!(
                         "Keep-locks stop: {held} lock(s) left for the next start. START THE MINER \
-                         AGAIN {} (a service with Restart=on-failure does that itself): it \
-                         re-proves each kept job there is still time for and releases the rest; \
-                         a lock left past its deadline is slashed. Exiting with 75.",
+                         AGAIN {} (a service with Restart=on-failure does that itself): it sends \
+                         a finished proof from the journal (a pending fulfil again, not \
+                         replaced), proves again each other kept job there is still time for and \
+                         releases the rest; a lock left past its deadline is slashed. Exiting \
+                         with 75.",
                         match start_by(earliest) {
                             Some(t) => format!("by {t} at the latest"),
                             None => "soon".to_string(),
@@ -6675,6 +10246,28 @@ pub async fn run(
                     // holding whatever lands. Wait (bounded) for it to land first, while that task
                     // still drives it. Another entry of unknown deadline (no claim in flight) is
                     // released at once, as before.
+                    // An inline claim this process sent and has not confirmed (its task alive, its
+                    // entry still the claim's intent): the same wait, for the same reason. Without
+                    // it a stop a supervisor asked for released nothing here and exited seconds
+                    // later, and the claim then mined into a lock nothing drives until the next
+                    // start. Once the lock is recorded it is released below like every other.
+                    if deadline == 0 && supervise::claim_in_flight(&jr, jid) {
+                        let jr2 = jr.clone();
+                        let landed =
+                            await_claim_settled(&c, &jr, jid, claim_settle_wait, move || {
+                                supervise::claim_in_flight(&jr2, jid)
+                            })
+                            .await;
+                        tracing::info!(
+                            "job {}: a claim was in flight; waited for it before releasing ({})",
+                            short_id(jid),
+                            match landed {
+                                Some(true) => "it locked the job",
+                                Some(false) => "it has not locked the job",
+                                None => "its state could not be read",
+                            }
+                        );
+                    }
                     // Read only where it decides something: with a witness runtime (no read
                     // otherwise), and a read that fails keeps the verdict.
                     let ours = match &w {
@@ -6695,7 +10288,14 @@ pub async fn run(
                     if let (Some(w), true) = (&w, ours) {
                         w.note_release(jid, "released at shutdown").await;
                     }
-                    release_and_clean_with_nonce(&c, &st, &jr, jid, pre_nonce).await;
+                    // In the held-lock lane, and nearest cutoff first in the pacer too (each lock's
+                    // reads and send before the next lock's), every one before the past-recorded
+                    // re-checks below, which name no urgency.
+                    zkminer_chain::rpc_meter::with_urgency(
+                        release_urgency(deadline),
+                        release_held_lock(&c, &st, &jr, jid, pre_nonce),
+                    )
+                    .await;
                 }),
             ));
         }
@@ -6897,13 +10497,15 @@ pub async fn run(
                 // Sent but not confirmed — retrying only re-broadcasts at an escalating fee
                 // while the clock runs down.
                 Ok(zkminer_chain::client::OwnedHealOutcome::Unconfirmed) => break,
-                // The ONLY Err path is `send_transaction` itself, so this means "that one
-                // broadcast did not reach the node" (a 429, or the HTTP timeout) — not that
-                // the hole is unhealable. On the owned path the arm has already restored the
-                // `freed` entry, so the state is clean for an immediate retry, and the loop is
-                // bounded by MAX_SHUTDOWN_HEALS and the deadline. Breaking here threw away the
-                // rest of the budget on a transient failure, during a burst where 429s are the
-                // expected condition.
+                // Not sent: the node refused the fill or turned the request away (a 429), the
+                // fill could not be built, or no bid inside the fee ceiling can out-bid what sits
+                // at the nonce. (An answer that may have come after the node took the fill, a
+                // timeout, counts as sent and ends as `Unconfirmed` above.) None of these says the
+                // hole is unhealable for good: the refused fill restored the nonce's record (its
+                // `freed` entry, or its unresolved mark), so the state is clean for a retry, and
+                // the loop is bounded by MAX_SHUTDOWN_HEALS and the deadline. Breaking here threw
+                // away the rest of the budget on a transient failure, during a burst where 429s
+                // are the expected condition.
                 Err(e) => {
                     tracing::warn!(
                         "post-abandon nonce gap fill at {target} failed to send: {e:#} — \
@@ -7114,6 +10716,10 @@ pub async fn run(
     if let Some(h) = watch_handle {
         h.abort();
     }
+    // Not before: the sessions of the proofs the drain finished needed their keys funded.
+    if let Some(h) = pq_funding_handle {
+        h.abort();
+    }
 
     // Close the dashboard, then print what the shutdown reported on it, so the verdict stays in
     // the terminal's scrollback.
@@ -7137,6 +10743,7 @@ pub async fn run(
         if !was_up {
             // Already printed when it closed early (`check_dashboard`).
             if exit_code != 0 {
+                crate::console::before_exit();
                 std::process::exit(exit_code);
             }
             return Ok(());
@@ -7154,6 +10761,8 @@ pub async fn run(
     }
 
     if exit_code != 0 {
+        // What the shutdown printed, written out (bounded), and the console's mode back.
+        crate::console::before_exit();
         std::process::exit(exit_code);
     }
     Ok(())
@@ -7176,9 +10785,11 @@ fn synthetic_conservative_benchmark(
 ) -> zkminer_prover::benchmark::BenchmarkSuite {
     use std::time::Duration;
     use zkminer_prover::benchmark::{BenchmarkResult, BenchmarkSuite};
-    // 1 million cycles/sec — roughly CPU-tier. The evaluator will derive
-    // feasibility from this; real measured throughput will replace it.
-    let throughput_cps = 1_000_000.0;
+    // The claim gate's own floor for a card with no row (400k cycles/s at the default size, less
+    // at smaller ones): a placeholder must not rate a card above what the gate would assume without
+    // it. It was 1M, 2.5 times that floor and 8.6 times what an Arc A770 proves at: jobs no card
+    // here could finish were claimed and released at the penalty. Real throughput replaces it.
+    let throughput_cps = CONSERVATIVE_SIZING_CPS;
     let program = |name: &str, cycles: u64, weight: f64, precompile: bool| -> BenchmarkResult {
         BenchmarkResult {
             program_name: name.to_string(),
@@ -7537,8 +11148,15 @@ fn next_learned_rate(
     }
     let sample = cycles as f64 / net;
     let Some(bench) = bench else {
-        let prev = prev.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(sample);
-        return Some(prev + OBSERVED_THROUGHPUT_WEIGHT * (sample - prev));
+        // No benchmark to hold it to, and the proof's cycles and seconds are its worker's word:
+        // the rate is held to a fixed range (`held_unbenchmarked_rate`).
+        let held = zkminer_prover::benchmark::held_unbenchmarked_rate;
+        let sample = held(sample)?;
+        let prev = prev
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .and_then(held)
+            .unwrap_or(sample);
+        return held(prev + OBSERVED_THROUGHPUT_WEIGHT * (sample - prev));
     };
     let held = |r: f64| r.clamp(LEARNED_RATE_FLOOR * bench, LEARNED_RATE_CEILING * bench);
     let prev = held(prev.filter(|p| p.is_finite()).unwrap_or(bench));
@@ -7646,6 +11264,8 @@ struct AdmissionTally {
     /// so it is not asked, and without it nothing may be claimed either.
     model_incomplete: usize,
     horizon_full: usize,
+    /// No card had room, one of them still proving a job past its margin.
+    overrunning: usize,
     deadline: usize,
     no_device: usize,
     /// Planner off, and every card has its job.
@@ -7667,6 +11287,7 @@ impl AdmissionTally {
         } else if c.planner_active {
             match c.rejection {
                 Some(Rejection::HorizonFull) => &mut self.horizon_full,
+                Some(Rejection::Overrunning) => &mut self.overrunning,
                 Some(Rejection::DeadlineInfeasible) => &mut self.deadline,
                 Some(Rejection::NoUsableDevice) | None => &mut self.no_device,
             }
@@ -7689,6 +11310,7 @@ impl std::fmt::Display for AdmissionTally {
             (self.not_measured, "not measured"),
             (self.model_incomplete, "planner skipped (model incomplete)"),
             (self.horizon_full, "horizon full"),
+            (self.overrunning, "held by a proof past its estimate"),
             (self.deadline, "deadline infeasible"),
             (self.no_device, "no usable device"),
             (self.no_room, "no free card"),
@@ -7911,6 +11533,8 @@ fn stake_to_lift_stake_share(held: u128, required: u128, total_staked: u128) -> 
 fn spawn_status_line(state: SharedState, every: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
+        // One line after a stall (a sleep of the PC), not one per line missed.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // The first tick is immediate; the first line after one period, once there is something.
         tick.tick().await;
         loop {
@@ -7937,6 +11561,12 @@ async fn publish_claim_hold(
     // A pass held back decides no cap: the share-cap line of an earlier pass no longer holds.
     set_cap_limit(state, None).await;
     publish_claim_outlook(state, outlook, &[], &[], last_logged).await;
+}
+
+/// The memory stall figure the memory brake's messages give: `n/a` where there is none (PSI is
+/// Linux's; Windows and macOS brake on free memory and commit alone), not a stall of 0 nobody read.
+fn stall_text(stall_pct: Option<f64>) -> String {
+    stall_pct.map_or_else(|| "n/a".to_string(), |pct| format!("{pct:.1}%"))
 }
 
 /// `cpu_info` of the synthetic placeholder suite (`synthetic_conservative_benchmark`), which is how
@@ -8023,14 +11653,20 @@ fn fixed_proving_allowance_secs(backend: &str) -> u64 {
     }
 }
 
-/// Seconds of a risc0 proof's budget for executing its guest, from how long the measuring execute
-/// took. A proof executes the guest again before proving it and replays each segment's execution in
-/// its preflight: about twice the measurement, and half again for a busier host. A guest can make
-/// execution slow out of all proportion to its cycles (a bigint2 ecall's verify arithmetic, its
-/// nondet program), which sizing on cycles alone misses: its proof was killed by the watchdog, or
-/// claimed into a window it could not fit. 0 without a measurement, and for other backends.
+/// Seconds of a proof's budget for executing its guest, from how long the measuring execute took:
+/// three times it. A risc0 proof executes the guest again before proving it and replays each
+/// segment's execution in its preflight: about twice the measurement, and half again for a busier
+/// host. An SP1 proof decodes the ELF at least twice (its key's set-up, then the prover's own) where
+/// the measurement decoded it once, and how long a decode takes follows the ELF's bytes, not its
+/// cycles. A guest can make execution slow out of all proportion to its cycles (a bigint2 ecall's
+/// verify arithmetic, its nondet program), and an ELF its decoding, which sizing on cycles alone
+/// misses: its proof was killed by the watchdog on every attempt, or claimed into a window it could
+/// not fit. A witness proof is given the same (`witness::policy::estimate_prove_secs`). 0 without a
+/// measurement, and for other backends.
 fn execute_allowance_secs(backend: &str, measured_execute_secs: Option<u64>) -> u64 {
-    if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+    if backend == zkminer_prover_protocol::BACKEND_RISC0
+        || backend == zkminer_prover_protocol::BACKEND_SP1
+    {
         measured_execute_secs.unwrap_or(0).saturating_mul(3)
     } else {
         0
@@ -8241,7 +11877,12 @@ async fn slot_estimates_for(
                 }
                 let secs = card_estimate_secs(backend, cycles, execute, rate, row)?;
                 used_observed |= rate.is_some_and(|r| r.is_finite() && r > 0.0);
-                Some((key, Duration::from_secs_f64(secs)))
+                // Seconds that are no time (negative, not a number, past what a `Duration`
+                // holds) are a slot the job is not started on, not a slot nothing is known of:
+                // the conversion used to panic, which left the job with no estimates at all.
+                let longest = zkminer_prover::dispatcher::MAX_SLOT_ESTIMATE;
+                let takes = Duration::try_from_secs_f64(secs).map_or(longest, |d| d.min(longest));
+                Some((key, takes))
             })
             .collect();
         (estimates, used_observed)
@@ -8263,6 +11904,21 @@ fn fastest_benchmarked_device(
         .map(|d| d.device_id.clone())
 }
 
+/// The cards a job of `backend` can queue for (the `cards` of [`expected_queue_wait_secs`]): every
+/// GPU with a row for that backend. A card with rows for another zkVM only cannot take the job, so
+/// counting it made an SP1 job read "starts now" while the only SP1 card ran a long RISC Zero job:
+/// claimed, it waited behind that job and was released at its cutoff with the penalty.
+fn queue_cards<'a>(rows: &'a [(String, String, f64)], backend: &str) -> Vec<&'a str> {
+    let mut cards: Vec<&str> = rows
+        .iter()
+        .filter(|(d, b, _)| d.starts_with("gpu") && b == backend)
+        .map(|(d, _, _)| d.as_str())
+        .collect();
+    cards.sort_unstable();
+    cards.dedup();
+    cards
+}
+
 /// How long, in seconds, a job of `backend` claimed now waits before it can start, with the planner
 /// off. Once every one of the `cards` has a job, the work already claimed and not yet proven
 /// (`outstanding`: cycles and backend) at all the cards' combined rate for each backend (`rates`, each
@@ -8272,7 +11928,8 @@ fn fastest_benchmarked_device(
 /// should. (Spreading the work at the fastest card's rate assumed every card was that fast: 40% low
 /// for RISC Zero on a 5090 beside a 4070.) Each job also takes its backend's fixed seconds (`fixed`:
 /// setup and wrap, which no rate covers), spread over the cards running them: ten small SP1 jobs
-/// queued ahead are ten wraps, not the few seconds their cycles make.
+/// queued ahead are ten wraps, not the few seconds their cycles make. At the estimates: the claim
+/// gate charges it at the deadline margin ([`queue_wait_at_margin`]).
 fn expected_queue_wait_secs(
     outstanding: &[(u64, &str)],
     backend: &str,
@@ -8307,6 +11964,75 @@ fn expected_queue_wait_secs(
     card_wait.max(turn_wait).ceil() as u64
 }
 
+/// What the work ahead of a claim (`wait`, [`expected_queue_wait_secs`]) takes off its window: the
+/// deadline margin (`margin`) times it, as the claim's own proof is charged. The work ahead is an
+/// estimate made the same way, and the card that runs slow runs both slow: charged at its estimate,
+/// a 300 s SP1 job queued behind a 1500 s one at margin 1.5 was covered only to 1.08x. Never less
+/// than `wait`; with a margin that is not a number, the whole window.
+fn queue_wait_at_margin(wait: u64, margin: f64) -> u64 {
+    if wait == 0 {
+        return 0;
+    }
+    let secs = wait as f64 * margin;
+    if secs.is_nan() {
+        return u64::MAX;
+    }
+    // `as` saturates: a wait past what a u64 holds is the whole window.
+    (secs.ceil() as u64).max(wait)
+}
+
+/// Seconds of an SP1 proof that its planned cycles leave out, and that a job queued behind it on
+/// its card waits for too: the server's set-up, the Groth16 wrap, and the wait for the host-wide
+/// final-wrap slot. The queue model is told them with the proof's finish, as it is the risc0
+/// execute allowance: told the STARK seconds alone, it admitted a third 30 s SP1 job behind two
+/// others into a window it missed at exact estimates. Never less than the allowance the proof's own
+/// window was cut by (`fixed_proving_allowance_secs`, which holds the wrap and one other card's
+/// wrap ahead of it in the slot); more where the benchmark shows a longer wait: the set-up, this
+/// card's wrap (`card_wrap`, else the longest), and one wrap at the longest of the cards'
+/// (`longest_wrap`) for each other SP1 proof that can run here at the same time (`sp1_at_once`),
+/// as if the slot took one at a time. 0 for other backends, which have no fixed allowance.
+fn queued_fixed_secs(
+    backend: &str,
+    card_wrap: Option<f64>,
+    longest_wrap: Option<f64>,
+    sp1_at_once: usize,
+) -> u64 {
+    if backend != zkminer_prover_protocol::BACKEND_SP1 {
+        return 0;
+    }
+    let allowance = fixed_proving_allowance_secs(backend);
+    let measured = |w: Option<f64>| w.filter(|w| w.is_finite() && *w > 0.0);
+    let Some(longest) = measured(longest_wrap).or(measured(card_wrap)) else {
+        return allowance;
+    };
+    let card = measured(card_wrap).unwrap_or(longest);
+    let others = sp1_at_once.saturating_sub(1) as f64;
+    // `as` saturates: a figure past what a u64 holds keeps the work behind it waiting.
+    ((SP1_PROOF_SETUP_SECS + card + others * longest).ceil() as u64).max(allowance)
+}
+
+/// The benchmark's SP1 wrap on `device` (a benchmark device id) and the longest on any card, for
+/// `queued_fixed_secs`.
+fn sp1_wraps(
+    suite: &zkminer_prover::benchmark::BenchmarkSuite,
+    device: &str,
+) -> (Option<f64>, Option<f64>) {
+    let cards = || {
+        suite.device_benchmarks.iter().filter(|d| {
+            d.prover_backend == zkminer_prover_protocol::BACKEND_SP1
+                && d.device_id.starts_with("gpu")
+        })
+    };
+    let card = cards()
+        .find(|d| d.device_id == device)
+        .and_then(|d| d.wrap_secs());
+    let longest = cards()
+        .filter_map(|d| d.wrap_secs())
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .reduce(f64::max);
+    (card, longest)
+}
+
 /// The card an attempt tries first: the one an SP1 retry is pinned to (`retry_pin_after`), else the
 /// card the job was planned for (`planned`). A card that refused it admission moves to the back of
 /// the order instead (`job_card_order`).
@@ -8317,6 +12043,28 @@ fn preferred_device(
     retry_card
         .map(|(_, card)| card.clone())
         .or_else(|| planned.cloned())
+}
+
+/// How long a slot left out of a job for GPU memory another program held there stays out before
+/// the job tries it again (`readmit_after_memory_exclusion`).
+const GPU_MEMORY_EXCLUSION: Duration = Duration::from_secs(120);
+
+/// Takes back into a job's cards (out of `excluded`) each slot left out only for GPU memory another
+/// program held there (`memory_excluded`) at least [`GPU_MEMORY_EXCLUSION`] before `now`: the
+/// memory may have cleared (a game closed), and the dispatcher reads the card again before it
+/// starts anything there. A slot excluded for anything else is not in `memory_excluded`.
+fn readmit_after_memory_exclusion(
+    excluded: &mut Vec<String>,
+    memory_excluded: &mut HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) {
+    memory_excluded.retain(|slot, since| {
+        let due = now.saturating_duration_since(*since) >= GPU_MEMORY_EXCLUSION;
+        if due {
+            excluded.retain(|k| k != slot);
+        }
+        !due
+    });
 }
 
 /// Where the next attempt goes after one on `used_slot` failed: an SP1 out-of-memory that lowered
@@ -8731,11 +12479,6 @@ async fn current_risc0_cards(
     risc0_job_cards(&sizes, &disabled, off)
 }
 
-/// Whether every card enabled for `backend`'s claims that the job was admitted on (`eligible`,
-/// benchmark device ids; empty: any) is short of the VRAM its proof needs because another program
-/// holds it, on a reading now (`WorkerPool::card_short_now`, shared for a few seconds; a risc0 card
-/// at the job's smallest size there). Read fresh rather than from a mark, which outlives the other
-/// program by minutes. `false` with no such card (the other gates speak for that) or no pool.
 /// The rate-limit key of the pre-claim VRAM hold-back's INFO line: one per backend and set of
 /// cards the job may prove on (empty: every card).
 fn vram_hold_back_log_key(backend: &str, eligible: &[String]) -> String {
@@ -8745,6 +12488,11 @@ fn vram_hold_back_log_key(backend: &str, eligible: &[String]) -> String {
     format!("claim-vram:{backend}:{}", cards.join(","))
 }
 
+/// Whether every card enabled for `backend`'s claims that the job was admitted on (`eligible`,
+/// benchmark device ids; empty: any) is short of the VRAM its proof needs because another program
+/// holds it, on a reading now (`WorkerPool::card_short_now`, shared for a few seconds; a risc0 card
+/// at the job's smallest size there). Read fresh rather than from a mark, which outlives the other
+/// program by minutes. `false` with no such card (the other gates speak for that) or no pool.
 async fn vram_held_elsewhere_on_every_card(
     state: &zkminer_tui::state::SharedState,
     backend: &str,
@@ -8829,6 +12577,26 @@ fn risc0_prove_sizes(cards: &[Risc0Card], measured: &[u8]) -> (HashMap<String, V
     )
 }
 
+/// The measurements the brain has in flight, by descriptor hash: the backend's tag, the executes
+/// admitted for it, and the job's submitter.
+type MeasuringJobs = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<alloy::primitives::B256, (u8, usize, alloy::primitives::Address)>,
+    >,
+>;
+
+/// A job the candidate loop found unmeasured and worth measuring: what its measurement task is
+/// started with, and its ask for the pass's share-out (`measure_share::admit`).
+struct MeasureAsk {
+    jid: B256,
+    dh: B256,
+    pid: B256,
+    backend: &'static str,
+    /// The sizes it is measured at (see `measure_sizes`).
+    sizes: Vec<u8>,
+    ask: measure_share::Ask,
+}
+
 /// The executes one more job measuring `adding` sizes may start, with `executing` executes of its
 /// backend in flight against `budget` (the measure workers): as many as are free, at least one, or
 /// none when every worker is busy. A job runs one execute per size it still lacks, side by side; one
@@ -8854,6 +12622,35 @@ fn risc0_conservative_cps(sizes: &[u8]) -> f64 {
         * zkminer_prover::benchmark::RISC0_PO2_STEP_DOWN_FACTOR.powi(i32::from(below))
 }
 
+/// The slowest rate the cached benchmark measured for `backend` on any of `cards` (benchmark
+/// device ids of GPUs), if it measured one there.
+fn slowest_benchmarked_cps(
+    suite: &zkminer_prover::benchmark::BenchmarkSuite,
+    backend: &str,
+    cards: &[String],
+) -> Option<f64> {
+    suite
+        .device_benchmarks
+        .iter()
+        .filter(|d| d.prover_backend == backend && d.throughput.is_finite() && d.throughput > 0.0)
+        .filter(|d| d.device_id.starts_with("gpu") && cards.contains(&d.device_id))
+        .map(|d| d.throughput)
+        .min_by(f64::total_cmp)
+}
+
+/// Whether a measured job's watchdog may be tightened below `proving_timeout`, and on what rate:
+/// `Some` with the rate `prove_watchdog` takes. A fresh claim always (its `planning_cps`, or the
+/// 400k floor when it has none). A recovered lock only with a rate: its claim's planning rate is
+/// not journalled, and the floor alone is far above a slow card's rate (an Arc A770 proves risc0 at
+/// ~116k c/s at its job size): without one it keeps `proving_timeout`, its deadline still bounding it.
+fn recovered_watchdog_cps(is_recovery: bool, planning_cps: Option<f64>) -> Option<Option<f64>> {
+    match planning_cps {
+        Some(c) if c.is_finite() && c >= 1.0 => Some(Some(c)),
+        _ if is_recovery => None,
+        _ => Some(None),
+    }
+}
+
 /// The per-attempt proving watchdog for a measured job of `cycles`: four times its time at the slower
 /// of 400k cycles/s and `planning_cps` (the slowest card the claim was sized on: a risc0 card at a
 /// small size proves below 400k, and a watchdog sized above it would kill every attempt), plus the
@@ -8868,6 +12665,88 @@ fn prove_watchdog(cycles: u64, planning_cps: Option<f64>, fixed: u64, cap: Durat
         .map_or(CONSERVATIVE_CPS, |c| (c as u64).min(CONSERVATIVE_CPS));
     let est = (cycles / cps * TIMEOUT_MARGIN).saturating_add(fixed);
     Duration::from_secs(est.clamp((MIN_PROVING_TIMEOUT_SECS + fixed).min(cap), cap))
+}
+
+/// How the pre-claim gate takes a job of a backend, from the backend sources read for it
+/// (`engine::backend_sources`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendGate {
+    /// Compiled in, or served by a prove slot that is up or may start again: every gate applies.
+    Real,
+    /// A simulated market's backend (`engine::simulated_market`): the gates only a real prover
+    /// needs (its one-time set-up, its job sizes, host memory) are skipped.
+    Simulated,
+    /// No prover for it here: its jobs are not claimed ("no worker here proves it").
+    NoProver,
+}
+
+/// [`BackendGate`] of `backend`, from `sources`, in a run that simulates its market or not. A
+/// `Simulated` entry counts as one only in a simulated market; anywhere else it is no prover.
+fn backend_gate(
+    sources: &[(&'static str, BackendSource)],
+    backend: &str,
+    simulated_market: bool,
+) -> BackendGate {
+    match sources
+        .iter()
+        .find(|(name, _)| *name == backend)
+        .map(|(_, source)| *source)
+    {
+        Some(BackendSource::InProcess | BackendSource::Subprocess) => BackendGate::Real,
+        Some(BackendSource::Simulated) if simulated_market => BackendGate::Simulated,
+        _ => BackendGate::NoProver,
+    }
+}
+
+/// The backends this miner serves (`served`) that have a prover here, by `sources`
+/// (`engine::backend_sources`): compiled in, or a prove slot that is up or may start again. A
+/// simulated one is none.
+fn provers_here(sources: &[(&'static str, BackendSource)], served: &[&str]) -> Vec<&'static str> {
+    sources
+        .iter()
+        .filter(|(b, s)| served.contains(b) && !matches!(s, BackendSource::Simulated))
+        .map(|(b, _)| *b)
+        .collect()
+}
+
+/// Set at start when its `nothing on this host can prove` page stood for there being no prover
+/// here at all (`provers_here`), so the brain's page ([`NoProverPage`]) does not say it again.
+static NO_PROVER_AT_START: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The run-time half of the `nothing on this host can prove a job this miner claims` page: raised
+/// when no backend this miner serves has a prover here any more (every prove slot retired for the
+/// moment, or declined), once, and again each time that returns after a prover came back.
+#[derive(Debug, Default)]
+struct NoProverPage {
+    /// The page stands for the state now.
+    raised: bool,
+}
+
+/// What [`NoProverPage::observe`] asks to be said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoProverChange {
+    /// No prover here now: page.
+    Raise,
+    /// A prover here again, after the page.
+    Cleared,
+}
+
+impl NoProverPage {
+    /// This pass's reading: whether `provers_here` names any.
+    fn observe(&mut self, any_prover: bool) -> Option<NoProverChange> {
+        match (any_prover, self.raised) {
+            (false, false) => {
+                self.raised = true;
+                Some(NoProverChange::Raise)
+            }
+            (true, true) => {
+                self.raised = false;
+                Some(NoProverChange::Cleared)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Whether a job may be admitted without look-ahead: fewer jobs in flight than `max_concurrent`, and
@@ -9003,12 +12882,29 @@ fn risc0_job_device(backend: &str, cards: &[Risc0Card], device: &str) -> bool {
     backend != zkminer_prover_protocol::BACKEND_RISC0 || cards.iter().any(|c| c.device == device)
 }
 
+/// Whether the journal read at the start holds anything a lock may hang on: an entry, parsed or not,
+/// or (`held_locks_only`) a journal that could not be read, whose locks are unknown.
+fn locks_on_record(journal: &JobJournal, held_locks_only: bool) -> bool {
+    held_locks_only || !journal.entries.is_empty() || !journal.unparsed.is_empty()
+}
+
+/// Whether a start waits on the splash for the provers' one-time set-up (downloads, kernel builds)
+/// before the brain starts: only on the dashboard (headless, it runs in the background from the
+/// start), and never with locks on record ([`locks_on_record`]). Each attempt is bounded by an hour
+/// and nothing bounds their sum, while the locks wait for the brain to drive them; in the
+/// background ([`spawn_sp1_warmup`]) it holds back only new claims of the backend, and a proof that
+/// needs it waits for it within its own deadline.
+fn setup_on_splash(headless: bool, journal: &JobJournal, held_locks_only: bool) -> bool {
+    !headless && !locks_on_record(journal, held_locks_only)
+}
+
 /// Warms SP1 and risc0 up in the background, each until it succeeds (see `WorkerPool::warm_up`), so
 /// that their one-time setup happens before their first proof rather than inside it: SP1 installs
 /// its Groth16 circuit artifacts and, where its server supports it, builds the stripped circuit;
 /// risc0 installs its `risc0-groth16` component where it is missing (a host with only its GPU driver
 /// has no rzup to install it with). A failure (a network error, the host short of memory just then)
-/// is retried, more patiently each time.
+/// is retried, more patiently each time (up to hours apart: [`SetupRetry`]), and paged with its
+/// cause when it fails twice in a row the same way.
 ///
 /// Called again whenever a backend is found not warmed before a claim (`backend_warmed` drops SP1's
 /// flag on a Mac once its circuit is gone): one warm-up thread per backend at a time.
@@ -9016,6 +12912,15 @@ fn spawn_sp1_warmup() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use zkminer_prover_protocol::{BACKEND_RISC0, BACKEND_SP1};
     static RUNNING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    /// Clears a backend's flag however its warm-up thread ends, a panic included: a flag left set
+    /// would keep the backend from being warmed up again, and its jobs from being claimed, until
+    /// the miner is restarted.
+    struct Running(usize);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING[self.0].store(false, Ordering::Release);
+        }
+    }
     let Some(pool) = zkminer_prover::engine::worker_pool() else {
         return;
     };
@@ -9032,21 +12937,44 @@ fn spawn_sp1_warmup() {
         let spawned = std::thread::Builder::new()
             .name(format!("{backend}-warmup"))
             .spawn(move || {
-                let mut delay = Duration::from_secs(60);
+                let _running = Running(i);
+                let mut retry = SetupRetry::default();
                 loop {
                     match pool.warm_up(backend, zkminer_prover::dispatcher::WARMUP_TIMEOUT) {
                         Ok(summary) => {
                             tracing::info!("{name} is ready: {summary}");
-                            RUNNING[i].store(false, Ordering::Release);
                             return;
                         }
-                        Err(e) => {
+                        // The card or the host was short of memory for the warm-up proof (or
+                        // its card started paging): a moment's state, not the setup's. Tried
+                        // again in a minute, and not counted toward a page.
+                        Err(e) if setup_waits_for_memory(&e) => {
                             tracing::warn!(
-                                "{name}'s one-time setup failed, so {name} jobs are not claimed \
-                                 yet; retrying in {delay:?}: {e:#}"
+                                "{name}'s warm-up waits for memory, so {name} jobs are not \
+                                 claimed yet; retrying in {}: {e:#}",
+                                retry_wait_text(SETUP_RETRY_FIRST)
+                            );
+                            std::thread::sleep(SETUP_RETRY_FIRST);
+                        }
+                        Err(e) => {
+                            let why = format!("{e:#}");
+                            let (delay, kind, page) = retry.after_failure(&why);
+                            if page {
+                                tracing::error!(
+                                    "PAGE: SETUP-FAILING ({name}, {kind}) — {name}'s one-time \
+                                     setup failed twice in a row the same way, so {name} jobs \
+                                     are not claimed: {why}. {}. Retrying in {} (a restart of \
+                                     the miner tries again at once)",
+                                    kind.remedy(),
+                                    retry_wait_text(delay)
+                                );
+                            }
+                            tracing::warn!(
+                                "{name}'s one-time setup failed ({kind}), so {name} jobs are not \
+                                 claimed yet; retrying in {}: {why}",
+                                retry_wait_text(delay)
                             );
                             std::thread::sleep(delay);
-                            delay = (delay * 2).min(Duration::from_secs(15 * 60));
                         }
                     }
                 }
@@ -9057,6 +12985,143 @@ fn spawn_sp1_warmup() {
                 "could not start {name}'s warm-up ({e}); {name} jobs will not be claimed"
             );
         }
+    }
+}
+
+/// Whether a warm-up failed for want of memory on its card or the host (refused, or stopped as its
+/// card paged out), which is waited out rather than counted as the setup's failure.
+fn setup_waits_for_memory(e: &anyhow::Error) -> bool {
+    use zkminer_prover_protocol::types::{GpuMemoryShortage, HostMemoryShortage};
+    e.chain()
+        .any(|cause| cause.is::<GpuMemoryShortage>() || cause.is::<HostMemoryShortage>())
+}
+
+/// The first wait before a backend's one-time setup is tried again.
+const SETUP_RETRY_FIRST: Duration = Duration::from_secs(60);
+/// The longest, for a cause that repeats until someone changes something ([`repeats_until_fixed`]: a
+/// disk too small for the unpack, a server that sends the wrong file): not repeated every few
+/// minutes, each time an unpack of up to 8.4 GB (a verified download is kept, so never the download
+/// itself).
+const SETUP_RETRY_CAP: Duration = Duration::from_secs(4 * 60 * 60);
+/// The longest for a cause that passes by itself (a network outage, the host or the card short of
+/// memory for a while, another install's lock, a GPU fault): retried as soon as before.
+const SETUP_RETRY_PASSING_CAP: Duration = Duration::from_secs(15 * 60);
+
+/// Whether a setup failure of `kind` comes back on every retry until something is changed by hand:
+/// a download that does not match its pin, an unpack that fails, too little disk, a file held
+/// open, a path the runtime cannot read.
+fn repeats_until_fixed(kind: zkminer_prover_protocol::setup_failure::Kind) -> bool {
+    use zkminer_prover_protocol::setup_failure::Kind;
+    matches!(
+        kind,
+        Kind::Verify | Kind::Unpack | Kind::Disk | Kind::Move | Kind::Path
+    )
+}
+
+/// When a backend's one-time setup is tried again after a failure (`spawn_sp1_warmup`): the wait
+/// doubles from [`SETUP_RETRY_FIRST`], up to [`SETUP_RETRY_CAP`] for a cause that repeats until fixed
+/// and [`SETUP_RETRY_PASSING_CAP`] for any other; and the second failure in a row of the same kind
+/// (`zkminer_prover_protocol::setup_failure::Kind`) is paged, once until another kind comes.
+#[derive(Debug, Default)]
+struct SetupRetry {
+    next: Option<Duration>,
+    last: Option<zkminer_prover_protocol::setup_failure::Kind>,
+    paged: bool,
+}
+
+impl SetupRetry {
+    /// After a failure described by `message`: how long to wait, its kind, and whether to page.
+    fn after_failure(
+        &mut self,
+        message: &str,
+    ) -> (Duration, zkminer_prover_protocol::setup_failure::Kind, bool) {
+        let kind = zkminer_prover_protocol::setup_failure::Kind::of(message);
+        let cap = if repeats_until_fixed(kind) {
+            SETUP_RETRY_CAP
+        } else {
+            SETUP_RETRY_PASSING_CAP
+        };
+        let delay = self.next.unwrap_or(SETUP_RETRY_FIRST).min(cap);
+        self.next = Some((delay * 2).min(SETUP_RETRY_CAP));
+        let repeated = self.last == Some(kind);
+        if !repeated {
+            self.paged = false;
+        }
+        let page = repeated && !self.paged;
+        self.paged |= page;
+        self.last = Some(kind);
+        (delay, kind, page)
+    }
+}
+
+/// A retry wait, as a page or log line says it: in minutes, or hours past two.
+fn retry_wait_text(delay: Duration) -> String {
+    let minutes = delay.as_secs().div_ceil(60);
+    if minutes >= 120 {
+        format!("{:.1} hours", minutes as f64 / 60.0)
+    } else {
+        format!("{minutes} min")
+    }
+}
+
+#[cfg(test)]
+mod setup_retry_tests {
+    use super::{retry_wait_text, SetupRetry, SETUP_RETRY_CAP, SETUP_RETRY_PASSING_CAP};
+    use std::time::Duration;
+    use zkminer_prover_protocol::setup_failure::{self, Kind};
+
+    /// The waits double from a minute and stop at hours; the second failure in a row of a kind is
+    /// paged once, and again only after another kind came between.
+    #[test]
+    fn setup_retries_back_off_to_hours_and_page_a_repeated_cause() {
+        let unpack = format!("warm-up of sp1:cuda:0 failed: x {}", setup_failure::UNPACK);
+        let disk = format!("y {}", setup_failure::DISK);
+        let mut retry = SetupRetry::default();
+        let mut waits = Vec::new();
+        let mut pages = Vec::new();
+        for message in [&unpack, &unpack, &unpack, &disk, &disk, &unpack] {
+            let (wait, kind, page) = retry.after_failure(message);
+            waits.push(wait);
+            pages.push(page.then_some(kind));
+        }
+        assert_eq!(
+            pages,
+            [None, Some(Kind::Unpack), None, None, Some(Kind::Disk), None]
+        );
+        let minutes: Vec<u64> = waits.iter().map(|w| w.as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32]);
+        for _ in 0..10 {
+            retry.after_failure(&unpack);
+        }
+        assert_eq!(retry.after_failure(&unpack).0, SETUP_RETRY_CAP);
+        // A cause that passes by itself is retried on the short schedule, however long the waits
+        // before it grew.
+        let outage = format!("z {}", setup_failure::DOWNLOAD);
+        assert_eq!(retry.after_failure(&outage).0, SETUP_RETRY_PASSING_CAP);
+        assert_eq!(
+            retry.after_failure("CUDA error 700").0,
+            SETUP_RETRY_PASSING_CAP
+        );
+        assert!(super::repeats_until_fixed(Kind::Disk));
+        let card = anyhow::Error::new(zkminer_prover_protocol::types::GpuMemoryShortage {
+            slot_key: "risc0:cuda:0".into(),
+            foreign_bytes: 0,
+            sibling_bytes: 0,
+            available_bytes: 0,
+            needed_bytes: None,
+            ours_in_the_way: false,
+            total_bytes: 0,
+            evicted_bytes: 1,
+        })
+        .context("no slot could run the one-time setup");
+        assert!(super::setup_waits_for_memory(&card));
+        assert!(!super::setup_waits_for_memory(&anyhow::anyhow!(
+            "CUDA error 700"
+        )));
+        assert!(!super::repeats_until_fixed(Kind::Download));
+        assert!(!super::repeats_until_fixed(Kind::Other));
+        assert_eq!(retry_wait_text(SETUP_RETRY_CAP), "4.0 hours");
+        assert_eq!(retry_wait_text(Duration::from_secs(60)), "1 min");
     }
 }
 
@@ -9082,6 +13147,10 @@ fn sp1_metal_pause_note(backend: &str, pause: Option<&str>) -> Option<String> {
     *last = pause.map(str::to_string);
     Some(line)
 }
+
+/// The arguments a risc0 claim's host-memory gate was asked with (`backend_fits_for_claim_at_po2`):
+/// its charge, the jobs outstanding and those of its backend, its size and its card.
+type Risc0MemoryGate = (u64, usize, usize, Option<u8>, Option<String>);
 
 #[allow(clippy::too_many_arguments)]
 async fn miner_brain(
@@ -9131,7 +13200,8 @@ async fn miner_brain(
         if !stale.is_empty() {
             let ids: Vec<String> = stale.iter().map(|id| short_id(*id)).collect();
             tracing::error!(
-                "PAGE: {} risc0 job(s) in the journal were measured under an older sys_rand rule ({}): a \
+                "PAGE: SYS-RAND-RULE — {} risc0 job(s) in the journal were measured under an older \
+                 sys_rand rule ({}): a \
                  guest whose journal or path depends on its random bytes may fail or commit something \
                  else when re-proved, and is then released at the job's release penalty.",
                 stale.len(),
@@ -9165,6 +13235,8 @@ async fn miner_brain(
         let (w, st) = (w.clone(), state.clone());
         tokio::spawn(async move {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+            // One renewal after a stall (a sleep of the PC), then every 15 s from it.
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 every.tick().await;
                 let (open, predicate) = {
@@ -9273,6 +13345,10 @@ async fn miner_brain(
     let mut last_fee_quote: Option<std::time::Instant> = None;
     // When the funds gate last paged that the locks held cannot all get their fulfils sent.
     let mut last_funds_page: Option<std::time::Instant> = None;
+    // Whether this spell of a miner too short of ETH to claim was paged (once a spell).
+    let mut idle_funds = IdleFunds::default();
+    // The jammed nonce whose page went out while locks were held (once a jam).
+    let mut jam_paged: Option<Option<u64>> = None;
     // Whether the clock-skew claim gate is closed (to log its opening and closing once), and when it
     // last re-read a header to confirm a large skew.
     let mut clock_skew_held = false;
@@ -9375,13 +13451,13 @@ async fn miner_brain(
     let desc_input_hash: DescInputCache =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     // Descriptor hashes already being measured, so N sightings of the same job spawn ONE measuring
-    // task. Maps dh -> (backend_tag, executes admitted for it: see `measure_admits`) so the measure
-    // budget below can be counted PER-BACKEND (one backend's in-flight measurement must not consume
-    // the slot the other backend needs) in executes; dedup is still global by descriptor hash (a dh is
-    // unique to one job).
-    let measuring: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<alloy::primitives::B256, (u8, usize)>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    // task. Maps dh -> (backend_tag, executes admitted for it: see `measure_admits`, the job's
+    // submitter) so the measure budget below can be counted PER-BACKEND (one backend's in-flight
+    // measurement must not consume the slot the other backend needs) in executes, and shared between
+    // submitters (`measure_share::admit`); dedup is still global by descriptor hash (a dh is unique to
+    // one job).
+    let measuring: MeasuringJobs =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     // (backend, program, input) triples with an execution IN FLIGHT. The `measuring` set
     // above dedups by DESCRIPTOR hash, but the measured cache keys by (backend, program, input): a
     // concurrent burst of the SAME input under many distinct tags is many distinct descriptor hashes,
@@ -9412,24 +13488,28 @@ async fn miner_brain(
     let assigned_elsewhere: AssignedElsewhere =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     if watch_only() {
-        tokio::spawn(watch_inspector(
-            client.clone(),
-            state.clone(),
-            // Caches of its own, the in-flight sets included: the brain measures only what it would
-            // claim, on its own budget and schedule, and decides on its own measurements; sharing
-            // any of them would make watch-only report claims, or delays, a miner would not have.
-            // A guest the two both want runs twice.
-            WatchCaches {
-                measured: Default::default(),
-                desc_input: Default::default(),
-                measuring: Default::default(),
-                measuring_inputs: Default::default(),
-                measure_strikes: Default::default(),
-                measured_journal: Default::default(),
-                desc_payload: Default::default(),
-                assigned_elsewhere: Default::default(),
-            },
-        ));
+        // Started again (with fresh caches) if it panics: a watch-only run reports nothing else.
+        let (c, st) = (client.clone(), state.clone());
+        spawn_restarting("watch-only inspector", move || {
+            watch_inspector(
+                c.clone(),
+                st.clone(),
+                // Caches of its own, the in-flight sets included: the brain measures only what it
+                // would claim, on its own budget and schedule, and decides on its own
+                // measurements; sharing any of them would make watch-only report claims, or
+                // delays, a miner would not have. A guest the two both want runs twice.
+                WatchCaches {
+                    measured: Default::default(),
+                    desc_input: Default::default(),
+                    measuring: Default::default(),
+                    measuring_inputs: Default::default(),
+                    measure_strikes: Default::default(),
+                    measured_journal: Default::default(),
+                    desc_payload: Default::default(),
+                    assigned_elsewhere: Default::default(),
+                },
+            )
+        });
     }
     let mut queue_model = zkminer_strategy::queue::QueueModel::new();
     let mut queue_last_tick = std::time::Instant::now();
@@ -9442,6 +13522,9 @@ async fn miner_brain(
     }
 
     let mut interval = tokio::time::interval(Duration::from_secs(5));
+    // One pass after a stall (a sleep of the PC, a pass that ran long), then every 5 s from it: in
+    // Burst mode every pass missed ran back to back.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The proving cards, read ONCE. Static after `init_worker_pool`, and reading them per tick
     // used to take a slot mutex that `prove_on_slot` holds for the whole proof.
     // `(device id, bus id)` per card, addressed the way the Settings toggles and `slots_disabled_by`
@@ -9461,10 +13544,16 @@ async fn miner_brain(
     // not idleness: a BUSY or briefly-respawning pool is still live.)
     let mut measure_pool_down: std::collections::HashMap<&'static str, bool> =
         std::collections::HashMap::new();
+    // The page that nothing here proves, as the start left it (`NoProverPage`).
+    let mut no_prover_page = NoProverPage {
+        raised: NO_PROVER_AT_START.load(std::sync::atomic::Ordering::SeqCst),
+    };
 
     // When the last pass began: a pass a freed card triggers waits out the rest of
     // `MIN_EARLY_PASS_SPACING` after it, so a burst of finishing jobs cannot spin the brain.
     let mut last_pass = std::time::Instant::now();
+    // The proving cap the claim gate last looked at jobs set aside under (see the raise below).
+    let mut timeout_seen_by_gate = proving_timeout;
     loop {
         // Every `interval` tick, or as soon as a job hands back its card. `tick_count` counts the
         // ticks only: the periodic work keyed on it keeps its 5 s cadence.
@@ -9478,6 +13567,24 @@ async fn miner_brain(
             tokio::time::sleep(rest).await;
         }
         last_pass = std::time::Instant::now();
+        // The per-attempt proving cap, live from the Settings screen too, read first in every
+        // pass: the recovery drives and witness attempts of a pass that stops early (paused,
+        // nothing open, held-locks-only) take it as well, and the cap is their watchdog (raising
+        // it to save a held lock must reach that lock). The claim gate's "too large" check and each
+        // new lifecycle's watchdog use this pass's value; an attempt already running keeps the cap
+        // it started with.
+        proving_timeout = Duration::from_secs(
+            state
+                .read()
+                .await
+                .runtime_settings
+                .proving_timeout_secs
+                .max(60),
+        );
+        // The witness runtime sizes and proves its jobs under the same cap.
+        if let Some(w) = &witness_rt {
+            w.note_proving_timeout(proving_timeout);
+        }
         // PAGE lines logged since the last tick (only collected in TUI mode, where the log file is
         // all the operator would otherwise see of them), each shown again at most every 10 minutes.
         // Each also stays on the banner until acknowledged (`[A]` or `zkminer status --ack`).
@@ -9485,7 +13592,9 @@ async fn miner_brain(
         if !pages.is_empty() {
             let mut s = state.write().await;
             for (at, msg) in pages {
-                let msg = zkminer_chain::programs::sanitize_log(&msg);
+                // URLs cut to their host as in `pages.log`: a page may quote an RPC error, whose
+                // URL carries the provider's key, and the banner is what a screenshot shows.
+                let msg = zkminer_chain::programs::clean_error_text(&msg);
                 s.note_active_page(at, msg.clone());
                 let now = std::time::Instant::now();
                 if pages_shown
@@ -9537,19 +13646,49 @@ async fn miner_brain(
                 }
             }
         }
+        // No backend this miner serves has a prover here (each prove slot refused at start,
+        // declined, or retired for the moment): no job is claimed meanwhile (the pre-claim gate's
+        // `BackendGate::NoProver`), locks already held are still driven, and the operator is paged
+        // once each time that begins. Not when watching, as at start.
+        if !watch_only() {
+            let provers = provers_here(&backend_sources(), &served_backends());
+            match no_prover_page.observe(!provers.is_empty()) {
+                Some(NoProverChange::Raise) => tracing::error!(
+                    "PAGE: NOTHING-PROVES — nothing on this host can prove a job this miner claims, so it will \
+                 claim \
+                     none: no prove worker here is up or may start again (each was refused at \
+                     start, declined, or is set aside for 5 minutes after 3 failures in a row). \
+                     Locks already held are still driven. See the log, or run `zkminer doctor`."
+                ),
+                Some(NoProverChange::Cleared) => tracing::info!(
+                    "A prove worker is up here again ({}): jobs are claimed again.",
+                    provers.join(", ")
+                ),
+                None => {}
+            }
+        }
 
         // Witness locks taken (or recovered) since the last tick hold a slot like any lock. Before the
         // reap below, so a lock that already ended is counted and then reaped in the same pass. Each
         // is counted as work of its own backend: an SP1 lock also with the SP1 jobs waiting for a
         // card and the memory their proofs need (`sp1_in_flight`), never as risc0 work.
-        while let Ok((jid, collateral, cycles, backend)) = witness_held_rx.try_recv() {
-            in_flight.insert(jid, collateral);
-            inflight_work.insert(jid, (cycles, backend));
-            if backend == zkminer_prover_protocol::BACKEND_SP1 {
-                sp1_in_flight.insert(jid);
-            }
-            witness_held.insert(jid);
+        // The same before every reap of `done_rx` (the recovery branch's too): a witness lock's
+        // `held` and `done` travel on two channels, and a `done` reaped before its `held` was read
+        // left the lock in `in_flight` for good (counted against the caps, and skipped by every
+        // later recovery pass, so a lock still held went to a slash instead of a release).
+        macro_rules! take_witness_held {
+            () => {
+                while let Ok((jid, collateral, cycles, backend)) = witness_held_rx.try_recv() {
+                    in_flight.insert(jid, collateral);
+                    inflight_work.insert(jid, (cycles, backend));
+                    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+                        sp1_in_flight.insert(jid);
+                    }
+                    witness_held.insert(jid);
+                }
+            };
         }
+        take_witness_held!();
         witness_held.retain(|j| in_flight.contains_key(j));
         // Locks the journal still holds (a task that handed its lock back to recovery, a kept lock):
         // still on chain, so still counted against the collateral caps.
@@ -9596,8 +13735,32 @@ async fn miner_brain(
             // Advance the backlog model by real elapsed time, not by tick count: the brain
             // loop awaits `recover_claimed_jobs` inline and can stall for minutes, and a
             // count-based decay would leave stale work blocking a device that is long idle.
+            // At the deadline margin in force, the pace its deadlines count the cards' work at
+            // (`QueueModel::tick`, which also says what a Windows sleep does to this clock).
+            // And where each job's proof is now, which is what a job past its margin holds: the
+            // card its current attempt started on, none before its first or between attempts.
+            // Held where it was planned, a job waiting for its SP1 turn, or retried on another
+            // card, kept an idle card from every job. Witness proofs record no attempt there and
+            // stay where they were planned.
+            let (margin, proving) = {
+                let s = state.read().await;
+                let proving: HashMap<B256, String> = s
+                    .proving
+                    .iter()
+                    .map(|(jid, attempt)| {
+                        let device = zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(
+                            &attempt.slot,
+                        );
+                        (*jid, device)
+                    })
+                    .collect();
+                (s.runtime_settings.deadline_safety_margin, proving)
+            };
+            for jid in in_flight.keys().filter(|j| !witness_held.contains(*j)) {
+                queue_model.proving_on(&jid.0, proving.get(jid).map(String::as_str));
+            }
             let now = std::time::Instant::now();
-            queue_model.tick(now.duration_since(queue_last_tick));
+            queue_model.tick(now.duration_since(queue_last_tick), margin);
             queue_last_tick = now;
         }
 
@@ -9667,6 +13830,9 @@ async fn miner_brain(
                 Err(e) => tracing::warn!("nonce resync probe failed: {e:#}"),
             }
 
+            // A self-transfer of ours (a DA filler, a gap fill) still unmined a block after it was
+            // sent climbs its own ladder: every later nonce of the key waits behind it.
+            client.rebid_stuck_transfers(u64::MAX).await;
             match client.nonce_gap_frontier().await {
                 Ok(Some(gap)) => match last_gap {
                     Some((g, first_seen))
@@ -9714,7 +13880,8 @@ async fn miner_brain(
                     Some((
                         LogLevel::Error,
                         format!(
-                            "PAGE: the deployment no longer verifies ({e:#}) — not claiming new jobs; \
+                            "PAGE: DEPLOYMENT-UNVERIFIED — the deployment no longer verifies ({e:#}) — not \
+                             claiming new jobs; \
                              held locks are still driven. Re-checked every {}s.",
                             DEPLOYMENT_RETRY.as_secs()
                         ),
@@ -9752,7 +13919,8 @@ async fn miner_brain(
                     state.write().await.add_log_logged(LogLevel::Warn, msg);
                 }
                 Err(e) if was_sp1 && !sp1_adapter_verified() => tracing::error!(
-                    "PAGE: sp1.groth16.v1 no longer verifies ({e:#}) — not claiming SP1 jobs; held \
+                    "PAGE: SP1-UNVERIFIED — sp1.groth16.v1 no longer verifies ({e:#}) — not claiming SP1 \
+                     jobs; held \
                      locks are still driven"
                 ),
                 Err(e) => tracing::debug!("sp1.groth16.v1 re-check: {e:#}"),
@@ -9767,7 +13935,8 @@ async fn miner_brain(
                 Err(e) if was && !risc0_adapter_verified() => Some((
                     LogLevel::Error,
                     format!(
-                        "PAGE: risczero.groth16.v1 no longer verifies ({e:#}) — not claiming risc0 jobs; \
+                        "PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 no longer verifies ({e:#}) — not \
+                         claiming risc0 jobs; \
                          held locks are still driven"
                     ),
                 )),
@@ -9885,6 +14054,7 @@ async fn miner_brain(
                 } else {
                     // Reap first: a task that handed its lock back while this tick awaited RPCs must
                     // not count as live, or the pass skips the very job the request was for.
+                    take_witness_held!();
                     while let Ok(jid) = done_rx.try_recv() {
                         in_flight.remove(&jid);
                         proved.remove(&jid);
@@ -9908,6 +14078,7 @@ async fn miner_brain(
                     .await;
                     recovery_deferred = pass.deferred;
                     recovery_scan = pass.scan;
+                    after_recovery_pass(&journal, recovery_scan.as_ref());
                     // A lock found ended no longer counts against the collateral caps.
                     for (jid, _, _) in &pass.ended {
                         collateral::forget(*jid);
@@ -9916,6 +14087,7 @@ async fn miner_brain(
                     // Reap tasks that finished DURING the pass first, so a lock whose task just
                     // ended can be picked up again.
                     let mut rearm = false;
+                    take_witness_held!();
                     while let Ok(jid) = done_rx.try_recv() {
                         in_flight.remove(&jid);
                         proved.remove(&jid);
@@ -10119,14 +14291,63 @@ async fn miner_brain(
             }
         }
 
+        // Before any of the claim gate's early exits (slots full, no job open, paused, stopping,
+        // memory): those are the states in which locks are held, and a jam or a protocol pause
+        // must be paged while the operator can still act, not first as LOCK-LATE.
+        if let Some(page) = jam_page_due(
+            client.jammed_nonce().filter(|_| client.signer_is_jammed()),
+            in_flight.len(),
+            watch_only(),
+            &mut jam_paged,
+        ) {
+            let now = zkminer_chain::client::chain_now_floor();
+            let cutoffs: Vec<u64> = journal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|e| e.lock_deadline > now)
+                .map(|e| e.lock_deadline)
+                .collect();
+            tracing::error!(
+                "{}",
+                nonce_jam_page(page, in_flight.len(), client.fee_ceiling, start_by(cutoffs))
+            );
+        }
+        // The pause poll (which also refreshes the chain-vs-wall clock skew the deadline guards
+        // use); its claim hold stays below. Not while stopping: the releases need the RPC budget.
+        if !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+            && pause_seen.is_none_or(|(t, _)| t.elapsed() >= PAUSE_POLL_EVERY)
+        {
+            client.refresh_chain_time().await;
+            match client.protocol_paused().await {
+                Ok(p) => {
+                    if p != pause_seen.is_some_and(|(_, was)| was) {
+                        if p {
+                            tracing::warn!(
+                                "PAGE: PROTOCOL-PAUSED — the router or Registry is paused: no job \
+                                 is claimed; held locks are kept (their deadlines are credited), \
+                                 and nothing is needed from you. Claiming resumes by itself when \
+                                 the pause is lifted"
+                            );
+                        } else if pause_seen.is_some() {
+                            tracing::info!("UNPAUSED: protocol pause lifted — claiming resumes");
+                            // Locks kept through the pause are re-driven (or released) now.
+                            request_recovery();
+                        }
+                    }
+                    pause_seen = Some((std::time::Instant::now(), p));
+                }
+                Err(e) => tracing::debug!("pause read failed: {e:#}"),
+            }
+        }
+
         if paused || held_locks_only() || open_jobs.is_empty() {
             if paused || held_locks_only() {
                 let (code, why) = if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
                     ("STOPPING", "shutting down")
                 } else if held_locks_only() {
-                    (
-                        "JOURNAL",
-                        "the lock journal could not be loaded: only the locks held are driven",
+                    held_locks_only_reason(
+                        HELD_LOCKS_ONLY.load(std::sync::atomic::Ordering::SeqCst),
                     )
                 } else {
                     ("PAUSED", "paused (p in the dashboard resumes)")
@@ -10193,23 +14414,8 @@ async fn miner_brain(
                 s.runtime_settings.token_price_usd,
             )
         };
-        // The per-attempt proving cap, live from the Settings screen too: the claim gate's "too
-        // large" check and each new lifecycle's watchdog use this pass's value. An attempt already
-        // running keeps the cap it started with. Assigned, not shadowed, so the recovery drive at
-        // the top of the next pass takes it too.
-        let previous_timeout = proving_timeout;
-        proving_timeout = Duration::from_secs(
-            state
-                .read()
-                .await
-                .runtime_settings
-                .proving_timeout_secs
-                .max(60),
-        );
-        // The witness runtime sizes and proves its jobs under the same cap.
-        if let Some(w) = &witness_rt {
-            w.note_proving_timeout(proving_timeout);
-        }
+        // The proving cap was read at the top of this pass.
+        let previous_timeout = std::mem::replace(&mut timeout_seen_by_gate, proving_timeout);
         // Raised: the jobs set aside as too long for the old cap are looked at again now, not when
         // their set-aside runs out half an hour later.
         if proving_timeout > previous_timeout {
@@ -10310,7 +14516,7 @@ async fn miner_brain(
                     },
                     format!(
                         "Not claiming: host RAM {} ({:.1} GiB free, {:.1} GiB held by proofs in \
-                         flight, memory stall {:.1}%). In-flight proofs continue.",
+                         flight, memory stall {}). In-flight proofs continue.",
                         if matches!(pressure, zkminer_prover::memory::PressureState::Critical) {
                             "CRITICAL"
                         } else {
@@ -10318,7 +14524,7 @@ async fn miner_brain(
                         },
                         avail_gib,
                         reserved_gib,
-                        stall_pct.unwrap_or(0.0),
+                        stall_text(stall_pct),
                     ),
                 );
             } else {
@@ -10335,9 +14541,9 @@ async fn miner_brain(
                 // Stop ADMITTING; let what is running finish. Claiming here would be claiming work
                 // we are about to be unable to prove.
                 tracing::warn!(
-                    "host memory under pressure (PSI full avg10 {:.1}%, {:.1} GiB available) \
+                    "host memory under pressure (PSI full avg10 {}, {:.1} GiB available) \
                      — not claiming this tick; in-flight proofs continue",
-                    stall_pct.unwrap_or(0.0),
+                    stall_text(stall_pct),
                     avail_gib,
                 );
                 publish_claim_hold(
@@ -10355,13 +14561,13 @@ async fn miner_brain(
                 // forfeits collateral, so that call is the operator's, and the log has to say so
                 // plainly rather than imply the miner is shedding load on its own.
                 tracing::error!(
-                    "host memory CRITICAL (PSI full avg10 {:.1}%, {:.1} GiB available). Not \
+                    "host memory CRITICAL (PSI full avg10 {}, {:.1} GiB available). Not \
                      claiming. Nothing in flight is being cancelled — a release forfeits \
                      collateral, so that is your call. If this persists the box cannot sustain \
                      this concurrency: lower max_concurrent_proofs or add RAM. Proofs in flight \
                      may be OOM-killed, which is reported as a host OOM rather than a prover \
                      fault.",
-                    stall_pct.unwrap_or(0.0),
+                    stall_text(stall_pct),
                     avail_gib,
                 );
                 publish_claim_hold(
@@ -10462,35 +14668,19 @@ async fn miner_brain(
             continue;
         }
 
+        // On battery (Windows): Windows slows the provers and lets a laptop sleep, so no new
+        // collateral until the PC is on mains again (`power_source`). Held locks continue.
+        if let Some(why) = power_source::claim_hold() {
+            publish_claim_hold(&state, "BATTERY", why.into(), &mut last_claim_summary).await;
+            continue;
+        }
+
         // Don't take on new jobs while the router or the Registry is PAUSED (handoff §11): every
         // claim reverts EnforcedPause/RegistryPaused, and the locks we hold keep their (credited)
         // deadlines. Held jobs continue — their fulfil loops hold sends until the lift. The same poll
         // refreshes the chain-vs-wall clock skew the deadline guards use.
         {
-            let stale = pause_seen.is_none_or(|(t, _)| t.elapsed() >= PAUSE_POLL_EVERY);
-            if stale {
-                client.refresh_chain_time().await;
-                match client.protocol_paused().await {
-                    Ok(p) => {
-                        if p != pause_seen.is_some_and(|(_, was)| was) {
-                            if p {
-                                tracing::warn!(
-                                    "PAUSED: the router or Registry is paused — not claiming; held \
-                                     locks are kept (their deadlines are credited)"
-                                );
-                            } else if pause_seen.is_some() {
-                                tracing::info!(
-                                    "UNPAUSED: protocol pause lifted — claiming resumes"
-                                );
-                                // Locks kept through the pause are re-driven (or released) now.
-                                request_recovery();
-                            }
-                        }
-                        pause_seen = Some((std::time::Instant::now(), p));
-                    }
-                    Err(e) => tracing::debug!("pause read failed: {e:#}"),
-                }
-            }
+            // Polled above, before the claim gate's early exits.
             if pause_seen.is_some_and(|(_, p)| p) {
                 publish_claim_hold(
                     &state,
@@ -10610,8 +14800,12 @@ async fn miner_brain(
                 state.write().await.gas_need = Some(need);
             }
             let short = match funds_verdict(eth, need, client.funds_short(), watch_only()) {
-                FundsVerdict::Open => false,
+                FundsVerdict::Open => {
+                    idle_funds.open(std::time::Instant::now());
+                    false
+                }
                 FundsVerdict::Recovered => {
+                    idle_funds.open(std::time::Instant::now());
                     client.clear_funds_short();
                     tracing::info!(
                         "FUNDS: balance {} covers a fulfil again — claiming resumes",
@@ -10649,6 +14843,22 @@ async fn miner_brain(
                     );
                     tracing::error!("{msg}");
                     state.write().await.add_log_logged(LogLevel::Error, msg);
+                } else if !watch_only()
+                    && (held == 0 || have >= held_need)
+                    && idle_funds.short_due()
+                {
+                    // Nothing held is at risk, but the miner claims nothing until it is sent ETH:
+                    // paged once a spell (an idle miner otherwise stays idle unannounced), under a
+                    // code of its own so it never takes the event-log slot of the FUNDS-SHORT page
+                    // above, whose locks are at risk.
+                    tracing::error!(
+                        "PAGE: FUNDS-LOW-IDLE — {address} holds {}, under the {} that {held} held \
+                         fulfil(s) plus one claim need at today's fees: no new job is claimed until \
+                         it has that. Send at least {} to {address}.",
+                        fmt_eth(have, false),
+                        fmt_eth(need, true),
+                        fmt_eth(need.saturating_sub(have), true),
+                    );
                 } else if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {
                     tracing::warn!(
                         "FUNDS-SHORT: {address} holds {}, under the {} that {held} held fulfil(s) \
@@ -10946,7 +15156,13 @@ async fn miner_brain(
                 if let Some((device, finishes_in)) =
                     zkminer_strategy::queue::place(&slots, cycles, queue_horizon)
                 {
-                    queue_model.commit(jid.0, &device, finishes_in);
+                    // An SP1 proof's set-up and wrap too, as for a job the planner admits.
+                    let (card_wrap, longest_wrap) = sp1_wraps(&benchmarks, &device);
+                    let at_once = zkminer_prover::engine::worker_pool()
+                        .map_or(usize::MAX, |p| p.backend_side_by_side(backend))
+                        .min(slots.len().max(1));
+                    let fixed = queued_fixed_secs(backend, card_wrap, longest_wrap, at_once);
+                    queue_model.commit(jid.0, &device, finishes_in + Duration::from_secs(fixed));
                 }
             }
         }
@@ -11034,6 +15250,26 @@ async fn miner_brain(
             s.open_jobs
                 .retain(|j| !undecodable_now.contains(&j.info.job_id));
         }
+        // Jobs nothing of which could be measured for hours (their program has no ELF source, or no
+        // `elf_hash`): dropped, so decoys that keep failing are not listed for good.
+        let aged_out: std::collections::HashSet<B256> = {
+            let seen: Vec<(B256, bool)> = open_jobs
+                .iter()
+                .map(|j| (j.info.job_id, open_unmeasurable(j)))
+                .collect();
+            open_jobs_aged_out(&seen, std::time::Instant::now())
+                .into_iter()
+                .collect()
+        };
+        if !aged_out.is_empty() {
+            tracing::debug!(
+                "{} Open job(s) dropped: nothing of them could be measured for {} h",
+                aged_out.len(),
+                OPEN_UNMEASURABLE_AGE_OUT.as_secs() / 3600
+            );
+            let mut s = state.write().await;
+            s.open_jobs.retain(|j| !aged_out.contains(&j.info.job_id));
+        }
         other_backend_in_flight.retain(|j| in_flight.contains_key(j));
         sp1_in_flight.retain(|j| in_flight.contains_key(j));
         // A witness lock of a Keccak STARK id is the witness runtime's, never in `in_flight`: it
@@ -11050,14 +15286,15 @@ async fn miner_brain(
             .iter()
             .filter(|j| !in_flight.contains_key(&j.info.job_id))
             .filter(|j| !undecodable_now.contains(&j.info.job_id))
+            .filter(|j| !aged_out.contains(&j.info.job_id))
             .filter(|j| {
                 let jid = j.info.job_id;
                 let why = if let Some(why) = claim_backoff_reason(jid) {
                     Some(why)
                 } else if !claim_predicate_now && job_is_bound(jid) {
-                    Some("bound job (claim_predicate_jobs is off)")
+                    Some(HELD_BY_CLAIM_PREDICATE_OFF)
                 } else if program_has_no_elf_source(j.info.program_id) {
-                    Some("its program's ELF has no source or could not be downloaded (checked again within 10 min)")
+                    Some("its program's ELF has no source or could not be downloaded (tried again later, after longer each time it fails)")
                 } else {
                     None
                 };
@@ -11123,8 +15360,20 @@ async fn miner_brain(
         // one, or the escape hatch is set — then the single-claim path handles each).
         let mut batch: Vec<(TrackedJob, JobStatusSnapshot, u128)> = Vec::new();
 
+        // The jobs this pass finds unmeasured and worth measuring. Their measurements start after the
+        // loop, the free measure workers shared out between their submitters (`measure_share`).
+        let mut measure_asks: Vec<MeasureAsk> = Vec::new();
+        // The SP1 jobs among them whose program this host has not set up, in the loop's order (the
+        // order they would be claimed in), each with its ask unless it is being measured. They ask
+        // for nothing: after the loop the one whose turn it is does (`sp1_bind::line_pass`).
+        sp1_bind::ready().await;
+        let mut sp1_line: Vec<(sp1_bind::Waiting, Option<MeasureAsk>)> = Vec::new();
         for job in &candidates {
             let jid = job.info.job_id;
+            // The host-memory gate a risc0 job passed, last as it was asked (charge, outstanding,
+            // of its backend, size, card): asked again once its segments are reserved, which on
+            // Windows takes their disk space from what the page file is counted on to grow into.
+            let mut risc0_memory_gate: Option<Risc0MemoryGate> = None;
             // Guard against a double-claim: open_jobs is pushed without dedup, and a job
             // claimed earlier in THIS tick was inserted into in_flight after the candidate
             // filter ran. Either way, claiming the same job twice spawns two lifecycle
@@ -11187,6 +15436,21 @@ async fn miner_brain(
             ) {
                 continue;
             }
+            // EVICT a job that names no program (a zero programId): see `names_no_program`. The
+            // ProgramRegistry refuses to register a zero id, so such a job has no ELF source and was
+            // never measured; the miner does not rest on that. Permanent: the id is the event's.
+            if names_no_program(job.info.program_id) {
+                tracing::debug!(
+                    "Evicting {}: its programId is zero — no program to measure or prove",
+                    short_id(jid)
+                );
+                state
+                    .write()
+                    .await
+                    .open_jobs
+                    .retain(|j| j.info.job_id != jid);
+                continue;
+            }
             // EVICT a descriptor whose fulfill payload a prior measurement found to be over the
             // on-chain cap: claiming+proving it would waste a full proof on a fulfill that is
             // guaranteed to OOG-revert, then release at a penalty. over_cap is keyed by THIS
@@ -11208,14 +15472,14 @@ async fn miner_brain(
                     .retain(|j| j.info.job_id != jid);
                 continue;
             }
-            // EVICT a program whose served ELF can never satisfy its on-chain programId: a prior prove
-            // derived the verifying key / image id and it did not match, so EVERY job for this program
-            // fails AFTER the collateral-locking claim and releases at a penalty. SP1 cannot check this
-            // before claiming (deriving the vkey needs the minutes-long setup), so it is only learned on
-            // the TYPED prove-path worker error — recording it there caps the loss to the ONE claim wave
-            // already in flight (this claim gate, the batch-claim task, and each per-job lifecycle task
-            // all re-check the mark). The mismatch is program-wide, deterministic, and PERMANENT (the
-            // worker error cannot be forged by guest text), so remove the job from the Open set rather
+            // EVICT a program whose served ELF can never satisfy its on-chain programId: its
+            // verifying key / image id was derived and did not match, so EVERY job for this program
+            // would fail AFTER the collateral-locking claim and release at a penalty. An SP1 ELF's key
+            // is derived on a measure worker before the program's first job is measured (`sp1_bind`),
+            // so a decoy program is marked without a claim; a prove worker's TYPED mismatch marks one
+            // too (this claim gate and each per-job lifecycle task re-check the mark). The mismatch is
+            // program-wide, deterministic, and PERMANENT (neither source can be forged by guest text),
+            // so remove the job from the Open set rather
             // than merely skip it, so a flood of high-min_price mismatched decoys cannot permanently
             // occupy the value-ranked retained slots and starve genuine work. A legitimate program's
             // vkey always matches, so this never false-evicts real work.
@@ -11324,7 +15588,7 @@ async fn miner_brain(
             }
             // FULL/FIELDS-bound with bound-job claiming off: settled by its one descriptor fetch.
             if !claim_predicate_now && job_is_bound(jid) {
-                declines.note(jid, "bound job (claim_predicate_jobs is off)");
+                declines.note(jid, HELD_BY_CLAIM_PREDICATE_OFF);
                 continue;
             }
             // Proving-time budget if we claim now. getJobStatusView.timeRemaining is
@@ -11345,8 +15609,8 @@ async fn miner_brain(
             // Claiming an unsupported/unbuilt system would force a release later —
             // and a voluntary release burns a penalty (RELEASE_PENALTY_FLOOR_BPS
             // minimum), so a job we can never prove is a guaranteed loss. Skipping
-            // costs nothing. In pure-simulated mode every backend reports present,
-            // so this gate is a no-op there and doesn't break demo/test flows.
+            // costs nothing. Only a run that simulates its market has simulated backends
+            // (`engine::simulated_market`); the miner's own run never does.
             if !DEPLOYMENT_VERIFIED.load(std::sync::atomic::Ordering::SeqCst) {
                 // Whatever its proof system: the deployment it would be claimed on failed (or has not
                 // passed) verification.
@@ -11428,25 +15692,21 @@ async fn miner_brain(
                         declines.note(jid, "window too short to claim");
                         continue;
                     }
-                    // Snapshot the backend sources ONCE so `available` and `sim_mode`
-                    // are computed from a single consistent view (a health flip between
-                    // two separate calls could otherwise disagree).
+                    // Snapshot the backend sources ONCE so this job's gate is read from a single
+                    // consistent view (a health flip between two separate calls could otherwise
+                    // disagree).
                     let sources = zkminer_prover::engine::backend_sources();
-                    let available = sources.iter().any(|(name, source)| {
-                        *name == backend && !matches!(source, BackendSource::Simulated)
-                    });
-                    // `available` is false only when some real backend IS compiled
-                    // in (so we're not in pure-sim mode) yet THIS backend is neither
-                    // in-process nor served by a healthy worker.
-                    // `all()` on an EMPTY list is true, which would read a host with no
-                    // advertisable backend at all as demo mode and claim freely. A
-                    // declined backend is now reported as nothing rather than Simulated,
-                    // so the empty case is reachable: require a non-empty list.
-                    //
-                    // And a host where something DECLINED is not a demo host, however the rest of
-                    // the list looks. A declined backend contributes no entry, so the remainder
-                    // can be all-`Simulated` while a real worker has just said it cannot prove —
-                    // and `sim_mode` would then wave through the very jobs it cannot serve.
+                    // A backend with no prover here (every card refused at spawn, every prove slot
+                    // retired for the moment, or declined) is `NoProver`, however the rest of the
+                    // list looks, and its job is declined below. "Simulated" is taken only from a
+                    // run that simulates its market, never from the pool's state: read from an
+                    // all-`Simulated` list, it made a miner whose cards were all refused claim the
+                    // SP1 jobs its CPU measure workers had sized, with no worker to prove them.
+                    let gate = backend_gate(
+                        &sources,
+                        backend,
+                        zkminer_prover::engine::simulated_market(),
+                    );
                     // The operator switched this backend OFF. Honoured by mock mode and by
                     // nothing else: the dashboard struck the row out, mock stopped claiming, and
                     // production carried on. That made it a no-op exactly where it matters — it is
@@ -11479,11 +15739,19 @@ async fn miner_brain(
                         }
                     }
 
-                    let sim_mode = !sources.is_empty()
-                        && !zkminer_prover::engine::any_backend_declined()
-                        && sources
-                            .iter()
-                            .all(|(_, source)| matches!(source, BackendSource::Simulated));
+                    // A simulated market's backend skips the gates only a real prover needs.
+                    let sim_mode = gate == BackendGate::Simulated;
+                    // Ahead of those gates, which would otherwise say a set-up is still running or
+                    // memory is short for a backend no worker here proves.
+                    if gate == BackendGate::NoProver {
+                        tracing::debug!(
+                            "Skipping {}: no {} backend available to prove it",
+                            short_id(jid),
+                            backend
+                        );
+                        declines.note(jid, "no worker here proves it");
+                        continue;
+                    }
 
                     // Memory feasibility, beside the deadline and collateral gates and for the
                     // same reason: a job we cannot FIT is a guaranteed loss, not merely a crash
@@ -11493,8 +15761,7 @@ async fn miner_brain(
                     // AFTER `sim_mode`, and skipped in it. A simulated proof allocates nothing, so
                     // charging it 18 GiB made the demo claim nothing at all on any box with under
                     // 21 GiB free, and report "the box cannot fit it right now" about a proof that
-                    // never runs. The `available` gate below states the same no-op-in-demo rule for
-                    // itself; this one sat above it and silently did not honour it.
+                    // never runs.
                     // Not before the backend's one-time setup is done. SP1's first proof would
                     // otherwise download ~8 GB of circuit artifacts inside its 90 s watchdog, be
                     // killed mid-way, and leave an install that fails every later proof. See
@@ -11522,7 +15789,7 @@ async fn miner_brain(
                     // 6.5 GiB, or an AMD or Intel one under 14, needs calibrating or a size set for
                     // it), or each one that has is
                     // switched off. The job could only be released. (With no risc0 card at all, the
-                    // availability check below says so.)
+                    // availability check above says so.)
                     if !sim_mode
                         && backend == "risc0"
                         && risc0_sizes.is_empty()
@@ -11695,6 +15962,15 @@ async fn miner_brain(
                                 }
                                 None => (None, None),
                             };
+                            if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+                                risc0_memory_gate = Some((
+                                    want,
+                                    outstanding,
+                                    same_backend_outstanding,
+                                    claim_po2,
+                                    claim_slot.map(str::to_string),
+                                ));
+                            }
                             if !pool.backend_fits_for_claim_at_po2(
                                 want,
                                 backend,
@@ -11773,15 +16049,6 @@ async fn miner_brain(
                                 continue;
                             }
                         }
-                    }
-                    if !available && !sim_mode {
-                        tracing::debug!(
-                            "Skipping {}: no {} backend available to prove it",
-                            short_id(jid),
-                            backend
-                        );
-                        declines.note(jid, "no worker here proves it");
-                        continue;
                     }
                 }
             }
@@ -12044,6 +16311,8 @@ async fn miner_brain(
             // With the planner, which places jobs on cards as if each card ran its own, only the turn a
             // backend waits for memory (fewer of it side by side than there are cards: one SP1 proof
             // at a time on a ~100 GB Windows host) is added.
+            // The wait is an estimate like the job's own proof, so it is charged at the deadline
+            // margin as that is (`queue_wait_at_margin`).
             // Before any wait: a job admitted on only some cards waits for those (below).
             let unqueued_window = prove_window;
             let outstanding: Vec<(u64, &str)> = inflight_work
@@ -12076,13 +16345,7 @@ async fn miner_brain(
             let queue_wait;
             let prove_window = {
                 let backend = backend_opt.unwrap_or("");
-                let mut cards: Vec<&str> = device_backend_throughputs
-                    .iter()
-                    .map(|(d, _, _)| d.as_str())
-                    .filter(|d| d.starts_with("gpu"))
-                    .collect();
-                cards.sort_unstable();
-                cards.dedup();
+                let cards = queue_cards(&device_backend_throughputs, backend);
                 let card_count = if planner_active {
                     if side_by_side >= cards.len() {
                         0
@@ -12104,7 +16367,7 @@ async fn miner_brain(
                         |b| fixed_proving_allowance_secs(b) as f64,
                     )
                 };
-                queue_wait = wait.min(prove_window);
+                queue_wait = queue_wait_at_margin(wait, deadline_safety_margin).min(prove_window);
                 prove_window - queue_wait
             };
 
@@ -12267,7 +16530,8 @@ async fn miner_brain(
                         |b| card_rates(b, Some(&on)),
                         |b| fixed_proving_allowance_secs(b) as f64,
                     );
-                    let window = unqueued_window.saturating_sub(wait);
+                    let window = unqueued_window
+                        .saturating_sub(queue_wait_at_margin(wait, deadline_safety_margin));
                     let rows: Vec<(String, f64)> = eligible_rows
                         .into_iter()
                         .filter(|(_, rate)| finishes_within(cycles, *rate, window))
@@ -12310,6 +16574,13 @@ async fn miner_brain(
                         .iter()
                         .filter(|j| in_flight.contains_key(*j) && !proved.contains(*j))
                         .count();
+                    risc0_memory_gate = Some((
+                        want,
+                        outstanding,
+                        outstanding.saturating_sub(sp1_outstanding),
+                        Some(po2),
+                        Some(slot.clone()),
+                    ));
                     if !pool.backend_fits_for_claim_at_po2(
                         want,
                         backend_name,
@@ -12761,6 +17032,9 @@ async fn miner_brain(
             // and the fallback is ~the market median so it is rare.)
             let pid = job.info.program_id;
             let dh = snapshot.descriptor_hash;
+            // Why no measurement of it is asked for now, when its submitter or program is held
+            // (`measure_share::Holds`): said on its row below.
+            let mut measure_held: Option<&'static str> = None;
             if backend_measurable
                 && measured_for_job.is_none()
                 && matches!(eval.recommendation, Recommendation::Claim)
@@ -12787,9 +17061,11 @@ async fn miner_brain(
                 // budget <= pool, counted in executes (see `measure_admits`): a job starts the
                 // executes there are free workers for, and its other sizes are measured on a later
                 // tick. A descriptor with no free worker simply waits.
-                let measure_budget = match zkminer_prover::engine::worker_pool()
-                    .and_then(|p| p.measure_worker_count(backend))
-                {
+                // Less the measure workers being replaced: busy, though no measurement runs.
+                let measure_budget = match zkminer_prover::engine::worker_pool().and_then(|p| {
+                    p.measure_worker_count(backend)
+                        .map(|n| n.saturating_sub(p.measure_workers_rebuilding(backend)))
+                }) {
                     Some(pool) => pool.min(MAX_INFLIGHT_MEASUREMENTS),
                     None => max_concurrent
                         .saturating_sub(in_flight.len())
@@ -12810,82 +17086,70 @@ async fn miner_brain(
                         _ => job_sizes.len(),
                     }
                 };
-                let fresh = measuring
-                    .lock()
-                    .map(|mut m| {
-                        // Budget PER-BACKEND: count only THIS backend's in-flight measurements, so one
-                        // backend's long measurement (e.g. a ~115s SP1 decoy on its dedicated measure
-                        // worker) cannot monopolize the slot the OTHER backend (risc0, now on its OWN
-                        // dedicated measure pool) needs. Dedup stays global by descriptor hash.
-                        let tag = backend_tag(backend_opt.unwrap_or(""));
-                        let executing: usize =
-                            m.values().filter(|(b, _)| *b == tag).map(|(_, n)| *n).sum();
-                        let admitted = measure_admits(executing, to_measure, measure_budget);
-                        if m.contains_key(&dh) || admitted == 0 {
-                            None
-                        } else {
-                            m.insert(dh, (tag, admitted));
-                            Some(admitted)
-                        }
-                    })
-                    .unwrap_or(None);
-                if let Some(admitted) = fresh {
-                    let sizes2 = job_sizes.clone();
-                    let (
-                        c2,
-                        st2,
-                        cache,
-                        resolver,
-                        inflight,
-                        inflight_inputs,
-                        strikes2,
-                        jcache2,
-                        pcache2,
-                        acache,
-                    ) = (
-                        client.clone(),
-                        state.clone(),
-                        measured_cycles.clone(),
-                        desc_input_hash.clone(),
-                        measuring.clone(),
-                        measuring_inputs.clone(),
-                        measure_strikes.clone(),
-                        measured_journal.clone(),
-                        desc_payload.clone(),
-                        assigned_elsewhere.clone(),
-                    );
-                    tokio::spawn(async move {
-                        // measure_cycles does all caching: it records desc->input, negative-caches a
-                        // too-heavy guest (sized infeasible so it is never claimed nor re-measured),
-                        // caches a real measurement by (backend, program, input), and leaves a
-                        // transient failure uncached so it retries. Classification is by
-                        // the backend's precise cap error, never a loose substring like "cycle".
-                        // `inflight_inputs` collapses a concurrent same-input/different-tag
-                        // burst to ONE execution per (backend, program, input).
-                        measure_cycles(
-                            &c2,
-                            &st2,
-                            backend,
-                            &sizes2,
-                            admitted,
-                            jid,
-                            dh,
-                            pid,
-                            &cache,
-                            &resolver,
-                            &inflight_inputs,
-                            &strikes2,
-                            &jcache2,
-                            &pcache2,
-                            &acache,
-                            true,
-                        )
-                        .await;
-                        // Clear the per-descriptor in-flight marker so a transient failure can retry.
-                        if let Ok(mut m) = inflight.lock() {
-                            m.remove(&dh);
-                        }
+                // Not while its submitter's jobs, or its program's (from several submitters), kept
+                // running out of measuring time: each such measurement costs a worker its whole
+                // time limit and its process.
+                measure_held = measure_share::holds().held(
+                    backend_tag(backend),
+                    pid,
+                    job.info.caller,
+                    std::time::Instant::now(),
+                );
+                // An SP1 job is measured once its program is set up here (its ELF's verifying key
+                // derived, `sp1_bind`). One whose program is not waits in line and asks for
+                // nothing; one whose ELF or submitter is under a verdict is set aside.
+                let standing =
+                    if measure_held.is_none() && backend == zkminer_prover_protocol::BACKEND_SP1 {
+                        sp1_bind::standing(pid, job.info.caller)
+                    } else {
+                        sp1_bind::Standing::Runs
+                    };
+                if let sp1_bind::Standing::Refused { wait, why } = standing {
+                    set_job_aside(jid, wait, why);
+                    measure_held = Some(why);
+                }
+                // Asked for here, started after the loop: the pass's asks are shared out between
+                // their submitters (`measure_share::admit`), per backend (one backend's long
+                // measurement must not take the worker another backend's job needs), instead of
+                // going to whichever jobs the price order reaches first. One ask per descriptor
+                // (`open_jobs` can hold a job twice), and none for one being measured.
+                if measure_held.is_none() {
+                    let waits = matches!(standing, sp1_bind::Standing::Waits(_));
+                    let ask = (!measure_asks.iter().any(|a| a.dh == dh)
+                        && measuring.lock().is_ok_and(|m| !m.contains_key(&dh)))
+                    .then(|| MeasureAsk {
+                        jid,
+                        dh,
+                        pid,
+                        backend,
+                        sizes: job_sizes.clone(),
+                        ask: measure_share::Ask {
+                            submitter: job.info.caller,
+                            backend: backend_tag(backend),
+                            wants: to_measure,
+                            budget: measure_budget,
+                            reach: if waits {
+                                measure_share::Reach::SetsUp
+                            } else {
+                                measure_share::Reach::Measures
+                            },
+                        },
                     });
+                    if let sp1_bind::Standing::Waits(why) = standing {
+                        // In line, whether or not a measurement of it is running (the one started
+                        // for its turn): the turn stays its own while it is the first listed.
+                        measure_held = Some(why);
+                        if !sp1_line.iter().any(|(w, _)| w.job == jid) {
+                            let waiting = sp1_bind::Waiting {
+                                job: jid,
+                                program: pid,
+                                submitter: job.info.caller,
+                            };
+                            sp1_line.push((waiting, ask));
+                        }
+                    } else if let Some(ask) = ask {
+                        measure_asks.push(ask);
+                    }
                 }
             }
             // A bypassed claim occupies a GPU without being committed to the model, so the
@@ -12917,6 +17181,11 @@ async fn miner_brain(
                 // A risc0 job only on a card that proves risc0 jobs (the padded fallback can name
                 // others).
                 device_throughputs.retain(|(d, _)| risc0_job_device(job_backend, &risc0_cards, d));
+                // Only the cards the dispatcher may give it (`eligible_devices`: those that finish
+                // it inside the per-attempt cap and the window; none named: any). Planned on
+                // another, the job was claimed on that card's finish time and then waited, unseen
+                // by the model, behind the eligible card's backlog.
+                narrow_to_eligible(&mut device_throughputs, &snapshot.eligible_devices);
                 let slots = queue_model.slots(&device_throughputs);
                 match zkminer_strategy::queue::plan_admission(
                     &slots,
@@ -13068,7 +17337,9 @@ async fn miner_brain(
                         if running {
                             "measuring its cycles"
                         } else {
-                            "waiting to be measured"
+                            // Held (its submitter's or program's measurements kept running out
+                            // of time), or in line for a worker.
+                            measure_held.unwrap_or("waiting to be measured")
                         }
                     } else {
                         "its cycles cannot be measured here"
@@ -13076,6 +17347,9 @@ async fn miner_brain(
                 } else if let Some(r) = plan_rejection.as_ref() {
                     match r {
                         Rejection::HorizonFull => "the look-ahead queue is full",
+                        // Not "full": a card it could take is still proving a job long past what
+                        // that job was planned to take, and takes no queued work until it ends.
+                        Rejection::Overrunning => "waiting for a proof running past its estimate",
                         Rejection::DeadlineInfeasible => "would miss its deadline in the queue",
                         Rejection::NoUsableDevice => "no card can take it",
                     }
@@ -13096,6 +17370,40 @@ async fn miner_brain(
             {
                 if let Err(why) = segment_disk::try_reserve_inline(jid, params.estimated_cycles) {
                     tracing::debug!("job {}: its segments do not fit now ({why})", short_id(jid));
+                    declines.note(jid, "its segments do not fit on the segment disk now");
+                    continue;
+                }
+                // Windows: the page file grows into the same free space, and the memory gate above
+                // counted that space before these segments had it. One byte is room for one of
+                // them: asked again with the segments' space promised (`memory::
+                // claim_commit_figures`), and not claimed when both no longer fit.
+                let still_fits = match (zkminer_prover::engine::worker_pool(), &risc0_memory_gate) {
+                    (Some(pool), Some((want, outstanding, same, po2, slot)))
+                        if zkminer_prover::memory::claim_commit_figures().is_some() =>
+                    {
+                        pool.backend_fits_for_claim_at_po2(
+                            *want,
+                            zkminer_prover_protocol::BACKEND_RISC0,
+                            *outstanding,
+                            *same,
+                            max_concurrent,
+                            *po2,
+                            slot.as_deref(),
+                        )
+                    }
+                    _ => true,
+                };
+                if !still_fits {
+                    segment_disk::release(jid);
+                    tracing::debug!(
+                        "job {}: its segments and the page file's growth do not both fit on \
+                         the disk now",
+                        short_id(jid)
+                    );
+                    declines.note(
+                        jid,
+                        "its segments and the page file's growth do not both fit on the disk",
+                    );
                     continue;
                 }
             }
@@ -13219,7 +17527,19 @@ async fn miner_brain(
                     // Its execute allowance too, which the planner's cycle estimate leaves out (its
                     // window had it taken off): a later job queues behind all of it.
                     let finishes_in = a.finishes_in + Duration::from_secs(execute_allowance);
-                    queue_model.commit(jid.0, &a.device_id, finishes_in);
+                    // And an SP1 proof's set-up and wrap, which its cycles leave out as well.
+                    let (card_wrap, longest_wrap) = sp1_wraps(&benchmarks, &a.device_id);
+                    let fixed = queued_fixed_secs(
+                        backend_name,
+                        card_wrap,
+                        longest_wrap,
+                        side_by_side.min(genuine_rows.len().max(1)),
+                    );
+                    queue_model.commit(
+                        jid.0,
+                        &a.device_id,
+                        finishes_in + Duration::from_secs(fixed),
+                    );
                     // Prefer the planner's per-device, backlog-aware device over the fastest-eligible
                     // hint set above; dispatch tries it first, with the same graceful fallback.
                     snapshot.preferred_device = Some(a.device_id.clone());
@@ -13243,6 +17563,150 @@ async fn miner_brain(
                 {
                     break;
                 }
+            }
+        }
+
+        // The SP1 jobs waiting for their program's set-up: the one whose turn it is asks for its
+        // measurement, which sets the program up first. One set-up at a time, and only on a
+        // worker no measurement asked for (`measure_share::Reach::SetsUp`).
+        {
+            let line: Vec<sp1_bind::Waiting> = sp1_line.iter().map(|(w, _)| *w).collect();
+            if let Some(turn) = sp1_bind::line_pass(&line) {
+                let overdue = sp1_bind::line_overdue();
+                let ask = sp1_line
+                    .into_iter()
+                    .find(|(w, _)| w.job == turn)
+                    .and_then(|(_, ask)| ask)
+                    .map(|mut a| {
+                        // Waited past its due: one more submitter for a worker.
+                        if overdue {
+                            a.ask.reach = measure_share::Reach::SetsUpOverdue;
+                        }
+                        a
+                    });
+                measure_asks.extend(ask);
+            }
+        }
+
+        // Start this pass's measurements: each backend's free measure workers, shared out between
+        // the submitters whose jobs asked.
+        if !measure_asks.is_empty() {
+            let starts: Vec<(usize, usize)> = match measuring.lock() {
+                Ok(mut m) => {
+                    let in_flight_now: Vec<(u8, alloy::primitives::Address, usize)> =
+                        m.values().map(|(b, n, s)| (*b, *s, *n)).collect();
+                    let asks: Vec<measure_share::Ask> =
+                        measure_asks.iter().map(|a| a.ask).collect();
+                    let starts = {
+                        let now = std::time::Instant::now();
+                        let holds = measure_share::holds();
+                        measure_share::admit_known(
+                            &asks,
+                            &in_flight_now,
+                            &|s| holds.used_secs(s, now),
+                            &measure_share::was_paid,
+                        )
+                    };
+                    for (i, executes) in &starts {
+                        let a = &measure_asks[*i];
+                        m.insert(a.dh, (a.ask.backend, *executes, a.ask.submitter));
+                    }
+                    starts
+                }
+                Err(_) => Vec::new(),
+            };
+            for (i, admitted) in starts {
+                let MeasureAsk {
+                    jid,
+                    dh,
+                    pid,
+                    backend,
+                    ref sizes,
+                    ask,
+                } = measure_asks[i];
+                let (sizes2, submitter) = (sizes.clone(), ask.submitter);
+                // Started for its turn in the line of SP1 program set-ups.
+                let sets_up = ask.reach != measure_share::Reach::Measures;
+                if sets_up {
+                    sp1_bind::turn_started(jid);
+                }
+                let (
+                    c2,
+                    st2,
+                    cache,
+                    resolver,
+                    inflight,
+                    inflight_inputs,
+                    strikes2,
+                    jcache2,
+                    pcache2,
+                    acache,
+                ) = (
+                    client.clone(),
+                    state.clone(),
+                    measured_cycles.clone(),
+                    desc_input_hash.clone(),
+                    measuring.clone(),
+                    measuring_inputs.clone(),
+                    measure_strikes.clone(),
+                    measured_journal.clone(),
+                    desc_payload.clone(),
+                    assigned_elsewhere.clone(),
+                );
+                tokio::spawn(async move {
+                    // measure_cycles does all caching: it records desc->input, negative-caches a
+                    // too-heavy guest (sized infeasible so it is never claimed nor re-measured),
+                    // caches a real measurement by (backend, program, input), and leaves a
+                    // transient failure uncached so it retries. Classification is by
+                    // the backend's precise cap error, never a loose substring like "cycle".
+                    // `inflight_inputs` collapses a concurrent same-input/different-tag
+                    // burst to ONE execution per (backend, program, input).
+                    let started = std::time::Instant::now();
+                    let spent = measure_share::Spent::default();
+                    // The in-flight marker goes whatever happens: a panic in the measurement left
+                    // it for good, and with it the executes it was admitted for (no measurement of
+                    // that backend started once they added up to its workers).
+                    let _marker = MeasuringMark {
+                        map: inflight.clone(),
+                        dh,
+                    };
+                    measure_cycles(
+                        &c2,
+                        &st2,
+                        backend,
+                        &sizes2,
+                        admitted,
+                        jid,
+                        dh,
+                        pid,
+                        submitter,
+                        &cache,
+                        &resolver,
+                        &inflight_inputs,
+                        &strikes2,
+                        &jcache2,
+                        &pcache2,
+                        &acache,
+                        true,
+                        sets_up,
+                        &spent,
+                    )
+                    .await;
+                    if sets_up {
+                        sp1_bind::turn_over(jid);
+                    }
+                    // What it cost, for its submitter's place in line for the next free worker:
+                    // its time, and the replacement of each measure worker it used up.
+                    let rebuild = zkminer_prover::engine::worker_pool()
+                        .map_or(Duration::ZERO, |p| p.measure_rebuild(backend));
+                    measure_share::holds().note_use(
+                        submitter,
+                        measure_share::charged_secs(started.elapsed(), spent.get(), rebuild),
+                        std::time::Instant::now(),
+                    );
+                    // The per-descriptor in-flight marker is cleared as `_marker` drops, so a
+                    // transient failure can retry.
+                });
             }
         }
 
@@ -14106,6 +18570,12 @@ async fn watch_inspect(
     let Some(backend) = resolve_backend(view.proofSystemId) else {
         return Inspected::Done("not served", format!("{head}: not served by this build"));
     };
+    if names_no_program(program_id) {
+        return Inspected::Done(
+            "no program",
+            format!("{head}: its programId is zero, so it names no program to measure or prove"),
+        );
+    }
     if zkminer_chain::binding::marker(d.journalFields).is_some() {
         return Inspected::Done(
             "binding unsupported",
@@ -14139,6 +18609,22 @@ async fn watch_inspect(
         return Inspected::Done(
             "bound, opted out",
             format!("{head}: journal-bound, and claim_predicate_jobs is off"),
+        );
+    }
+    if d.expectedJournalHash == B256::ZERO
+        && !assigned_job_admitted(
+            state.read().await.runtime_settings.claim_predicate_jobs,
+            &client.assigned_job_callers,
+            job.info.caller,
+        )
+    {
+        return Inspected::Done(
+            "assigned, submitter not listed",
+            format!(
+                "{head}: assigned to this prover by {}, which is not in [chain] \
+                 assigned_job_callers, and claim_predicate_jobs is off",
+                job.info.caller
+            ),
         );
     }
     let dh = view.descriptorHash;
@@ -14197,6 +18683,7 @@ async fn watch_inspect(
             job_id,
             dh,
             program_id,
+            job.info.caller,
             &c.measured,
             &c.desc_input,
             &c.measuring_inputs,
@@ -14205,11 +18692,24 @@ async fn watch_inspect(
             &c.desc_payload,
             &c.assigned_elsewhere,
             false,
+            // The inspector's measurements are outside the brain's line (`paces_claims` false).
+            false,
+            &measure_share::Spent::default(),
         )
         .await;
         if let Ok(mut m) = c.measuring.lock() {
             m.remove(&dh);
         }
+    }
+    // An ELF whose verifying key (SP1; derived before the execute) is not the job's program id is
+    // never measured: no measurement will come.
+    if program_vkey_mismatched_for(program_id, view.proofSystemId) {
+        return Inspected::Done(
+            "not its program",
+            format!(
+                "{head}: the ELF its registry entry names is another program's (see the log above)"
+            ),
+        );
     }
     // Checked before the measurement: an over-cap descriptor is refused without one.
     if desc_is_unfulfillable(&c.desc_input, dh) {
@@ -14354,9 +18854,18 @@ fn spawn_lifecycle_task(
     let state = state.clone();
     let journal = journal.clone();
     let done_tx = done_tx.clone();
-    tokio::spawn(async move {
+    // A lock already held is driven in the chain client's held-lock lane from the start; a fresh
+    // job's lifecycle moves there once its claim has landed (`process_job_lifecycle`, after step 2).
+    let lane = if already_locked {
+        zkminer_chain::rpc_meter::Lane::HeldLock
+    } else {
+        zkminer_chain::rpc_meter::Lane::Default
+    };
+    tokio::spawn(zkminer_chain::rpc_meter::with_lane(lane, async move {
         // Frees the concurrency slot on return OR panic.
         let _slot = SlotGuard(jid, done_tx);
+        // This job has a task driving it for as long as this one lives (`supervise::lifecycle_alive`).
+        let _live = supervise::LiveLifecycle::enter(jid);
         // A job reserved for a claim is one of the jobs the claim limit counts from now on, while its
         // pre-claim checks run (descriptor, binding; a minute on a slow RPC). Said so on its row, or
         // it reads as held by the very limit it is counted in. The claim's own stage rewrites it.
@@ -14369,7 +18878,12 @@ fn spawn_lifecycle_task(
                 "claiming: checking the job before claiming it",
             );
         }
-        let outcome = process_job_lifecycle(
+        // For the mark of a job whose lifecycle panics every time (below).
+        let (program_id, submitter) = (job.info.program_id, job.info.caller);
+        // A panic in the lifecycle is caught, not left to end this task with the lock undriven until
+        // the next periodic recovery pass: the lock is handed back to recovery at once, and a job
+        // that panics every time is released at a limit (`supervise::after_lifecycle_panic`).
+        let caught = supervise::catch_panic(process_job_lifecycle(
             &client,
             &state,
             &journal,
@@ -14378,8 +18892,14 @@ fn spawn_lifecycle_task(
             proving_timeout,
             already_locked,
             prefetched_descriptor,
-        )
+        ))
         .await;
+        let (outcome, crash_loop) =
+            supervise::lifecycle_outcome(jid, caught, || journal_has(&journal, jid));
+        if let (true, Err(why)) = (crash_loop, &outcome) {
+            tracing::error!("PAGE: JOB-CRASH-LOOP — {why:#}");
+            mark_crash_looped(&journal, jid, program_id, submitter);
+        }
         // Over: nothing it said about a stage may outlive it (a row that comes back, re-driven, starts
         // clean; a job not claimed after all goes back to the market's reasons). A release below sets
         // its own note.
@@ -14429,7 +18949,7 @@ fn spawn_lifecycle_task(
                 s.active_jobs.retain(|j| j.info.job_id != jid);
             }
         }
-    });
+    }));
 }
 
 /// Full lifecycle: claim → fetch descriptor → fetch ELF → prove → fulfill.
@@ -14488,13 +19008,24 @@ async fn process_job_lifecycle(
         return Ok(());
     }
 
-    // A prior prove already proved this program's served ELF can never satisfy its on-chain
-    // programId (SP1 vkey / risc0 image-id mismatch). The brain's claim gate skips such programs,
-    // but a job can be evaluated as claimable at one tick and spawned into this task just as a
-    // CONCURRENT sibling's prove marks the program — so re-check here, the last point before any
-    // collateral is locked, and drop the fresh job (nothing is on-chain yet). This keeps a decoy
-    // program's damage to the one claim wave already in flight when its first prove faulted, instead
-    // of letting spawn-window stragglers lock still more collateral. Fresh jobs only: a recovery job
+    // A job that names no program (a zero programId) is never claimed: its prove would be handed
+    // no program id to hold the ELF to. The candidate loop evicts such jobs; checked here too, the
+    // last point before anything is locked. A recovery job already holds its lock and is driven.
+    if !is_recovery && names_no_program(program_id) {
+        tracing::warn!(
+            "Dropping {} before claim: its programId is zero — nothing locked",
+            short_id(job_id)
+        );
+        let mut s = state.write().await;
+        s.open_jobs.retain(|j| j.info.job_id != job_id);
+        return Ok(());
+    }
+    // This program's served ELF is known not to satisfy its on-chain programId (SP1 vkey / risc0
+    // image-id mismatch: derived on a measure worker, or seen at a prior prove). The brain's claim
+    // gate skips such programs, but a job can be evaluated as claimable at one tick and spawned into
+    // this task just as the program is marked — so re-check here, before any collateral is locked,
+    // and drop the fresh job (nothing is on-chain yet), instead of letting spawn-window stragglers
+    // lock collateral on it. Fresh jobs only: a recovery job
     // already holds its lock and MUST be driven to prove→release by the normal path (its prove faults
     // terminally and `release_and_clean` frees the collateral) — bailing here would strand it to a slash.
     if !is_recovery && program_vkey_mismatched_for(program_id, snapshot.proof_system_id) {
@@ -14602,6 +19133,27 @@ async fn process_job_lifecycle(
             requeue_open_job(state, requeue_job.clone()).await;
             return Ok(());
         }
+        // The descriptor names the program the fulfil is verified against; the JobSubmitted event
+        // named the one this job was measured on, its registry entry read for and its ELF fetched
+        // by. The router makes the two equal, so they differ only when the endpoint served a wrong
+        // event word. Found after the lock, that was a release at the penalty on an endpoint's
+        // answer: found here, nothing is locked. The event is not read again, so the job goes.
+        if descriptor_names_another_program(&d, program_id) {
+            tracing::warn!(
+                "not claiming {}: its descriptor names program {} and its JobSubmitted event \
+                 named {} (the chain endpoint served a wrong event) — nothing locked",
+                short_id(job_id),
+                d.programId,
+                program_id
+            );
+            mark_job_undecodable(job_id);
+            skip(
+                "its descriptor and its JobSubmitted event name different programs".into(),
+                true,
+            )
+            .await;
+            return Ok(());
+        }
         // A binding MARKER in journalFields slot 0 (0xffffffff journal prefix `jobId ‖ prover`,
         // 0xfffffffe SP1 proof nonce) needs a guest input / patched prover this build does not have.
         let marker = u32::from_be_bytes(d.journalFields.0[..4].try_into().unwrap());
@@ -14617,6 +19169,22 @@ async fn process_job_lifecycle(
             // NONE job: reserved for its assigned prover for the job's whole life.
             if d.assignedProver != client.address {
                 skip("a NONE-bound job reserved for another prover".into(), true).await;
+                return Ok(());
+            }
+            // Assigned to this prover, which anyone can do: with bound jobs turned off, claimed
+            // only for a submitter the operator listed. Recorded and put back like a bound job
+            // (the setting is read live).
+            if !assigned_job_admitted(claim_predicate, &client.assigned_job_callers, submitter) {
+                mark_job_bound(job_id);
+                requeue_open_job(state, requeue_job.clone()).await;
+                skip(
+                    format!(
+                        "assigned to this prover by {submitter}, which is not in [chain] \
+                         assigned_job_callers (claim_predicate_jobs=false)"
+                    ),
+                    false,
+                )
+                .await;
                 return Ok(());
             }
         } else {
@@ -14754,6 +19322,7 @@ async fn process_job_lifecycle(
                 honor_registry_hash,
                 snapshot.measured_registry_elf_hash,
                 !cache_only,
+                true,
             ),
         )
         .await
@@ -14818,6 +19387,9 @@ async fn process_job_lifecycle(
                         short_id(job_id),
                         zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
                     );
+                    if let Some(held) = e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>() {
+                        mark_program_no_elf_source_for(program_id, held.retry_in);
+                    }
                 }
                 // Possibly transient (a storage outage): keep it a candidate behind an escalating
                 // back-off, up to a limit — a withheld ELF must not re-take a claim slot forever.
@@ -14833,6 +19405,65 @@ async fn process_job_lifecycle(
                         .retain(|j| j.info.job_id != job_id);
                 }
                 return Ok(());
+            }
+        }
+        // An SP1 job is claimed only on bytes whose verifying key IS its programId. The registry
+        // `elf_hash` the fetch above held them to is its registrant's word, and the worker derives
+        // the key only at the prove, after the lock: claimed on that word, a decoy program's lock
+        // was released at the penalty. The key was derived when the program was first measured
+        // (`sp1_bind`); it is asked for by the keccak of the bytes in hand, the ones the prove gets.
+        // Without the answer nothing is locked: the job waits while the key is derived.
+        if resolve_backend(snapshot.proof_system_id) == Some(zkminer_prover_protocol::BACKEND_SP1) {
+            let hashed = match elf_in_hand.take() {
+                // Up to 248 MiB to hash: off the async runtime, the bytes handed back uncopied.
+                Some(elf) => tokio::task::spawn_blocking(move || {
+                    let keccak = alloy::primitives::keccak256(&elf);
+                    (elf, keccak)
+                })
+                .await
+                .ok(),
+                None => None,
+            };
+            let Some((elf, elf_keccak)) = hashed else {
+                note_transient_preclaim_failure(job_id);
+                requeue_open_job(state, requeue_job.clone()).await;
+                return Ok(());
+            };
+            match sp1_claim_gate(sp1_bind::known(elf_keccak).await, program_id) {
+                Sp1ClaimGate::Claim => elf_in_hand = Some(elf),
+                Sp1ClaimGate::NotTheProgram(vkey) => {
+                    tracing::warn!(
+                        "not claiming {}: its SP1 program's ELF has verifying key {vkey}, not its \
+                         program id — nothing locked; the program's jobs are skipped from now on",
+                        short_id(job_id)
+                    );
+                    mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);
+                    let mut s = state.write().await;
+                    s.open_jobs.retain(|j| j.info.job_id != job_id);
+                    s.add_log(
+                        LogLevel::Info,
+                        format!(
+                            "Skipping job {}: its SP1 program's ELF is not the program it names",
+                            short_id(job_id)
+                        ),
+                    );
+                    return Ok(());
+                }
+                Sp1ClaimGate::Wait => {
+                    tracing::debug!(
+                        "not claiming {} yet: its SP1 program's ELF has no verifying key derived \
+                         here yet — deriving it, nothing locked",
+                        short_id(job_id)
+                    );
+                    note_job_retry_after(
+                        job_id,
+                        ELF_PREFETCH_RETRY,
+                        "waiting for its SP1 program's set-up",
+                    );
+                    requeue_open_job(state, requeue_job.clone()).await;
+                    schedule_sp1_setup(program_id, submitter, elf_keccak, elf);
+                    return Ok(());
+                }
             }
         }
     }
@@ -14901,6 +19532,18 @@ async fn process_job_lifecycle(
             job_id,
             Duration::from_secs(300),
             "held: a claim gate is closed",
+        );
+        requeue_open_job(state, requeue_job.clone()).await;
+        return Ok(());
+    }
+    // The dashboard's pause ("no new jobs will be claimed") pressed while this job's pre-claim
+    // fetches ran: the brain checked it only up to the dispatch. Nothing is on chain yet; the job
+    // goes back to the open list, which the brain does not claim from while paused. No await
+    // follows before the breadcrumb and the claim.
+    if !is_recovery && state.read().await.paused {
+        tracing::info!(
+            "Not claiming {}: the miner was paused during its pre-claim checks — nothing locked",
+            short_id(job_id)
         );
         requeue_open_job(state, requeue_job.clone()).await;
         return Ok(());
@@ -15037,9 +19680,18 @@ async fn process_job_lifecycle(
             zkminer_tui::state::JobNoteKind::Claim,
             "claiming: sending the claim transaction",
         );
+        // Awake before the claim goes out, not from the next brain pass: an idle sleep in between
+        // would leave a fresh lock to run past its deadline.
+        let awake = AwakeForClaim::ask();
         let claimed = client
             .claim_job_idempotent(job_id, snapshot.current_price)
             .await;
+        // A lock won stays awake from here, not from the brain's next count of it.
+        if matches!(claimed, Ok(ClaimOutcome::Claimed(_))) {
+            awake.landed();
+        } else {
+            drop(awake);
+        }
         // Still being claimed until its row moves to the claimed list (it reads the lock's deadline
         // first, seconds under a rate limit): cleared there, or when the lifecycle ends.
         state.write().await.set_job_note(
@@ -15156,6 +19808,10 @@ async fn process_job_lifecycle(
         }
     };
     note_lock_block(job_id, lock_block);
+    // The lock is held from here on: every chain request of this task is a held lock's (its
+    // deadline reads, its fulfil, its release) and is served ahead of the brain's reads, the
+    // monitor and the candidates'.
+    zkminer_chain::rpc_meter::switch_lane(zkminer_chain::rpc_meter::Lane::HeldLock);
 
     // 3. Read the view post-claim, PINNED at or after `lock_block` (a lagging replica would show the
     //    pre-claim state: lockDeadline 0, prover 0), to learn the authoritative effective deadline.
@@ -15299,20 +19955,16 @@ async fn process_job_lifecycle(
                 .await;
             match fetched {
                 Ok(d) => d,
-                // A permanent verdict cannot be fulfilled: release. Anything else on a lock we hold
-                // is an RPC failure, never a release reason (handoff §9).
-                Err(e)
-                    if e.downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>()
-                        .is_some() =>
-                {
-                    return Err(e)
-                }
+                // On a lock we hold, a failure here is never a release reason (handoff §9): an RPC
+                // failure, or a "cannot be decoded" verdict, which comes from the endpoint's
+                // answers alone (this lock's descriptor decoded when it was claimed). Handed back:
+                // recovery looks again, and its room rule releases the lock in time if it never
+                // decodes.
                 Err(e) => return Err(HandBack(format!("{e:#}")).into()),
             }
         }
     };
-    verify_descriptor_hash(&descriptor, view.descriptorHash)
-        .map_err(|e| anyhow::anyhow!("descriptor hash mismatch: {e:#}"))?;
+    held_descriptor_check(&descriptor, view.descriptorHash)?;
     // A Keccak STARK job's proof leaves the post-proof reserve (plan risc0-full §7.5: the CPU unit's
     // stage, a simulation pass, the upload and two blocks) off each attempt's budget, never off the
     // watchdog or the fulfil's. Bound (nothing withheld): a journal-prefix or NONE-binding job.
@@ -15324,11 +19976,7 @@ async fn process_job_lifecycle(
     }
     let pq_reserve_bound = zkminer_chain::auction::ProofSystem::from_id(proof_system_id)
         .filter(|p| p.needs_keccak_stark())
-        .map(|_| {
-            zkminer_chain::binding::marker(descriptor.journalFields)
-                == Some(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
-                || descriptor.expectedJournalHash == alloy_primitives::B256::ZERO
-        });
+        .map(|_| keccak_session_bound(&descriptor));
     // A witness lock is never proven inline (its `inputData` is the envelope, not the guest's input):
     // keep it, and let recovery hand it to the witness runtime, which proves it from its bundle.
     if witness::policy::is_witness_input(&descriptor.inputData) {
@@ -15340,7 +19988,8 @@ async fn process_job_lifecycle(
         )
         .into());
     }
-    // programId in descriptor must match what the JobSubmitted event told us.
+    // programId in descriptor must match what the JobSubmitted event told us. A fresh claim was
+    // held to this before the lock; this is for a lock from before a restart.
     if descriptor.programId != program_id {
         return Err(anyhow::anyhow!(
             "descriptor.programId {} != event.programId {}",
@@ -15457,6 +20106,9 @@ async fn process_job_lifecycle(
     // Counted once a worker accepts the proof (its `Started`), until the proof ends, however it
     // ends.
     let prove_start = ProveStart::new(journal, job_id);
+    // A start whose save failed is saved again on a clock too, not only on the worker's progress
+    // reports: an execute sends none for minutes.
+    ProveStart::save_again_every(&prove_start, PROVE_START_SAVE_RETRY);
 
     let pool = zkminer_prover::engine::worker_pool()
         .ok_or_else(|| anyhow::anyhow!("no worker pool available"))?;
@@ -15494,15 +20146,40 @@ async fn process_job_lifecycle(
     // What every slot's estimate adds for executing the guest (`slot_estimates_for`).
     let estimate_allowance = execute_allowance_secs(backend, snapshot.measured_execute_secs);
     let mut snapshot = snapshot;
-    if is_recovery && snapshot.preferred_device.is_none() {
+    // A recovered lock has no planning rate either (the claim's is not journalled): its watchdog is
+    // sized on the slowest of the cards it may go to, as the benchmark measured them for its
+    // backend, as a fresh claim's is (`recovered_watchdog_cps`).
+    if is_recovery && (snapshot.preferred_device.is_none() || snapshot.planning_cps.is_none()) {
         let backend_name = backend.to_string();
-        snapshot.preferred_device = tokio::task::spawn_blocking(move || {
-            zkminer_prover::benchmark::load_cached_benchmark()
-                .and_then(|suite| fastest_benchmarked_device(&suite, &backend_name))
+        // Its candidate cards: the GPUs with a prove slot of its backend here that is not switched
+        // off (a CPU row, or a card absent or switched off, would size the watchdog past the window).
+        let off = operator_disabled_slots(state).await;
+        let cards: Vec<String> = zkminer_prover::engine::worker_pool()
+            .map(|p| {
+                p.slot_keys_for(backend)
+                    .into_iter()
+                    .filter(|k| !off.contains(k))
+                    .map(|k| zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(&k))
+                    .filter(|d| d.starts_with("gpu"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (fastest, slowest) = tokio::task::spawn_blocking(move || {
+            zkminer_prover::benchmark::load_cached_benchmark().map_or((None, None), |suite| {
+                (
+                    fastest_benchmarked_device(&suite, &backend_name),
+                    slowest_benchmarked_cps(&suite, &backend_name, &cards),
+                )
+            })
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or((None, None));
+        if snapshot.preferred_device.is_none() {
+            snapshot.preferred_device = fastest;
+        }
+        if snapshot.planning_cps.is_none() {
+            snapshot.planning_cps = slowest;
+        }
     }
 
     // No VRAM floor up front, however long the job: both zkVMs prove in fixed-size pieces (risc0
@@ -15531,6 +20208,11 @@ async fn process_job_lifecycle(
         );
     }
     let mut excluded: Vec<String> = Vec::new();
+    // The slots in `excluded` only for GPU memory another program held there, and since when: tried
+    // again after `GPU_MEMORY_EXCLUSION` (`readmit_after_memory_exclusion`), as that memory clears
+    // when a program is closed. Kept for the job's life, a two-card job waited only for the other
+    // card, behind whatever it ran, and was released while this one was free again.
+    let mut memory_excluded: HashMap<String, std::time::Instant> = HashMap::new();
     // The card an SP1 retry belongs on: the one whose shard size was just lowered after this job
     // ran out of GPU memory there (`WorkerPool::take_sp1_retry_card`), preferred for the next
     // attempt.
@@ -15547,9 +20229,14 @@ async fn process_job_lifecycle(
     // slow proof is never killed.
     // `sizing_cycles` = max(declared, measured) (or the FALLBACK floor), never the
     // raw declared field, so a small declaration cannot shrink this below the measured work.
-    // Only a MEASURED job is tightened: a recovered lock carries no measurement, and a small
-    // declared count (or the floor) would kill a long proof on every attempt.
-    let effective_timeout = if sizing_cycles > 0 && snapshot.measured_cycles.is_some() {
+    // Only a MEASURED job is tightened: a small declared count (or the floor) would kill a long proof
+    // on every attempt. A recovered lock carries its measurement (journalled at the claim), but is
+    // tightened only with a rate for the cards it may go to (above): the 400k c/s floor alone gave a
+    // card proving at ~100k c/s no headroom, and every attempt was killed (`recovered_watchdog_cps`).
+    let effective_timeout = if sizing_cycles > 0
+        && snapshot.measured_cycles.is_some()
+        && recovered_watchdog_cps(is_recovery, snapshot.planning_cps).is_some()
+    {
         let fixed = fixed_proving_allowance_secs(backend)
             + execute_allowance_secs(backend, snapshot.measured_execute_secs);
         prove_watchdog(sizing_cycles, snapshot.planning_cps, fixed, proving_timeout)
@@ -15557,10 +20244,94 @@ async fn process_job_lifecycle(
         proving_timeout
     };
 
+    // What the miner checks itself of the seal each attempt returns, before anything is built on it
+    // (`fulfil::check_worker_proof`).
+    let seal_kind = fulfil::WorkerSeal::of(backend, descriptor.proofSystemId);
+
+    // A proof of this lock a previous run finished (recorded before its fulfil was sent) is sent as
+    // it is, once it passes the same check as a worker's proof: proving the job again would spend
+    // the card and the window on a proof already in hand, and a window sized for one proof rarely
+    // holds two. A Keccak STARK id's is the same record (the journal and, for the hybrid, the
+    // Groth16 seal), taken while the STARK seal its stage recorded before its first send
+    // (`pq-seals`, which names the journal by its digest only) still encodes for the claim: the
+    // stage then resumes that session and never asks for the succinct receipt.
+    let keccak_ps_id = zkminer_chain::auction::ProofSystem::from_id(descriptor.proofSystemId)
+        .filter(|p| p.needs_keccak_stark());
+    let recorded = match (is_recovery, keccak_ps_id) {
+        (false, _) => None,
+        (true, None) => journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recorded_proof(job_id)
+            .map(|(journal_bytes, seal)| (journal_bytes, seal, None)),
+        (true, Some(ps)) => match keccak_stark_route(ps) {
+            Some(route) => {
+                let bound = keccak_session_bound(&descriptor);
+                let on_record = journal
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recorded_proof(job_id);
+                pq::recorded_keccak_proof(
+                    client,
+                    job_id,
+                    ps,
+                    route,
+                    descriptor.programId,
+                    bound,
+                    on_record,
+                )
+                .await
+                .map(|(journal_bytes, seal)| (journal_bytes, seal, Some(Vec::new())))
+            }
+            None => None,
+        },
+    };
+    let recorded = match recorded {
+        Some((journal_bytes, seal, succinct)) => {
+            let output = zkminer_prover::engine::ProofOutput {
+                journal: journal_bytes,
+                seal,
+                duration: Duration::ZERO,
+                cycles: 0,
+                succinct,
+                // A recorded proof teaches its card nothing (`learn_from_settled_proof`).
+                host_peaks: None,
+            };
+            // No succinct receipt is asked of it (`false`): a recorded Keccak STARK proof carries
+            // none (its stage resumes the STARK seal it recorded, which was checked against this
+            // journal's claim when it was made), and an empty one would fail every time, so each
+            // restart would prove the lock again. Its seal is still checked as a worker's.
+            match fulfil::check_worker_proof(seal_kind, descriptor.programId, false, output).await {
+                Ok(p) => {
+                    tracing::info!(
+                        "{}: sending the proof a previous run finished for this lock (recorded), \
+                         not proving it again",
+                        short_id(job_id)
+                    );
+                    Some(p)
+                }
+                Err(defect) => {
+                    tracing::warn!(
+                        "{}: the proof recorded for this lock does not pass the check ({defect}); \
+                         proving the job again",
+                        short_id(job_id)
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let resumed = recorded.is_some();
+
     // Which worker slot actually produced the proof — captured on success so
     // the miner log ties a job to the physical GPU that proved it.
     let proved_on: Option<String>;
-    let proof = {
+    let proof = 'prove: {
+        if let Some(p) = recorded {
+            proved_on = None;
+            break 'prove p;
+        }
         // Free host-RAM waits used by this job. Bounded separately from `attempt`, because a wait
         // deliberately refunds the attempt it would otherwise have spent.
         let mut memory_waits = 0u32;
@@ -15600,9 +20371,21 @@ async fn process_job_lifecycle(
         // job's guest, that its backend cannot run on this host. An environment fault, so if every
         // attempt then fails the program and submitter are not marked divergent.
         let mut env_declined = false;
-        // A risc0 attempt failed while this host's segment disk could not hold the job's segments
-        // (`segment_disk::inline_short`, read here, not from the worker): this host's failure.
+        // An attempt failed while this host's disk could not hold the proof's files (risc0: the job's
+        // segments, `segment_disk::inline_short`; SP1: the workers' temporary files,
+        // `segment_disk::sp1_short`; read here, not from the worker): this host's failure.
         let mut disk_short = false;
+        // Set while the job waits for that room to come back, not counted as attempts (as a wait
+        // for host memory is not), for at most `DISK_ROOM_WAIT_LIMIT` in all; its budget running
+        // out meanwhile is the host's.
+        let mut waiting_for_disk = false;
+        let mut disk_waited = Duration::ZERO;
+        // Set once an attempt found the disk short that had room when it began: the job's doing
+        // (`segment_disk::verdict`), so a disk still short from it is never the host's for this job.
+        let mut job_took_disk = false;
+        // Whether its start waited for the page file's room on the disk (said once): a budget that
+        // runs out meanwhile is the host's.
+        let mut warned_page_file_disk = false;
         let mut attempt = 0u32;
         // Where this risc0 job can go, for the claim gate's free-card count; removed when proving ends.
         let _placement = (backend == zkminer_prover_protocol::BACKEND_RISC0)
@@ -15622,6 +20405,18 @@ async fn process_job_lifecycle(
         // Whether a proof of it was refused for GPU memory another program held (see the wait
         // below): with no proof started, a budget that ran out is the host's.
         let mut waited_for_gpu_memory = false;
+        // Whether the last attempt found no worker of its backend that can run here (every one
+        // declined, or none registered): it waits for one, not counted, and a budget that runs out
+        // meanwhile is the host's (see the waits below).
+        let mut waiting_for_backend = false;
+        // Whether the last attempt found that no card of its backend can ever be admitted for its
+        // proof on this host (`WorkerPool::backend_never_held`): it waits for the host to change,
+        // not counted, and a budget that runs out meanwhile is the host's (see the wait below).
+        let mut waiting_for_host = false;
+        // Whether a proof of it died in a host shortage the miner read as another's, with the
+        // proof's own job within its charge (`ShortageOutsideTheJob`): a release that follows marks
+        // no one.
+        let mut host_short_outside = false;
         // The job clock as this pass read it: held, and the credit still coming (a hold's grace,
         // a running grace's tail), for the GPU-memory wait's bound as for the loop's own.
         let mut clock_held = false;
@@ -15706,14 +20501,34 @@ async fn process_job_lifecycle(
                         // Not when it never ran because no card could take it, or because another
                         // program held the card's memory: that says nothing about the guest.
                         // Nor when it waited for GPU memory: its proof (if any) started late on the
-                        // host's account.
-                        if rode_measurement && !waiting_for_card && !waited_for_gpu_memory {
+                        // host's account. Nor when this host can never hold its proof.
+                        if rode_measurement
+                            && !waiting_for_card
+                            && !waited_for_gpu_memory
+                            && !waiting_for_backend
+                            && !disk_short
+                            && !warned_page_file_disk
+                            && !waiting_for_host
+                            && !host_short_outside
+                        {
                             note_post_claim_divergence(
                                 program_id,
                                 backend,
                                 submitter,
                                 "proving budget ran out",
                             );
+                        }
+                        // Released for this host's state, not the job's: said where it is seen.
+                        if disk_short || warned_page_file_disk {
+                            page_host_release(HostCause::SegmentDisk, job_id);
+                        } else if waiting_for_card {
+                            page_host_release(HostCause::NoCard, job_id);
+                        } else if waiting_for_backend {
+                            page_host_release(HostCause::Declined, job_id);
+                        } else if waiting_for_host {
+                            page_host_release(HostCause::HostMemory, job_id);
+                        } else if waited_for_gpu_memory {
+                            page_host_release(HostCause::GpuMemory, job_id);
                         }
                         return Err(anyhow::anyhow!(
                             "abandoning {} before deadline to recover collateral: only {}s of \
@@ -15727,28 +20542,124 @@ async fn process_job_lifecycle(
                     Some(std::time::Instant::now() + budget)
                 }
             };
+            // An attempt that failed for want of this host's disk waits here for the room to come
+            // back (another proof's segments emptied, the page file shrunk, the operator's doing),
+            // not counted, rather than spend the job's attempts back to back on a disk that cannot
+            // hold its files. Bounded by the budget above, which pages it as the host's.
+            // Windows: a proof whose start would grow the page file into the disk promised to its
+            // own segments, another proof's or the ELF cache (what a claim does not count on, but
+            // the start's commit admission does) waits for room the same way first, within the
+            // same limit; then it starts as before (its commit admission is not changed).
+            let page_file_short = disk_waited < DISK_ROOM_WAIT_LIMIT
+                && page_file_would_take_promised_disk(pool, backend);
+            if page_file_short && !warned_page_file_disk {
+                warned_page_file_disk = true;
+                tracing::warn!(
+                    "{}: starting it now would grow the page file into disk space its segments \
+                     or the ELF cache need; waiting for room (up to {} minutes, not counted as an \
+                     attempt)",
+                    short_id(job_id),
+                    DISK_ROOM_WAIT_LIMIT.as_secs() / 60
+                );
+            }
+            if page_file_short {
+                attempt = attempt.saturating_sub(1);
+                tokio::time::sleep(DISK_ROOM_WAIT).await;
+                disk_waited += DISK_ROOM_WAIT;
+                continue;
+            }
+            if waiting_for_disk {
+                if disk_waited < DISK_ROOM_WAIT_LIMIT
+                    && disk_room_short(backend, job_id, sizing_cycles, 0)
+                {
+                    attempt = attempt.saturating_sub(1);
+                    tokio::time::sleep(DISK_ROOM_WAIT).await;
+                    disk_waited += DISK_ROOM_WAIT;
+                    continue;
+                }
+                waiting_for_disk = false;
+                tracing::info!(
+                    "{}: {}; proving",
+                    short_id(job_id),
+                    if disk_waited < DISK_ROOM_WAIT_LIMIT {
+                        "the disk has room for its proof's files again"
+                    } else {
+                        "the disk has had too little room for its proof's files for as long as a \
+                         job waits for it"
+                    }
+                );
+            }
+            // The disk as this attempt begins (read again when a worker accepts the proof, once its
+            // commit is admitted and the page file grown for it): a disk that runs short only after
+            // it is the job's (`segment_disk::verdict`).
+            let attempt_disk: Arc<Mutex<Option<segment_disk::AttemptStart>>> = Arc::new(
+                Mutex::new(Some(attempt_start(backend, job_id, sizing_cycles))),
+            );
             let elf_clone = elf.clone();
             let input_clone = input_bytes.clone();
             let backend_str = backend.to_string();
             // Bind the ELF to the job's programId so a worker refuses an ELF unrelated to the
             // registered program before spending a Groth16 proof on it. risc0 compares the guest
             // image id; SP1 compares the vkey hash; both ARE the on-chain programId for
-            // their system. OpenVM ignores it (and is declined anyway). Never enforce against a
-            // zero/unknown id (mock mode) — that would reject every legitimate job.
+            // their system. OpenVM ignores it (and is declined anyway). A zero id is handed to no
+            // worker: a job that names one is refused before it is measured or claimed, so only a
+            // lock held from before that refusal existed can bring one here.
             let program_id_bytes: Option<[u8; 32]> =
                 (program_id != alloy::primitives::B256::ZERO).then_some(program_id.0);
             let mv = min_vram;
+            readmit_after_memory_exclusion(
+                &mut excluded,
+                &mut memory_excluded,
+                std::time::Instant::now(),
+            );
             let excl = excluded.clone();
             // A risc0 job proves only on a card at a size it measured clean at, at that card's size:
             // the guest can tell the size it runs at (see `RISC0_DEFAULT_JOB_PO2`). Read each attempt,
             // as the cards and their sizes are (Settings, a re-benchmark). A recovered lock reads its
             // sizes from its breadcrumb.
             let risc0_job = backend == zkminer_prover_protocol::BACKEND_RISC0;
-            // A risc0 job re-reads the switched-off cards every attempt: with none left it waits
-            // (below) rather than fail, so a card switched back on can take it. Other backends keep
-            // the list they started with: their dispatch fails at once with every card switched off.
-            if risc0_job {
-                disabled_slots = operator_disabled_slots(state).await;
+            // Every job re-reads the switched-off cards each attempt, so a retry never proves on a
+            // card switched off since the job began, and with none left it waits (below for risc0,
+            // here for the others) rather than fail, so a card switched back on can take it. An SP1
+            // job used to keep the list it started with, and with its only card switched off burnt
+            // its three attempts in seconds and was released.
+            disabled_slots = operator_disabled_slots(state).await;
+            if !risc0_job
+                && zkminer_prover::engine::worker_pool()
+                    .is_some_and(|p| p.every_slot_disabled(backend, &disabled_slots))
+            {
+                if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(
+                        HandBack(format!("every {backend} card here is switched off")).into(),
+                    );
+                }
+                waiting_for_card = true;
+                state.write().await.set_job_note(
+                    job_id,
+                    zkminer_tui::state::JobNoteKind::Wait,
+                    format!(
+                        "waiting: every {backend} card here is switched off (switch one on under \
+                         Settings); released before its deadline otherwise"
+                    ),
+                );
+                wait_note_up = true;
+                if !warned_no_card {
+                    warned_no_card = true;
+                    let detail = format!(
+                        "Job {} is waiting for a {backend} card: every one here is switched off in \
+                         Settings. Switch one back on; it is released before its deadline otherwise.",
+                        short_id(job_id)
+                    );
+                    tracing::warn!("{detail}");
+                    state.write().await.add_log_logged(LogLevel::Warn, detail);
+                }
+                attempt = attempt.saturating_sub(1);
+                tokio::time::sleep(no_card_wait(deadline_proof_budget(lock_deadline))).await;
+                continue;
+            }
+            if !risc0_job {
+                waiting_for_card = false;
+                warned_no_card = false;
             }
             let job_sizes: Option<HashMap<String, Vec<u8>>> = if risc0_job {
                 let measured = if snapshot.measured_po2s.is_empty() {
@@ -15941,9 +20852,17 @@ async fn process_job_lifecycle(
             );
             let started_flag = proof_started.clone();
             let counted_start = prove_start.clone();
+            let disk_at_start = attempt_disk.clone();
+            let backend_at_start = backend.to_string();
             // For the out-of-memory arm, which steps a slot down a size (see `po2_caps`).
             let sizes_this_attempt = job_sizes.clone();
+            // `abort_at` is on `Instant`, whose clock stops while a virtual machine is paused or
+            // saved: the same point on the chain's clock cuts the proof too.
+            let release_point = ReleasePointWatch::start(abort_at, job_id);
+            let passed_for_prove = release_point.passed.clone();
             let (proof_result, used_slot) = match tokio::task::spawn_blocking(move || {
+                let _release_point =
+                    zkminer_prover::dispatcher::ReleasePointScope::enter(passed_for_prove);
                 let mut used = None;
                 // Flip Queued -> Proving the moment the dispatcher actually starts
                 // work. Until now `on_progress` was unused and the status was set to
@@ -16028,6 +20947,12 @@ async fn process_job_lifecycle(
                     if matches!(event, zkminer_prover_protocol::ProveEvent::Started) {
                         started_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         counted_start.count();
+                        *disk_at_start.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(attempt_start(&backend_at_start, job_id, sizing_cycles));
+                    } else {
+                        counted_start.save_again();
+                    }
+                    if matches!(event, zkminer_prover_protocol::ProveEvent::Started) {
                         if let Some(p) = risc0_placements().get_mut(&job_id) {
                             p.proving_on = Some(slot_key.to_string());
                         }
@@ -16083,9 +21008,48 @@ async fn process_job_lifecycle(
                     let _ = tokio::time::timeout(Duration::from_secs(2), events_task).await;
                     (r, used)
                 }
-                Err(e) => return Err(anyhow::anyhow!("prove task panicked: {e}")),
+                // A panic on the proving thread is the lifecycle's panic: raised again here, the
+                // task's catch applies the panic rule (handed back, released and marked a crash
+                // loop only at the limit), which a plain error here skipped: it was released at
+                // once, unmarked, while MINER-PANIC said the lock was handed back.
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => return Err(anyhow::anyhow!("prove task ended: {e}")),
             };
+            drop(release_point);
 
+            // The miner's own check of what the worker returned, before anything is built on it
+            // (the Keccak STARK stage, the fulfil): a worker ran the requester's guest, and its word
+            // for its proof is not taken. A RISC Zero Groth16 proof is verified here for the job's
+            // programId and the journal it came with; an SP1 seal is held to its size and prefix.
+            // One that fails is a failed attempt of its card, so the next goes to another: it is
+            // never fulfilled, and what would have been the fulfil's revert costs no gas.
+            let proof_result = match proof_result {
+                Ok(p) => {
+                    match fulfil::check_worker_proof(
+                        seal_kind,
+                        descriptor.programId,
+                        pq::output_kind(descriptor.proofSystemId).wants_succinct(),
+                        p,
+                    )
+                    .await
+                    {
+                        Ok(p) => Ok(p),
+                        Err(defect) => {
+                            // The worker that returned it is not given another proof: it is ended
+                            // (off this task: the call waits for the slot), and the slot's next
+                            // proof starts a fresh one.
+                            if let Some(k) = used_slot.clone() {
+                                tokio::task::spawn_blocking(move || pool.recycle_slot(&k));
+                            }
+                            Err(anyhow::Error::new(fulfil::SealRejected {
+                                slot: used_slot.clone(),
+                                defect,
+                            }))
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            };
             retry_card = retry_pin_after(
                 retry_card,
                 used_slot.as_deref(),
@@ -16100,7 +21064,16 @@ async fn process_job_lifecycle(
                     break p;
                 }
                 Err(e) => {
+                    // Set again below only by a wait for the backend.
+                    waiting_for_backend = false;
+                    // Set again below only by a wait for a host that can never hold the proof.
+                    waiting_for_host = false;
                     let msg = format!("{e:#}");
+                    // For the log lines of this attempt: `msg` embeds the worker's own text (a
+                    // guest's too, megabytes of it at most), so they get it without control
+                    // characters and bounded. The checks below and the errors returned (cleaned
+                    // where the lifecycle's error is logged) keep `msg` as it is.
+                    let msg_log = zkminer_chain::programs::sanitize_log(&msg);
                     // A deadline abort is terminal: the same deadline binds every GPU,
                     // so retrying is pointless — return so the job is released while it
                     // still can be. (The dispatcher reports these distinctly.)
@@ -16146,7 +21119,7 @@ async fn process_job_lifecycle(
                             DeadlineRefusalAction::RetryOnBenchmark => {
                                 tracing::warn!(
                                     "{}: no card here could finish it by the rates learned this \
-                                     run ({msg}); trying once more on the benchmark's rates",
+                                     run ({msg_log}); trying once more on the benchmark's rates",
                                     short_id(job_id)
                                 );
                                 retried_on_benchmark = true;
@@ -16207,6 +21180,7 @@ async fn process_job_lifecycle(
                     {
                         if let Some(k) = used_slot.clone() {
                             if !shortage.ours_in_the_way && !excluded.contains(&k) {
+                                memory_excluded.insert(k.clone(), std::time::Instant::now());
                                 excluded.push(k);
                             }
                         }
@@ -16240,6 +21214,7 @@ async fn process_job_lifecycle(
                         if next == GpuMemoryWait::ReleaseForTime {
                             // The window no longer covers its proof: released now, as the host's (no
                             // attempt, no mark: the lock waited for GPU memory).
+                            page_host_release(HostCause::GpuMemory, job_id);
                             return Err(anyhow::anyhow!(
                                 "releasing {}: another program held the GPU memory its proof needs \
                                  for as long as its window allowed ({shortage})",
@@ -16305,20 +21280,70 @@ async fn process_job_lifecycle(
                     // here at all (the dispatcher no longer uses it). Not the job's fault, so it
                     // must not count toward marking the program or submitter below; another card
                     // may still prove it. Typed, as every arm here: a guest cannot produce it.
-                    if e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
-                        .is_some()
+                    // Likewise a card set aside (its workers failed, died or hung in three proofs in a
+                    // row): nothing of this job ran there. Held for it like a declined one, never
+                    // spent attempts on: a single-card backend set aside used to fail all three in
+                    // milliseconds, released at the penalty with its honest submitter marked.
+                    // Both go through the one hold arm below, on the dispatcher's own word that
+                    // every card this job may be proved on is out (`every_candidate`).
+                    let set_aside = e
+                        .downcast_ref::<zkminer_prover_protocol::types::SlotSetAside>()
+                        .map(|a| (a.to_string(), a.every_candidate));
+                    let declined: Option<(String, bool)> = if let Some(d) =
+                        e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
                     {
+                        Some((d.to_string(), d.every_candidate))
+                    } else {
+                        set_aside
+                    };
+                    if let Some((declined, every_candidate)) = declined {
                         env_declined = true;
                         if let Some(k) = used_slot.clone() {
+                            // For good now: not only for another program's memory.
+                            memory_excluded.remove(&k);
                             if !excluded.contains(&k) {
                                 excluded.push(k);
                             }
                         }
                         tracing::error!(
-                            "{} could not be proved on {}: {msg}",
+                            "{} could not be proved on {}: {msg_log}",
                             short_id(job_id),
                             used_slot.as_deref().unwrap_or("a card")
                         );
+                        // No card can take it now (every card this job may be proved on declined,
+                        // or every worker of the backend, by the dispatcher's own record): the
+                        // attempt does not count, and the lock is held for one to come back (a
+                        // declined card is tried again after ten minutes), or released at its
+                        // release point by the budget check above. Nothing of the job ran, so a
+                        // guest cannot get itself waits this way.
+                        if every_candidate || !pool.is_backend_healthy(backend) {
+                            if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                                return Err(HandBack(format!(
+                                    "no {backend} worker can run here now ({declined})"
+                                ))
+                                .into());
+                            }
+                            attempt = attempt.saturating_sub(1);
+                            waiting_for_backend = true;
+                            page_backend_unavailable(
+                                backend,
+                                job_id,
+                                &declined.to_string(),
+                                lock_deadline,
+                            );
+                            state.write().await.set_job_note(
+                                job_id,
+                                zkminer_tui::state::JobNoteKind::Wait,
+                                format!(
+                                    "waiting: no {backend} worker can run here now (declined or set \
+                                     aside); held until one starts again, released before its \
+                                     deadline otherwise"
+                                ),
+                            );
+                            wait_note_up = true;
+                            tokio::time::sleep(BACKEND_BACK_WAIT).await;
+                            continue;
+                        }
                         if attempt < MAX_PROVE_ATTEMPTS {
                             continue;
                         }
@@ -16375,18 +21400,21 @@ async fn process_job_lifecycle(
                         // attempt means `MAX_PROVE_ATTEMPTS` no longer bounds anything by itself:
                         // an alternating health-fail / shortage sequence refunds each increment the
                         // health-fail spends, so without this cap the only bound was the deadline.
-                        // A proof that died in a host shortage while staying within what was
-                        // reserved for it (`ShortageFromOutside`) was not too big for the box: it
-                        // waits like a refusal, inside the same clock bound, and is not held
-                        // against the job.
-                        let outside = e
-                            .downcast_ref::<zkminer_prover_protocol::types::ShortageFromOutside>()
-                            .is_some();
+                        // A proof that died in a host shortage counts its attempt whoever took the
+                        // memory (`host_memory_wait_is_free`): on Windows a worker can take commit
+                        // where the miner does not see it, so the miner's own reading of whose
+                        // doing it was cannot excuse one (it pages the operator when it puts the
+                        // shortage outside the miner, and spares the card's figure).
                         // Kept for a job that has waited longer (the dispatcher's memory line):
                         // the memory is ours to come, so this is a turn, not a shortage.
                         let kept_for_another = e
                             .downcast_ref::<zkminer_prover_protocol::types::MemoryKeptForWaiter>()
                             .is_some();
+                        if e.downcast_ref::<zkminer_prover_protocol::types::ShortageOutsideTheJob>()
+                            .is_some()
+                        {
+                            host_short_outside = true;
+                        }
                         let waited = memory_wait_since
                             .get_or_insert_with(std::time::Instant::now)
                             .elapsed();
@@ -16408,17 +21436,43 @@ async fn process_job_lifecycle(
                         // fit, so what is short is held by something else on the host. It waits one
                         // short spell for that, then gives up, rather than holding collateral and a
                         // claim slot through MAX_PROVE_ATTEMPTS full waits for a release at the end.
+                        // No card of its backend can ever be admitted for it here: its proof would
+                        // fail at the commit limit, or page the PC (`backend_never_held`, which the
+                        // dispatcher pages). The lock is held for the host to change (a larger page
+                        // file) without counting the attempts, and released at its release point by
+                        // the budget check above as the host's: nothing of it ran.
+                        let host_too_small =
+                            !shortage.attempted && pool.backend_never_held(backend).is_some();
+                        waiting_for_host = host_too_small;
                         let hopeless = !shortage.attempted
                             && !behind_ours
+                            && !host_too_small
                             && !pool.fits_when_ours_finish(backend, shortage.needed, shortage.kind);
-                        if hopeless && waited >= HOST_MEMORY_HOPELESS_WAIT {
+                        // How long: as for GPU memory another program holds, while the window still
+                        // covers the proof (a game or a VM closes at any moment, and the release
+                        // penalty is the same later), the 60 s spell only where no estimate or no
+                        // deadline bounds the wait.
+                        let hopeless_next = hopeless.then(|| {
+                            let left = inline_attempt_budget(lock_deadline, pq_reserve_bound)
+                                .map(|b| b + clock_coming);
+                            host_memory_held_wait(waited, shortest_estimate, left, clock_held)
+                        });
+                        if hopeless_next == Some(GpuMemoryWait::ReleaseForTime)
+                            || hopeless_next == Some(GpuMemoryWait::CapReached)
+                        {
                             tracing::warn!(
-                                "{} gives up waiting for {}: {msg}; even with every proof and idle \
-                                 worker of the miner's done it would not fit, so the memory is held \
-                                 by something else on this host",
+                                "{} gives up waiting for {}: {msg_log}; even with every proof and \
+                                 idle worker of the miner's done it would not fit, so the memory is \
+                                 held by something else on this host{}",
                                 short_id(job_id),
                                 shortage.kind.name(),
+                                if hopeless_next == Some(GpuMemoryWait::ReleaseForTime) {
+                                    ", for as long as the lock's window allowed"
+                                } else {
+                                    ""
+                                },
                             );
+                            page_host_release(HostCause::HostMemory, job_id);
                             return Err(anyhow::anyhow!(
                                 "proving given up after waiting {}s for {} this host does not have \
                                  free: {msg}",
@@ -16426,13 +21480,16 @@ async fn process_job_lifecycle(
                                 shortage.kind.name()
                             ));
                         }
-                        if (!shortage.attempted || outside)
-                            && (waited < HOST_MEMORY_WAIT_LIMIT || behind_ours)
-                        {
+                        if host_memory_wait_is_free(
+                            shortage.attempted,
+                            waited,
+                            behind_ours || host_too_small,
+                            hopeless_next == Some(GpuMemoryWait::Wait),
+                        ) {
                             memory_waits += 1;
                             attempt = attempt.saturating_sub(1);
                             tracing::warn!(
-                                "{} is waiting for {}, not failing: {msg}. Retrying the same \
+                                "{} is waiting for {}, not failing: {msg_log}. Retrying the same \
                                  slot in {}s at most (waited {}s of {}s, try {}); the deadline \
                                  budget decides when to give up.",
                                 short_id(job_id),
@@ -16447,7 +21504,13 @@ async fn process_job_lifecycle(
                             state.write().await.set_job_note(
                                 job_id,
                                 zkminer_tui::state::JobNoteKind::Wait,
-                                if kept_for_another {
+                                if host_too_small {
+                                    format!(
+                                        "waiting: this PC can never hold its proof's {} (see the \
+                                         log); held until its release point",
+                                        shortage.kind.name()
+                                    )
+                                } else if kept_for_another {
                                     format!(
                                         "waiting for {}: a job that has waited longer for it goes \
                                          first",
@@ -16486,7 +21549,7 @@ async fn process_job_lifecycle(
                         // Still not the slot's fault, so do not exclude it or call it unhealthy —
                         // but this one DOES cost an attempt, so fall through to the normal budget.
                         tracing::warn!(
-                            "{} hit a host-memory limit that cost a real attempt ({}): {msg}",
+                            "{} hit a host-memory limit that cost a real attempt ({}): {msg_log}",
                             short_id(job_id),
                             if shortage.attempted {
                                 "the proof was OOM-killed mid-run"
@@ -16502,9 +21565,12 @@ async fn process_job_lifecycle(
                             continue;
                         }
                         // A proof OOM-killed mid-run is a failure after a clean measurement like any
-                        // other (a guest can balloon host memory on purpose). Only an admission refusal
-                        // — nothing ran — is exempt.
-                        if rode_measurement && shortage.attempted && !outside {
+                        // other (a guest can balloon host memory on purpose, or take it where the
+                        // miner does not look). Only an admission refusal — nothing ran — is exempt.
+                        // Never for a shortage the miner read as the host's, with the proof's own
+                        // job within its charge (`ShortageOutsideTheJob`): the attempts it cost are
+                        // the host's trouble, not the requester's or the program's.
+                        if rode_measurement && shortage.attempted && !host_short_outside {
                             note_post_claim_divergence(
                                 program_id,
                                 backend,
@@ -16530,10 +21596,7 @@ async fn process_job_lifecycle(
                     // stopped, not failed. No retry, no card excluded, nothing counted against the
                     // card or the job; a kept lock is proved again by the next start.
                     if pool.is_closing() {
-                        return Err(anyhow::anyhow!(
-                            "proving stopped for {}: the miner is shutting its workers down",
-                            short_id(job_id)
-                        ));
+                        return Err(stopped_by_closing(job_id, "proving"));
                     }
                     // The outage recycle stopped the worker for holding network sockets: like the
                     // shutdown above, not the job's failure or the card's. Retried (the slot's worker
@@ -16542,7 +21605,8 @@ async fn process_job_lifecycle(
                     if free_retry_after_recycle(&e, &mut recycled_retries) {
                         attempt = attempt.saturating_sub(1);
                         tracing::warn!(
-                            "{}: {msg}; retrying, not counted as an attempt (recycled retry {}/{})",
+                            "{}: {msg_log}; retrying, not counted as an attempt (recycled retry \
+                             {}/{})",
                             short_id(job_id),
                             recycled_retries,
                             MAX_RECYCLED_RETRIES,
@@ -16557,35 +21621,98 @@ async fn process_job_lifecycle(
                         wait_note_up = true;
                         continue;
                     }
+                    // No worker of the backend at all (the dispatcher refused before any worker
+                    // had the proof): as for a declined backend above, not counted, and the lock
+                    // held for one, or released at its release point by the budget check.
+                    if !pool.has_slots(backend) {
+                        if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(HandBack(format!(
+                                "no {backend} worker is registered on this host"
+                            ))
+                            .into());
+                        }
+                        attempt = attempt.saturating_sub(1);
+                        waiting_for_backend = true;
+                        page_backend_unavailable(
+                            backend,
+                            job_id,
+                            "no worker of it is registered on this host",
+                            lock_deadline,
+                        );
+                        state.write().await.set_job_note(
+                            job_id,
+                            zkminer_tui::state::JobNoteKind::Wait,
+                            format!(
+                                "waiting: no {backend} worker here; released before its deadline \
+                                 unless one starts"
+                            ),
+                        );
+                        wait_note_up = true;
+                        tokio::time::sleep(BACKEND_BACK_WAIT).await;
+                        continue;
+                    }
                     let worker_err =
                         e.downcast_ref::<zkminer_prover_protocol::types::WorkerProofError>();
                     // A programId/vkey mismatch is PERMANENT for this program: the served ELF's
                     // verifying key / image id can never equal its on-chain programId, so no job for it
-                    // can ever be proved. Record the program so the claim gate, measure gate, batch-claim
-                    // task, and each per-job lifecycle task all skip every future job for it (capping the
-                    // loss to the one claim wave already in flight when this prove faulted, not a penalty
-                    // per job), and return terminally — more attempts on the same binding fail
-                    // identically. Typed, so
-                    // guest-controlled error text can never forge it.
+                    // can ever be proved, and more attempts on the same binding fail identically.
+                    // Typed, so guest-controlled error text can never forge it. But it is one prove
+                    // worker's word, of a worker that has run requesters' guests, and marking the
+                    // program retires it for the rest of the run: so the mark is made only when a
+                    // measure worker's derivation of the same bytes agrees (`prove_mismatch_check`).
                     if worker_err.map(|w| w.is_program_mismatch()).unwrap_or(false) {
-                        // Key by the BACKEND that derived the mismatch: a risc0 image-id and an SP1
-                        // vkey are different derivations, and proofSystemId is submitter-controlled, so
-                        // marking programId alone would let an SP1-declared decoy carrying a legit risc0
-                        // programId permanently over-block that program under risc0 (and vice versa).
-                        mark_program_vkey_mismatch(program_id, backend);
-                        if rode_measurement {
-                            note_post_claim_divergence(
-                                program_id,
-                                backend,
-                                submitter,
-                                "image-id mismatch at prove",
-                            );
+                        let derived = tokio::time::timeout(
+                            mismatch_check_bound(lock_deadline),
+                            measure_workers_program_id(backend, &elf),
+                        )
+                        .await
+                        .unwrap_or(MeasureDerivation::Unavailable);
+                        let check = prove_mismatch_check(derived, program_id);
+                        if check != MismatchCheck::Contradicted {
+                            if check == MismatchCheck::Confirmed {
+                                // Key by the BACKEND that derived the mismatch: a risc0 image-id and
+                                // an SP1 vkey are different derivations, and proofSystemId is
+                                // submitter-controlled, so marking programId alone would let an
+                                // SP1-declared decoy carrying a legit risc0 programId permanently
+                                // over-block that program under risc0 (and vice versa).
+                                mark_program_vkey_mismatch(program_id, backend);
+                            }
+                            if rode_measurement {
+                                note_post_claim_divergence(
+                                    program_id,
+                                    backend,
+                                    submitter,
+                                    "image-id mismatch at prove",
+                                );
+                            }
+                            return Err(if check == MismatchCheck::Confirmed {
+                                anyhow::anyhow!(
+                                    "proving stopped for {} (served ELF's vkey/image-id does not \
+                                     match its programId — program is unprovable; skipping its \
+                                     future jobs): {msg}",
+                                    short_id(job_id)
+                                )
+                            } else {
+                                anyhow::anyhow!(
+                                    "proving stopped for {} (its worker says the served ELF's \
+                                     vkey/image-id does not match its programId; no measure worker \
+                                     could confirm that now, so the program is not marked): {msg}",
+                                    short_id(job_id)
+                                )
+                            });
                         }
-                        return Err(anyhow::anyhow!(
-                            "proving stopped for {} (served ELF's vkey/image-id does not match its \
-                             programId — program is unprovable; skipping its future jobs): {msg}",
-                            short_id(job_id)
-                        ));
+                        // A measure worker derives exactly this programId from the same bytes: the
+                        // prove worker's verdict is wrong (a fault of its own, or of a guest it
+                        // ran). Neither the program's nor the job's: it goes on below as a failure
+                        // of that card's worker, and another card tries.
+                        tracing::error!(
+                            "{}: {} says the ELF is not program {}, and a measure worker derives \
+                             that very id from the same bytes — the program is not marked; treated \
+                             as a failure of that worker",
+                            short_id(job_id),
+                            used_slot.as_deref().unwrap_or(backend),
+                            short_id(program_id)
+                        );
                     }
                     // A worker that DIED has no typed error, and its message carries its last
                     // lines of output (`WorkerHandle::death_note`), which can be a job's guest
@@ -16609,19 +21736,70 @@ async fn process_job_lifecycle(
                         None => !died && zkminer_prover_protocol::types::is_gpu_oom(&msg),
                     };
                     let health_fail = !invalid && !real_oom;
-                    // This host's segment disk, read now: a full disk (ENOSPC or a quota) is the
-                    // host's, whatever the worker said, and is not held against the job's program or
-                    // submitter below. The proof's own segments are gone by now, so only a disk short
-                    // without them reads so.
-                    if backend == zkminer_prover_protocol::BACKEND_RISC0
-                        && segment_disk::inline_short(job_id, sizing_cycles)
-                    {
-                        disk_short = true;
+                    // This host's disk, read now: a full disk (ENOSPC or a quota) is the host's,
+                    // whatever the worker said, and is not held against the job's program or
+                    // submitter below, when it was short as the attempt began (or its page file
+                    // grew into the room). One that had the room then and lost it during the
+                    // attempt is the job's: the miner's own writers keep to their reservations, and
+                    // a guest that broke out of its worker can fill the disk from anywhere a Low
+                    // worker may write (`segment_disk::verdict`).
+                    let disk = segment_disk::verdict(
+                        *attempt_disk.lock().unwrap_or_else(|p| p.into_inner()),
+                        zkminer_prover::memory::page_files_size(),
+                        job_took_disk,
+                        |credit| disk_room_short(backend, job_id, sizing_cycles, credit),
+                    );
+                    if disk == segment_disk::DiskVerdict::Job {
+                        // Its own doing: counted, and marked if every attempt fails, as any failure
+                        // of the job's; a disk it leaves short stays its own for later attempts.
+                        job_took_disk = true;
+                        disk_short = false;
                         tracing::warn!(
-                            "{}: this host's segment disk has too little room for the job's segments \
-                             (see README, risc0 segments): {msg}",
+                            "{}: the disk had room for the proof's files when this attempt began \
+                             and ran short during it: counted as the job's failure, not this \
+                             host's: {msg_log}",
                             short_id(job_id),
                         );
+                    }
+                    if disk == segment_disk::DiskVerdict::Host {
+                        disk_short = true;
+                        tracing::warn!(
+                            "{}: this host's disk has too little room for the proof's files (see \
+                             README, risc0 segments): {msg_log}",
+                            short_id(job_id),
+                        );
+                        // Not counted, and waited out before the next attempt (above), as long as
+                        // the budget and the wait's limit allow: the next attempt would fail on
+                        // the same disk.
+                        if abort_at.is_some()
+                            && disk_waited < DISK_ROOM_WAIT_LIMIT
+                            && !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            attempt = attempt.saturating_sub(1);
+                            waiting_for_disk = true;
+                            tracing::warn!(
+                                "{}: waiting for disk space, not counted as an attempt",
+                                short_id(job_id)
+                            );
+                            page_storage(
+                                "DISK-LOW",
+                                &format!(
+                                    "a proof of {} failed for want of disk space for its files",
+                                    short_id(job_id)
+                                ),
+                            );
+                            state.write().await.set_job_note(
+                                job_id,
+                                zkminer_tui::state::JobNoteKind::Wait,
+                                format!(
+                                    "waiting for disk space for its proof's files (up to {} \
+                                     minutes, not counted as an attempt)",
+                                    DISK_ROOM_WAIT_LIMIT.as_secs() / 60
+                                ),
+                            );
+                            wait_note_up = true;
+                            continue;
+                        }
                     }
                     // An SP1 OOM that lowered its card's shard size is retried THERE, at the
                     // smaller size: another card is still at the size that ran out, and would run
@@ -16694,6 +21872,12 @@ async fn process_job_lifecycle(
                         // `used_slot`, NOT `proved_on`: the latter is assigned only on the
                         // success path, so reading it here always yields None and silently
                         // falls back to the inert constant.
+                        // A failure there excludes the card for good, not only for memory.
+                        if !invalid {
+                            if let Some(k) = used_slot.as_deref() {
+                                memory_excluded.remove(k);
+                            }
+                        }
                         steer_after_failure(
                             &mut excluded,
                             &mut retry_card,
@@ -16708,7 +21892,8 @@ async fn process_job_lifecycle(
                         );
                         // invalid ⇒ just re-prove (round-robin may pick another worker).
                         tracing::warn!(
-                            "Proof attempt {attempt}/{} for {} failed ({}); retrying{}. Error: {msg}",
+                            "Proof attempt {attempt}/{} for {} failed ({}); retrying{}. Error: \
+                             {msg_log}",
                             MAX_PROVE_ATTEMPTS,
                             short_id(job_id),
                             if invalid {
@@ -16743,6 +21928,12 @@ async fn process_job_lifecycle(
                             "all prove attempts failed",
                         );
                     }
+                    // What the mark above leaves out is this host's: paged.
+                    if disk_short {
+                        page_host_release(HostCause::SegmentDisk, job_id);
+                    } else if env_declined {
+                        page_host_release(HostCause::Declined, job_id);
+                    }
                     return Err(anyhow::anyhow!(
                         "proving failed after {attempt} attempt(s): {msg}"
                     ));
@@ -16774,13 +21965,20 @@ async fn process_job_lifecycle(
         }
         s.add_log_logged(
             LogLevel::Success,
-            format!(
-                "Proof done for {} on {} ({:.1}s, {} cycles)",
-                short_id(job_id),
-                proved_on.as_deref().unwrap_or(backend),
-                proof.duration.as_secs_f64(),
-                proof.cycles,
-            ),
+            if resumed {
+                format!(
+                    "Proof of {} taken from the record of the previous run (not proven again)",
+                    short_id(job_id)
+                )
+            } else {
+                format!(
+                    "Proof done for {} on {} ({:.1}s, {} cycles)",
+                    short_id(job_id),
+                    proved_on.as_deref().unwrap_or(backend),
+                    proof.duration.as_secs_f64(),
+                    proof.cycles,
+                )
+            },
         );
     }
 
@@ -16920,18 +22118,35 @@ async fn process_job_lifecycle(
         ));
     }
 
+    // The finished proof, recorded before anything of its fulfil is sent: a restart sends it rather
+    // than proving the job again. A Keccak STARK id's too, before its stage: its stage's own record
+    // names the journal by digest only, and a restart resumes the stage with this one.
+    if !resumed {
+        journal_update(journal, |j| {
+            j.record_proof(job_id, &proof.journal, &proof.seal)
+        });
+    }
+
     // The Keccak STARK stage (plan risc0-full §7.3-§7.4): the CPU unit re-proves the succinct
     // receipt, the host checks and encodes it, the session goes to the Facts registry, and the fact
     // is read back before the fulfil, whose `proofBytes` it returns. Any failure here releases the
     // job like a failed proof (nothing of the fulfil is sent).
     if let Some(ps) = keccak_ps {
-        let route = keccak_stark_route(ps).with_context(|| {
-            format!(
+        let route = match held_lock_keccak_route(client, ps).await {
+            Ok(Some(route)) => route,
+            Ok(None) => anyhow::bail!(
                 "{} is no longer verified: releasing {}",
                 ps.label(),
                 short_id(job_id)
-            )
-        })?;
+            ),
+            Err(e) => {
+                return Err(HandBack(format!(
+                    "{}'s adapter could not be read to verify it ({e:#}): kept for recovery",
+                    ps.label()
+                ))
+                .into())
+            }
+        };
         let succinct = proof.succinct.clone().with_context(|| {
             format!(
                 "the risc0 worker returned no succinct receipt for {} (a worker older than \
@@ -16939,11 +22154,7 @@ async fn process_job_lifecycle(
                 short_id(job_id)
             )
         })?;
-        // Bound (nothing withheld, App. E.2): a journal-prefix job, whose claim names this
-        // prover, or a NONE-binding job, which only its assigned prover can lock.
-        let bound = zkminer_chain::binding::marker(descriptor.journalFields)
-            == Some(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
-            || descriptor.expectedJournalHash == alloy_primitives::B256::ZERO;
+        let bound = keccak_session_bound(&descriptor);
         let budget = deadline_proof_budget(lock_deadline).unwrap_or(Duration::from_secs(3600));
         // The fulfil keeps its own minimum attempt after the session.
         let reserve = Duration::from_secs(2 * MIN_ATTEMPT_BUDGET_SECS);
@@ -16980,6 +22191,13 @@ async fn process_job_lifecycle(
             stage_deadline,
         )
         .await
+        .map_err(|e| {
+            if pool.is_closing() && e.downcast_ref::<HandBack>().is_none() {
+                stopped_by_closing(job_id, "the Keccak STARK stage")
+            } else {
+                e
+            }
+        })
         .with_context(|| format!("the Keccak STARK stage of {}", short_id(job_id)))?;
         pq_share::note_stage_done(
             job_id,
@@ -17041,9 +22259,28 @@ async fn process_job_lifecycle(
     };
     let public_values = Bytes::from(proof.journal.clone());
     let seal = Bytes::from(seal_bytes);
+    // The fulfil goes out as `fulfillJobHashed`: the requester's `inputData` (up to 64 KiB of the
+    // requester's choosing) stays out of the transaction, only its hash travels, and the DA
+    // throttle rules the witness path sends under apply (`fulfil::inline_fulfil_da`). A fulfil the
+    // sequencer leaves out for its size holds every later transaction of this key behind it. The
+    // full `fulfillJob` is the fallback where nothing vouches for the entry point
+    // (`fulfil::hashed_entry_point`).
+    let hashed_fulfil = fulfil::hashed_entry_point(
+        DEPLOYMENT_VERIFIED.load(std::sync::atomic::Ordering::SeqCst),
+        zkminer_chain::deployment::code_pins_skipped(),
+    )
+    .then(|| {
+        (
+            zkminer_chain::jobs::HashedFulfil::from_descriptor(&descriptor),
+            fulfil::inline_fulfil_da(client),
+        )
+    });
     // Retried BY CLASS until the job settles or its window closes (handoff §9). Each round re-reads
     // the EFFECTIVE cutoff (D_eff + PROVER_GRACE): a pause or a downtime extension moves it out, so a
     // lock kept through a pause is fulfilled after the lift instead of released for nothing.
+    // Whether the one fulfil send a finished proof gets inside the release margin was made
+    // (`last_chance_fulfil`).
+    let mut last_chance_given = false;
     loop {
         let before = lock_deadline;
         if refresh_lock_deadline(client, state, journal, job_id, &mut lock_deadline).await {
@@ -17070,39 +22307,86 @@ async fn process_job_lifecycle(
                 }
             }
             Some(b) if b < Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS) => {
-                clear_submitting("fulfil window closing — releasing").await;
-                return Err(anyhow::anyhow!(
-                    "fulfil window for {} closing ({}s before the release cutoff) — releasing to \
-                     recover collateral",
-                    short_id(job_id),
-                    b.as_secs()
-                ));
+                // A proof that reaches its fulfil only now (an RPC outage that ended inside the
+                // margin, a proof that finished there) is sent once before the release: if it mines
+                // the lock is paid; if not, the release takes its nonce and out-bids it.
+                match last_chance_fulfil(
+                    lock_deadline,
+                    zkminer_chain::client::chain_now(),
+                    client.has_abandoned_nonce(job_id),
+                    last_chance_given,
+                ) {
+                    Some(budget) => {
+                        last_chance_given = true;
+                        tracing::info!(
+                            "{}: the fulfil window is closing ({}s before the release cutoff) — \
+                             sending the proof once before releasing",
+                            short_id(job_id),
+                            b.as_secs()
+                        );
+                        Some(budget)
+                    }
+                    None => {
+                        clear_submitting("fulfil window closing — releasing").await;
+                        return Err(anyhow::anyhow!(
+                            "fulfil window for {} closing ({}s before the release cutoff) — \
+                             releasing to recover collateral",
+                            short_id(job_id),
+                            b.as_secs()
+                        ));
+                    }
+                }
             }
             Some(b) => Some(b),
         };
         // The deadline budget is enforced INSIDE fulfill_job (never a `tokio::time::timeout` that
         // would drop it mid-flight and orphan its nonce); on give-up it STASHES its pending nonce, so
         // the next round re-publishes at that SAME nonce and a release displaces it there.
-        let fulfil = client
-            .fulfill_job(
-                job_id,
-                descriptor.clone(),
-                public_values.clone(),
-                seal.clone(),
-                fulfill_budget,
-                Some(lock_block),
-            )
-            .await;
-        let e = match fulfil {
+        let sent = match &hashed_fulfil {
+            Some((hashed, da)) => {
+                client
+                    .fulfill_job_hashed(
+                        job_id,
+                        hashed.clone(),
+                        public_values.clone(),
+                        seal.clone(),
+                        fulfill_budget,
+                        Some(lock_block),
+                        Some(da),
+                    )
+                    .await
+            }
+            None => {
+                client
+                    .fulfill_job(
+                        job_id,
+                        descriptor.clone(),
+                        public_values.clone(),
+                        seal.clone(),
+                        fulfill_budget,
+                        Some(lock_block),
+                    )
+                    .await
+            }
+        };
+        let e = match sent {
             Ok(()) => break,
             Err(e) => e,
         };
         use zkminer_chain::revert::{FulfilClass, FulfilFailure};
+        // A fulfil of ours may still be pending (broadcast, not seen mined). Not so after a mined
+        // revert: nothing is out then, and the next round is a new transaction that pays again.
         let published_unconfirmed = e
             .downcast_ref::<FulfilFailure>()
-            .is_some_and(|f| f.published && f.class == FulfilClass::Unknown);
+            .is_some_and(FulfilFailure::pending_unconfirmed);
         let (class, name, reason) = match e.downcast_ref::<FulfilFailure>() {
-            Some(f) => (f.class, f.error_name.clone(), f.reason.clone()),
+            // A typed reason can quote an RPC's error too (a DA-held fulfil whose replacement
+            // failed), and it goes to the log and the job's note.
+            Some(f) => (
+                f.class,
+                f.error_name.clone(),
+                zkminer_chain::programs::clean_error_text(&f.reason),
+            ),
             None => (
                 FulfilClass::Unknown,
                 String::new(),
@@ -17120,7 +22404,7 @@ async fn process_job_lifecycle(
                 }
                 if name == "InvalidDescriptorHash" {
                     tracing::error!(
-                        "PAGE: {} fulfil reverted InvalidDescriptorHash — zkminer's descriptor \
+                        "PAGE: FULFIL-DESCRIPTOR — {} fulfil reverted InvalidDescriptorHash — zkminer's descriptor \
                          reconstruction disagrees with the router",
                         short_id(job_id)
                     );
@@ -17179,6 +22463,20 @@ async fn process_job_lifecycle(
                         short_id(job_id)
                     ),
                 }
+            }
+            // The chain client's own holds: after this lock's fulfil was mined and reverted (it
+            // has paged), or while the DA throttle would leave a large fulfil out of blocks. No
+            // protocol state stops the clock for either, so the release point is where the hold
+            // ends unless its cause does first.
+            FulfilClass::Keep
+                if name == zkminer_chain::jobs::MINED_REVERT_HOLD_NAME
+                    || name == zkminer_chain::da::DA_THROTTLE_HOLD_NAME =>
+            {
+                tracing::warn!(
+                    "HOLD: {} fulfil held unsent ({reason}) — keeping the lock until its release \
+                     point",
+                    short_id(job_id)
+                )
             }
             FulfilClass::Keep => tracing::warn!(
                 "KEEP: {} fulfil held ({reason}) — keeping the lock; the clock is credited while the \
@@ -17277,8 +22575,21 @@ async fn process_job_lifecycle(
                 if refresh_lock_deadline(client, state, journal, job_id, &mut lock_deadline).await {
                     continue;
                 }
-                if clock_stopped_or_unknown(client, fulfill_proof_system, b).await {
-                    tokio::time::sleep(FULFIL_RETRY_WAIT).await;
+                if let Some(wait) =
+                    fulfil_tail_wait(read_clock_stopped(client, fulfill_proof_system).await, b)
+                {
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                // Nothing of the fulfil was sent (the endpoint failed this round) and a whole
+                // round still fits before the release point: run it now rather than release a
+                // finished proof unsent. (A round never runs past the release point.)
+                if matches!(class, FulfilClass::Unknown | FulfilClass::Gas)
+                    && !published_unconfirmed
+                    && !client.has_abandoned_nonce(job_id)
+                    && b >= Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS + 2)
+                {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
                 clear_submitting("fulfil window closing — releasing").await;
@@ -17298,7 +22609,20 @@ async fn process_job_lifecycle(
 
     // 12. Success — drop from journal and move to completed_jobs.
     note_fulfil_success(program_id, backend);
+    // Its submitter's jobs are measured ahead of fresh addresses' beyond their share.
+    measure_share::note_paid(submitter);
     clear_preclaim_strikes(job_id);
+    // Only a proof the chain has accepted teaches its card what its proofs take (Windows): a
+    // worker that a guest took over answers a success at once, as cheaply as it likes. Less what
+    // the job's own guest held, by its measurement (SP1), which is this job's and not the card's.
+    if let Some(peaks) = &proof.host_peaks {
+        let guest = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            snapshot.measured_peak.unwrap_or(0)
+        } else {
+            0
+        };
+        pool.learn_from_settled_proof(peaks, guest);
+    }
     journal_update(journal, |j| j.remove(job_id));
     {
         let mut s = state.write().await;
@@ -17396,6 +22720,14 @@ fn planner_throughputs_for_backend(
     }
 }
 
+/// Keep, of the planner's `slots` (device, throughput), only the cards in `eligible` (the cards
+/// the dispatcher may send the job to); an empty `eligible` names none, so every card stays.
+fn narrow_to_eligible(slots: &mut Vec<(String, f64)>, eligible: &[String]) {
+    if !eligible.is_empty() {
+        slots.retain(|(d, _)| eligible.contains(d));
+    }
+}
+
 pub(crate) fn resolve_backend(proof_system_id: alloy::primitives::B256) -> Option<&'static str> {
     use zkminer_chain::auction::ProofSystem;
     match ProofSystem::from_id(proof_system_id)? {
@@ -17452,6 +22784,33 @@ fn effective_cutoff(view: &zkminer_contracts::bindings::JobStatusView) -> u64 {
     }
 }
 
+/// Whether the fulfil loop's last round waits before it releases, and how long, given the job's
+/// clock (`stopped`: `None` when unreadable) and the `budget` left to the release point: the usual
+/// wait while the clock is stopped (its budget is not shrinking); with an unreadable clock and some
+/// budget left, at most that budget, as the budget may be shrinking and a full wait started the
+/// release late, out of the slack its ladder keeps for slow RPC; else none (release now).
+fn fulfil_tail_wait(stopped: Option<bool>, budget: Duration) -> Option<Duration> {
+    match stopped {
+        Some(true) => Some(FULFIL_RETRY_WAIT),
+        Some(false) => None,
+        None if budget.is_zero() => None,
+        None => Some(FULFIL_RETRY_WAIT.min(budget)),
+    }
+}
+
+/// Whether the job's clock is stopped (a hold, a resume grace): `None` when it cannot be read
+/// (two tries).
+async fn read_clock_stopped(client: &ChainClient, proof_system_id: B256) -> Option<bool> {
+    for i in 0..2 {
+        match client.job_clock_state(proof_system_id).await {
+            Ok(c) => return Some(c.hold.is_some() || c.tail > 0),
+            Err(_) if i == 0 => tokio::time::sleep(Duration::from_secs(2)).await,
+            Err(_) => {}
+        }
+    }
+    None
+}
+
 /// For the fulfil loop's "window closing" exits: true while the job's clock is stopped (a hold, a
 /// resume grace) — or while its state is UNREADABLE and some budget is still left. An exit throws the
 /// finished proof away (release_and_clean would just KEEP the lock during a pause), so one failed read
@@ -17461,14 +22820,9 @@ async fn clock_stopped_or_unknown(
     proof_system_id: B256,
     budget: Duration,
 ) -> bool {
-    for i in 0..2 {
-        match client.job_clock_state(proof_system_id).await {
-            Ok(c) => return c.hold.is_some() || c.tail > 0,
-            Err(_) if i == 0 => tokio::time::sleep(Duration::from_secs(2)).await,
-            Err(_) => {}
-        }
-    }
-    !budget.is_zero()
+    read_clock_stopped(client, proof_system_id)
+        .await
+        .unwrap_or(!budget.is_zero())
 }
 
 /// Re-read a lock's EFFECTIVE cutoff and, if it moved out (pause credit, a Disabled window, a
@@ -17641,6 +22995,101 @@ const PAUSE_POLL_EVERY: Duration = Duration::from_secs(30);
 /// Wait between fulfil rounds while a lock is KEPT through a temporary protocol state (pause, disabled
 /// adapter, pending settlement) or an unclassifiable failure.
 const FULFIL_RETRY_WAIT: Duration = Duration::from_secs(30);
+
+/// One fulfil rung (a send, its ~1-block receipt wait and a state poll), spent from the slack the
+/// release margin keeps beyond the release ladder (`DEADLINE_RELEASE_MARGIN_SECS` =
+/// `RELEASE_LADDER_SECS` + 60 s) by [`last_chance_fulfil`].
+const LAST_CHANCE_FULFIL_SECS: u64 = 18;
+
+/// The budget of the one fulfil send a lock whose fulfil window has run out (less than
+/// `MIN_ATTEMPT_BUDGET_SECS` left before its release point) gets before its release, or `None`.
+/// Only for a finished proof none of whose fulfils was ever sent (`published`: a published one has
+/// had its chance, and the release displaces it at its nonce), once (`given`), and only while the
+/// whole release margin is still ahead of the cutoff: the send's time then comes out of the margin's
+/// slack, never out of the release ladder's. A fulfil that mines is paid instead of a release
+/// penalty; one that does not is displaced by the release at its nonce.
+fn last_chance_fulfil(cutoff: u64, now: u64, published: bool, given: bool) -> Option<Duration> {
+    if published || given || cutoff == 0 {
+        return None;
+    }
+    (cutoff.saturating_sub(now) >= DEADLINE_RELEASE_MARGIN_SECS)
+        .then(|| Duration::from_secs(LAST_CHANCE_FULFIL_SECS))
+}
+
+#[cfg(test)]
+mod last_chance_tests {
+    use super::*;
+
+    /// A finished proof that reaches its fulfil only inside the release margin is sent once, and
+    /// that send fits in the margin's slack beyond the release ladder; a published one, a second
+    /// time, or a margin already cut into is released at once, as before.
+    #[test]
+    fn a_proof_reaching_its_fulfil_inside_the_margin_is_sent_once_within_the_slack() {
+        let now = 1_000_000;
+        // 25 s before the release point: 355 s before the cutoff.
+        let cutoff = now + DEADLINE_RELEASE_MARGIN_SECS + 25;
+        let budget = last_chance_fulfil(cutoff, now, false, false).expect("sent once");
+        assert!(
+            budget.as_secs() + zkminer_chain::jobs::RELEASE_LADDER_SECS
+                < DEADLINE_RELEASE_MARGIN_SECS,
+            "the send would cut into the release ladder's time"
+        );
+        assert_eq!(last_chance_fulfil(cutoff, now, false, true), None, "once");
+        assert_eq!(
+            last_chance_fulfil(cutoff, now, true, false),
+            None,
+            "a published fulfil is displaced by the release, not sent again"
+        );
+        // Exactly at the release point the whole margin is still ahead; a second past it, not.
+        assert!(
+            last_chance_fulfil(now + DEADLINE_RELEASE_MARGIN_SECS, now, false, false).is_some()
+        );
+        assert_eq!(
+            last_chance_fulfil(now + DEADLINE_RELEASE_MARGIN_SECS - 1, now, false, false),
+            None
+        );
+        assert_eq!(
+            last_chance_fulfil(0, now, false, false),
+            None,
+            "no cutoff known"
+        );
+    }
+
+    /// A recovered lock whose proof is on record (an inline one in its journal entry, a Keccak
+    /// STARK one in its stage's record) is fulfilled with it once it passes a worker proof's check,
+    /// not proven again; and a finished proof is recorded before its stage and its fulfil.
+    #[test]
+    fn a_recorded_proof_is_sent_not_proven_again() {
+        let job = include_str!("run.rs")
+            .split_once("\nasync fn process_job_lifecycle(")
+            .expect("the lifecycle")
+            .1;
+        let inline = job
+            .find(".recorded_proof(job_id)")
+            .expect("the journal's record");
+        let keccak = job
+            .find("pq::recorded_keccak_proof(")
+            .expect("the stage's record");
+        let checked = job
+            .find("fulfil::check_worker_proof(seal_kind, descriptor.programId, false, output)")
+            .expect("checked as a worker's proof");
+        let skip = job
+            .find("break 'prove p;")
+            .expect("the prove loop is skipped");
+        // (Spelt in two: the lifecycle's own source tests count that statement in the file.)
+        let prove = job.find(concat!("break", " p;")).expect("the prove loop");
+        assert!(inline < checked && keccak < checked && checked < skip && skip < prove);
+        let record = job
+            .find("j.record_proof(job_id, &proof.journal, &proof.seal)")
+            .expect("a finished proof is recorded");
+        let binding = job
+            .find("zkminer_chain::binding::check_journal_binding(")
+            .expect("the binding check");
+        let stage = job.find("pq_share::keccak_stark_stage(").unwrap();
+        let send = job.find(".fulfill_job").unwrap();
+        assert!(prove < binding && binding < record && record < stage && stage < send);
+    }
+}
 
 /// Remaining time we may spend proving a job before we must stop and release it,
 /// keeping [`DEADLINE_RELEASE_MARGIN_SECS`] of room before `lock_deadline` so a
@@ -17847,6 +23296,8 @@ async fn measure_cycles(
     job_id: alloy::primitives::B256,
     descriptor_hash: alloy::primitives::B256,
     program_id: alloy::primitives::B256,
+    // Who submitted the job: an SP1 program's set-up is budgeted per submitter (`sp1_bind`).
+    submitter: alloy::primitives::Address,
     measured: &MeasuredCache,
     desc_input: &DescInputCache,
     measuring_inputs: &MeasuringInputs,
@@ -17859,6 +23310,13 @@ async fn measure_cycles(
     // every job and retries on its own schedule, so its measurements must not (a real miner would
     // not have been held back by them).
     paces_claims: bool,
+    // Whether this measurement may set its SP1 program up first: the brain started it for the job's
+    // turn in the line of set-ups (`sp1_bind::line_pass`). One started as a plain measurement
+    // starts none: if its program turns out not to be set up, the job joins the line.
+    sets_up: bool,
+    // What its requests cost the measure pool beyond their own time (the workers they used up,
+    // the set-ups of others' they waited for), for its submitter's share (`measure_share`).
+    spent: &measure_share::Spent,
 ) {
     // Cheap availability probe FIRST, for THIS backend. The fetches below can hit the chain, and
     // under load most measurement attempts are skipped for a busy worker — doing the RPC work only to
@@ -17879,9 +23337,16 @@ async fn measure_cycles(
     if job_is_undecodable(job_id) {
         return;
     }
+    // A job that names no program is never measured (the candidate loop evicts it; the watch-only
+    // inspector gets here): the execute below would be handed no program id to hold the ELF to.
+    if names_no_program(program_id) {
+        mark_job_undecodable(job_id);
+        return;
+    }
 
     // SP1 requires a program-wide registry `elf_hash` to guarantee measure-ELF == prove-ELF: SP1 has no
-    // cheap programId->bytes binding (its vkey needs the minutes-long `setup`), so the ONLY guarantee is
+    // cheap programId->bytes binding (its vkey needs the minutes-long `setup`, paid once per ELF
+    // further down: `sp1_bind`), so the guarantee that the bytes measured are the bytes proven is
     // that `download_elf` enforces `elf_hash` as its `expected_hash` against EVERY served URI, on BOTH
     // the measure and the prove fetch. A per-URI `content_hash` does NOT suffice — download_elf serves
     // the first reachable URI and checks only that one (skipping a zero hash), so a zero-hash sibling URL
@@ -17991,6 +23456,21 @@ async fn measure_cycles(
         );
         return;
     }
+    // The program measured is the one the JobSubmitted event named (its registry entry, its ELF,
+    // the cache key); the one proven and verified is the descriptor's. They differ only when the
+    // endpoint served a wrong event: no measurement of the event's program says anything about this
+    // job, and nothing of it is claimed (the lifecycle makes the same check before its claim).
+    if descriptor_names_another_program(&descriptor, program_id) {
+        tracing::warn!(
+            "measure {}: job {}'s descriptor names program {} — not the program its JobSubmitted \
+             event named; not measured or claimed",
+            short_id(program_id),
+            short_id(job_id),
+            descriptor.programId
+        );
+        mark_job_undecodable(job_id);
+        return;
+    }
     // (Pre-claim strikes are cleared only once this job's measurement OUTCOME is final — below — never
     // on a descriptor success alone: a job that fetches fine and then fails later in this path, every
     // time, must keep escalating its back-off.)
@@ -18017,6 +23497,22 @@ async fn measure_cycles(
                     descriptor.assignedProver
                 );
                 mark_job_undecodable(job_id);
+                return;
+            }
+            // Assigned to this prover, with bound jobs turned off: sized only for a submitter the
+            // operator listed (see `assigned_job_admitted`). Recorded per jobId like a bound job.
+            if !assigned_job_admitted(
+                state.read().await.runtime_settings.claim_predicate_jobs,
+                &client.assigned_job_callers,
+                submitter,
+            ) {
+                tracing::debug!(
+                    "measure {}: job {} is assigned to this prover by {submitter}, which is not in \
+                     [chain] assigned_job_callers, and claim_predicate_jobs is off — not measured",
+                    short_id(program_id),
+                    short_id(job_id)
+                );
+                mark_job_bound(job_id);
                 return;
             }
         } else if !state.read().await.runtime_settings.claim_predicate_jobs {
@@ -18272,7 +23768,7 @@ async fn measure_cycles(
         MEASURE_FETCH_BUDGET,
         // Measure path (bootstrap): no co-stored hash yet — the risc0 worker's image-id check inside
         // execute_cycles below is the binding, and it is what first produces the hash we store.
-        fetch_or_download_elf(client, state, program_id, None, backend != "risc0"),
+        fetch_elf_before_claim(client, state, program_id, None, backend != "risc0"),
     )
     .await
     {
@@ -18295,6 +23791,15 @@ async fn measure_cycles(
                     .is_some()
             {
                 mark_program_no_elf_source(program_id);
+                note_program_lists_no_source(program_id);
+            }
+            // Held by the download allowance, or by its sources' back-offs: no job of the program
+            // takes a measure slot to ask again before the fetch can do more.
+            if let (true, Some(held)) = (
+                paces_claims,
+                e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>(),
+            ) {
+                mark_program_no_elf_source_for(program_id, held.retry_in);
             }
             tracing::debug!(
                 "measure {}: no ELF source now ({e:#}) — backing off",
@@ -18396,11 +23901,13 @@ async fn measure_cycles(
     };
 
     // Bind the sizing ELF to the programId so the pre-claim measurement path cannot be driven with an
-    // ELF unrelated to the registered program. Never against a zero id. risc0's worker checks the image
+    // ELF unrelated to the registered program (a zero id never gets here: refused at the top of this
+    // function). risc0's worker checks the image
     // id at execute, which binds the bytes to the programId. SP1's Execute arm does NOT check the vkey
     // (deriving it needs the minutes-long `setup`, which would blow the measure watchdog), so for SP1
-    // this `program_id_bytes` is advisory and the load-bearing guarantee is the host-side `elf_hash`
-    // gate above.
+    // this `program_id_bytes` is advisory: the bytes are held to the programId by their key, derived
+    // once per ELF before the execute below (`sp1_bind`), and to the bytes a claim proves by the
+    // host-side `elf_hash` gate above.
     let program_id_bytes: Option<[u8; 32]> =
         (program_id != alloy::primitives::B256::ZERO).then_some(program_id.0);
 
@@ -18414,8 +23921,8 @@ async fn measure_cycles(
     // measure-ELF == prove-ELF for risc0 the way the registry `elf_hash` does for SP1 — closing the
     // post-measure ELF-swap slash/blacklist window. The keccak is stored IN the measurement entry
     // (`Measured::verified_elf_hash`), so it co-evicts with the cycle count a claim rides on. SP1 does
-    // NOT get this: its Execute arm does not derive the vkey, so keccak(elf) here is not a verified
-    // binding; SP1 is bound by the mandatory registry `elf_hash` gate above instead.
+    // NOT get this from its execute (its Execute arm does not derive the vkey): its bytes are held to
+    // the mandatory registry `elf_hash` by the fetch above, and to the programId by `sp1_bind` below.
     let capture_risc0_keccak = backend == "risc0";
     let elf = std::sync::Arc::new(elf);
     // Another backend's bytes were checked against the registry `elf_hash` by the fetch above, so
@@ -18431,6 +23938,68 @@ async fn measure_cycles(
             .await
             .ok()
     };
+    // An SP1 ELF is executed, and its jobs claimed, only once its verifying key is known to be the
+    // job's programId. The registry `elf_hash` the fetch held these bytes to is its registrant's
+    // word, and anyone may register any programId with any ELF: measured on that word alone, a decoy
+    // program's job measured clean, was claimed, and failed in the prove worker's `setup`, after the
+    // lock. The key is derived once per ELF (minutes of one measure worker, kept across restarts);
+    // a job whose program cannot be set up now waits, unmeasured and so unclaimable.
+    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        // No keccak (its hashing task failed): nothing to look the key up by.
+        let Some(elf_keccak) = registry_elf_hash else {
+            return;
+        };
+        // The watch-only inspector's measurements are not the brain's: outside its line.
+        let asker = if paces_claims {
+            sp1_bind::Asker::Job {
+                id: job_id,
+                turn: sets_up,
+            }
+        } else {
+            sp1_bind::Asker::Aside
+        };
+        match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone(), asker, spent).await {
+            sp1_bind::Binding::Bound => {}
+            sp1_bind::Binding::Mismatch(vkey) => {
+                // The ELF's verdict, for every job of the program under this backend: none is
+                // measured or claimed (the candidate loop evicts them).
+                tracing::warn!(
+                    "measure {} (sp1): the ELF its registry entry names has verifying key {vkey}, \
+                     not this program id — its jobs are not measured or claimed",
+                    short_id(program_id)
+                );
+                mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);
+                return;
+            }
+            sp1_bind::Binding::Deferred(refusal) => {
+                let why = match refusal {
+                    sp1_bind::Refusal::Later { why, .. }
+                    | sp1_bind::Refusal::Verdict { why, .. }
+                    | sp1_bind::Refusal::InLine { why } => why,
+                };
+                tracing::debug!(
+                    "measure {} (sp1): not measured yet: {why}",
+                    short_id(program_id)
+                );
+                if paces_claims {
+                    match refusal {
+                        sp1_bind::Refusal::Later { wait, why } => {
+                            note_job_retry_after(job_id, wait, why)
+                        }
+                        // A verdict that lasts: it also leaves the per-tick candidate cut.
+                        sp1_bind::Refusal::Verdict { wait, why } => {
+                            set_job_aside(job_id, wait, why)
+                        }
+                        // In line for its program's set-up. It is not backed off and does not ask
+                        // again: the brain lists it each pass (`sp1_bind::standing`) and asks for
+                        // its measurement when its turn comes, or once its program is set up.
+                        sp1_bind::Refusal::InLine { .. } => {}
+                    }
+                }
+                return;
+            }
+        }
+    }
     let input = std::sync::Arc::new(input);
     // One execute per missing size, side by side (the brain admitted as many as had free workers; the
     // rest race for one): blocking, since the worker protocol is synchronous, and each bounded by the
@@ -18443,6 +24012,8 @@ async fn measure_cycles(
             let (backend_owned, elf, input) = (backend.to_string(), elf.clone(), input.clone());
             let size = (backend == zkminer_prover_protocol::BACKEND_RISC0).then_some(po2);
             let run = tokio::task::spawn_blocking(move || {
+                let _ = zkminer_prover::dispatcher::take_measure_cost();
+                let started = std::time::Instant::now();
                 let out = pool.execute_cycles(
                     &backend_owned,
                     &elf,
@@ -18451,16 +24022,26 @@ async fn measure_cycles(
                     program_id_bytes,
                     size,
                 );
+                let cost = zkminer_prover::dispatcher::take_measure_cost();
+                // The worker's own time on it: a set-up it waited for is not the guest's.
+                let ran = started.elapsed().saturating_sub(cost.set_up_inside);
                 let elf_keccak = (capture_risc0_keccak && out.is_ok())
                     .then(|| alloy::primitives::keccak256(&elf[..]));
-                (out, elf_keccak)
+                (out, elf_keccak, cost, ran)
             });
             (po2, run)
         })
         .collect();
     let mut elf_cached = false;
+    // Whether an execute did not run at all, for a reason that is this host's.
+    let mut not_run = false;
     for (po2, run) in runs {
-        let res = run.await;
+        let mut ran = Duration::ZERO;
+        let res = run.await.map(|(out, elf_keccak, cost, took)| {
+            spent.add(cost);
+            ran = took;
+            (out, elf_keccak)
+        });
         // risc0 bytes reach the on-disk cache only once the worker has image-id-verified them: an
         // unverified download (a squatted id, a mirror's error page) cached here would be served to
         // every later measurement of the program, across restarts.
@@ -18648,17 +24229,64 @@ async fn measure_cycles(
                 }
             }
             Ok((Err(e), _)) => {
+                // Nothing ran, for a reason that is this host's, or (a shortage it ran into) the
+                // host's memory ran out under it (each is handled below): the ELF is kept for the
+                // next attempt (after the loop).
+                {
+                    use zkminer_prover_protocol::types as t;
+                    not_run |= e.downcast_ref::<t::HostMemoryShortage>().is_some()
+                        || e.downcast_ref::<t::MeasureSlotsBusy>().is_some()
+                        || e.downcast_ref::<t::WorkerDeclined>().is_some()
+                        || is_measure_preempted(&e)
+                        || is_measure_setup_failed(&e);
+                }
                 // A host-RAM admission refusal from the measure path (the shared ledger would be
                 // over-committed) is TRANSIENT — nothing ran, the program is fine — so never strike or
                 // negative-cache it; skip and let a later tick retry once memory frees. Must precede
                 // the strike logic below, which would otherwise treat it as a repeatable execute
-                // failure and eventually negative-cache a perfectly measurable program. (A
-                // measure-worker death to a HOST OOM is NOT surfaced as HostMemoryShortage from the
-                // measure path — see the dispatcher note on finding C deferred to D-B — so it flows
-                // through the generic strike path below, exactly as at HEAD.)
-                if e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
-                    .is_some()
+                // failure and eventually negative-cache a perfectly measurable program.
+                if let Some(shortage) =
+                    e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
                 {
+                    // Except a measurement that ran: on Windows the dispatcher reads a measure
+                    // worker's death as the host's when the host ran short of commit while its job
+                    // held no more than its charge (`memory::measure_death_is_the_hosts`; elsewhere
+                    // a death to a host OOM is not told apart and is struck below). A guest that
+                    // runs the host short within its charge reads the same, so it is struck still,
+                    // but the verdict three bring ends (`insert_unmeasurable`, as for a
+                    // timeout), never the permanent one: an honest input is measured again once
+                    // the host has memory, and no submitter is held for the host's state.
+                    if shortage.attempted {
+                        let strikes = bump_measure_strikes(
+                            measure_strikes,
+                            backend,
+                            po2,
+                            program_id,
+                            input_hash,
+                        );
+                        if strikes >= MEASURE_TIMEOUT_STRIKES {
+                            tracing::warn!(
+                                "measure {} ({backend}): its measure worker died while the host was \
+                                 out of memory {strikes} times — not measured again for a while",
+                                short_id(program_id)
+                            );
+                            insert_unmeasurable(measured, backend, po2, program_id, input_hash);
+                            clear_measure_strikes(
+                                measure_strikes,
+                                backend,
+                                po2,
+                                program_id,
+                                input_hash,
+                            );
+                        } else {
+                            tracing::debug!(
+                                "measure {} ({backend}): its measure worker died while the host was \
+                                 out of memory (#{strikes})",
+                                short_id(program_id)
+                            );
+                        }
+                        continue;
+                    }
                     tracing::debug!(
                         "measure {}: deferred — host RAM is committed, not sizing now (transient)",
                         short_id(program_id)
@@ -18756,6 +24384,52 @@ async fn measure_cycles(
                 // win the lenient retry TTL below. (A cap trip is matched by string, but that only
                 // ever grants the SAFE permanent verdict, so forging it is self-defeating.)
                 let wall_clock_timeout = is_measure_wall_clock_timeout(&e);
+                // Each one cost a measure worker its whole time limit (or most of it) and its
+                // process, for nothing claimable: counted against the job's submitter and, from
+                // several submitters, its program, which get no new measurement for a while once
+                // it keeps happening (`measure_share`). A run to the cycle cap is one: the cap is
+                // set to trip before the time limit, so a guest that loops for ever ends there
+                // and was never counted. So is a failure after half the time limit (a guest that
+                // panics just short of the cap). Not the watch-only inspector's, which a miner
+                // would not have run.
+                let ran_for_nothing =
+                    wall_clock_timeout || clean_cap_trip || ran >= MEASURE_TIMEOUT / 2;
+                if ran_for_nothing && paces_claims {
+                    // A run to the cap or a long failure counts against its submitter only: how
+                    // long a guest runs can depend on its input (`Holds::note_submitter_run`).
+                    let now = std::time::Instant::now();
+                    let (program_hold, submitter_hold) = if wall_clock_timeout {
+                        measure_share::holds().note_timeout(
+                            backend_tag(backend),
+                            program_id,
+                            submitter,
+                            now,
+                        )
+                    } else {
+                        (
+                            None,
+                            measure_share::holds().note_submitter_run(submitter, now),
+                        )
+                    };
+                    if let Some(hold) = submitter_hold {
+                        tracing::warn!(
+                            "measure {} ({backend}): measurements of submitter {submitter}'s jobs \
+                             keep running out of time or to the cycle cap — none of its unmeasured \
+                             jobs is measured for {} min (longer each time)",
+                            short_id(program_id),
+                            hold.as_secs() / 60
+                        );
+                    }
+                    if let Some(hold) = program_hold {
+                        tracing::warn!(
+                            "measure {} ({backend}): measurements of this program's jobs, from \
+                             several submitters, keep running out of time or to the cycle cap — no \
+                             unmeasured job of it is measured for {} min (longer each time)",
+                            short_id(program_id),
+                            hold.as_secs() / 60
+                        );
+                    }
+                }
                 if clean_cap_trip {
                     tracing::warn!(
                         "measure {} ({backend}): program exceeds the execute cycle cap — marking \
@@ -18840,6 +24514,16 @@ async fn measure_cycles(
             }
         }
     }
+    // risc0 bytes are cached on disk only once a worker has verified them, which no execute did
+    // here: kept in memory for the next attempt, so that it does not download them again.
+    if capture_risc0_keccak && !elf_cached && not_run {
+        let _ = tokio::task::spawn_blocking(move || {
+            if !zkminer_chain::programs::ElfCache::new().contains(&program_id) {
+                stash_unverified_elf(program_id, &elf);
+            }
+        })
+        .await;
+    }
 }
 
 pub(crate) async fn fetch_or_download_elf(
@@ -18864,6 +24548,31 @@ pub(crate) async fn fetch_or_download_elf(
         honor_registry_hash,
         None,
         true,
+        false,
+    )
+    .await
+}
+
+/// [`fetch_or_download_elf`] for a job that is not claimed yet (the measure path, the background
+/// fetch for a claim): a download is held to the day's allowances and to what is remembered of the
+/// program's sources (`zkminer_chain::programs::FetchLedger`), and fails with
+/// `zkminer_chain::programs::ElfFetchHeld` when they stop it. A held lock's fetch never is.
+async fn fetch_elf_before_claim(
+    client: &ChainClient,
+    state: &zkminer_tui::state::SharedState,
+    program_id: alloy::primitives::B256,
+    expected_risc0_hash: Option<alloy::primitives::B256>,
+    honor_registry_hash: bool,
+) -> Result<Vec<u8>> {
+    fetch_elf(
+        client,
+        state,
+        program_id,
+        expected_risc0_hash,
+        honor_registry_hash,
+        None,
+        true,
+        true,
     )
     .await
 }
@@ -18871,7 +24580,9 @@ pub(crate) async fn fetch_or_download_elf(
 /// [`fetch_or_download_elf`], with two more checks for the pre-claim step. `measured_registry_hash`
 /// is the registry `elf_hash` the job was measured under: when the registry now names another, this
 /// fails with [`ElfHashChanged`] before reading anything. Without `allow_download`, an ELF that is not
-/// in the cache fails with [`ElfNotCached`] instead of being downloaded.
+/// in the cache fails with [`ElfNotCached`] instead of being downloaded. `before_claim`: nothing is
+/// locked on this fetch, so a download is bounded (see [`fetch_elf_before_claim`]).
+#[allow(clippy::too_many_arguments)]
 async fn fetch_elf(
     client: &ChainClient,
     state: &zkminer_tui::state::SharedState,
@@ -18880,6 +24591,7 @@ async fn fetch_elf(
     honor_registry_hash: bool,
     measured_registry_hash: Option<alloy::primitives::B256>,
     allow_download: bool,
+    before_claim: bool,
 ) -> Result<Vec<u8>> {
     let cache = zkminer_chain::programs::ElfCache::new();
     // Query the registry for the canonical content hash so we can verify cached
@@ -18909,7 +24621,7 @@ async fn fetch_elf(
                     program_id,
                     elf.len(),
                 );
-                return Ok(elf);
+                return refuse_at_intake(elf).await;
             }
             return Err(RegistryUnavailable(format!(
                 "ProgramRegistry query failed and no cached ELF for {program_id}: {e:#}"
@@ -18993,10 +24705,17 @@ async fn fetch_elf(
     .flatten();
     if let Some(elf) = cached {
         tracing::info!("Using cached ELF for {} ({} bytes)", program_id, elf.len());
-        return Ok(elf);
+        return refuse_at_intake(elf).await;
     }
     if !allow_download {
         return Err(ElfNotCached.into());
+    }
+    // A measurement's risc0 bytes, downloaded a moment ago for an attempt that then did not run
+    // (see `UNVERIFIED_ELF_STASH`): as unverified as the download they save.
+    if before_claim && integrity_hash.is_none() && !honor_registry_hash {
+        if let Some(elf) = take_stashed_elf(program_id) {
+            return refuse_at_intake(elf).await;
+        }
     }
     {
         let mut s = state.write().await;
@@ -19005,20 +24724,33 @@ async fn fetch_elf(
     // Through the network guard built from this config (`client.elf_fetcher()`): every storage URI
     // and redirect is submitter-controlled, so only public destinations are reached unless
     // `[dev] private_network` is on.
-    let elf = zkminer_chain::programs::download_elf(
-        client.elf_fetcher(),
-        &info.storage_uris,
-        integrity_hash,
-    )
-    .await
+    let elf = if before_claim {
+        zkminer_chain::programs::download_elf_bounded(
+            client.elf_fetcher(),
+            zkminer_chain::programs::FetchLedger::shared(),
+            program_id,
+            &info.storage_uris,
+            integrity_hash,
+        )
+        .await
+    } else {
+        zkminer_chain::programs::download_elf(
+            client.elf_fetcher(),
+            &info.storage_uris,
+            integrity_hash,
+        )
+        .await
+    }
     .context("ELF download failed")?;
     // Cache only bytes bound to a known hash. Unverified risc0 bytes (the measure bootstrap, a
     // recovery re-fetch) are cached by the measure path once the worker has image-id-verified them.
     if integrity_hash.is_none() && !honor_registry_hash {
-        return Ok(elf);
+        return refuse_at_intake(elf).await;
     }
     // Write the cache on a blocking thread (a disk write of up to MAX_ELF_BYTES plus a prune that
-    // stats every cache file); the ELF is moved in and handed back out so it is not copied.
+    // stats every cache file); the ELF is moved in and handed back out so it is not copied. Bytes
+    // the check below refuses are cached too: the next fetch refuses them again from the disk,
+    // instead of downloading them again.
     let elf = tokio::task::spawn_blocking(move || {
         if let Err(e) = cache.put(&program_id, &elf) {
             tracing::warn!("Failed to cache ELF: {e:#}");
@@ -19027,7 +24759,190 @@ async fn fetch_elf(
     })
     .await
     .map_err(|e| anyhow::anyhow!("ELF cache-write task failed: {e}"))?;
-    Ok(elf)
+    refuse_at_intake(elf).await
+}
+
+/// An ELF the workers would refuse before they decode it (`zkminer_prover_protocol::elf_intake`):
+/// a symbol table padded so that SP1's decoder spends minutes on each decode, or loadable segments
+/// that overlap, which multiply risc0's. The bytes are refused here instead, before any worker is
+/// used for them: a measurement, a set-up of the program's key or a proof. The same bytes are
+/// refused on every fetch, so a job of the program is struck as for any other fetch failure, and
+/// never claimed.
+#[derive(Debug)]
+pub(crate) struct ElfRefusedAtIntake(String);
+
+impl std::fmt::Display for ElfRefusedAtIntake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the program's ELF is refused before any worker reads it: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ElfRefusedAtIntake {}
+
+/// `elf`, unless [`ElfRefusedAtIntake`] says why not. Checked on a blocking thread: the check reads
+/// the ELF's tables, up to 256 MiB of a padded one's names (about a tenth of a second).
+async fn refuse_at_intake(elf: Vec<u8>) -> Result<Vec<u8>> {
+    let (elf, refusal) = tokio::task::spawn_blocking(move || {
+        let refusal = zkminer_prover_protocol::elf_intake::refusal(&elf);
+        (elf, refusal)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("ELF check task failed: {e}"))?;
+    match refusal {
+        Some(why) => Err(ElfRefusedAtIntake(why).into()),
+        None => Ok(elf),
+    }
+}
+
+#[cfg(test)]
+mod elf_intake_tests {
+    use super::*;
+
+    /// A little-endian ELF64 with one `PT_LOAD` and `count` symbols that all name one
+    /// `name_len`-byte string (none when `count` is 0).
+    fn sp1_elf(count: usize, name_len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; 64];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        (b[4], b[5], b[6]) = (2, 1, 1);
+        b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        b[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let mut p = [0u8; 56];
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[16..24].copy_from_slice(&0x7800_1000u64.to_le_bytes());
+        p[40..48].copy_from_slice(&0x1000u64.to_le_bytes());
+        b.extend_from_slice(&p);
+        if count == 0 {
+            return b;
+        }
+        let symoff = b.len() as u64;
+        b.extend(std::iter::repeat_n(0u8, count * 24));
+        let stroff = b.len() as u64;
+        b.extend(std::iter::repeat_n(b'A', name_len));
+        b.push(0);
+        while !b.len().is_multiple_of(8) {
+            b.push(0);
+        }
+        let shoff = b.len() as u64;
+        let section = |kind: u32, offset: u64, size: u64, link: u32, entsize: u64| {
+            let mut s = [0u8; 64];
+            s[4..8].copy_from_slice(&kind.to_le_bytes());
+            s[24..32].copy_from_slice(&offset.to_le_bytes());
+            s[32..40].copy_from_slice(&size.to_le_bytes());
+            s[40..44].copy_from_slice(&link.to_le_bytes());
+            s[56..64].copy_from_slice(&entsize.to_le_bytes());
+            s
+        };
+        b.extend_from_slice(&[0u8; 64]);
+        b.extend_from_slice(&section(2, symoff, count as u64 * 24, 2, 24));
+        b.extend_from_slice(&section(3, stroff, name_len as u64 + 1, 0, 0));
+        b[0x28..0x30].copy_from_slice(&shoff.to_le_bytes());
+        b[0x3A..0x3C].copy_from_slice(&64u16.to_le_bytes());
+        b[0x3C..0x3E].copy_from_slice(&3u16.to_le_bytes());
+        b
+    }
+
+    /// An ELF the workers would refuse before decoding it is refused when it is fetched, with a
+    /// typed error that says why; an ordinary one is handed on unchanged.
+    #[tokio::test]
+    async fn an_elf_the_workers_would_refuse_is_refused_when_fetched() {
+        let plain = sp1_elf(0, 0);
+        assert_eq!(refuse_at_intake(plain.clone()).await.unwrap(), plain);
+        let modest = sp1_elf(1_000, 999);
+        assert_eq!(refuse_at_intake(modest.clone()).await.unwrap(), modest);
+        // 300,000 symbols x 1,000 bytes: 300 MB read on each decode, from a 7 MB file.
+        let e = refuse_at_intake(sp1_elf(300_000, 999)).await.unwrap_err();
+        let refused = e
+            .downcast_ref::<ElfRefusedAtIntake>()
+            .expect("typed as the intake's refusal");
+        assert!(refused.0.contains("looking up its symbols"), "{e:#}");
+        assert!(format!("{e:#}").contains("refused before any worker reads it"));
+        // A fetch failure like any other on the measure path: struck, never "no source".
+        assert_eq!(measure_fetch_failure(&e, None), MeasureFetchFailure::Strike);
+        // Bytes that are neither an ELF nor a risc0 program binary are left to the worker.
+        assert!(refuse_at_intake(b"not an elf".to_vec()).await.is_ok());
+    }
+
+    /// Every way `fetch_elf` hands bytes back goes through the check: the cached copy (with the
+    /// registry or without it), the bytes kept from an attempt that did not run, and a download
+    /// (cached or not).
+    #[test]
+    fn every_elf_the_fetch_returns_is_checked_first() {
+        let src = include_str!("run.rs");
+        let at = src.find("\nasync fn fetch_elf(").expect("fetch_elf");
+        let fetch = &src[at..at + src[at..].find("\n}\n").expect("its end")];
+        assert!(!fetch.contains("return Ok(elf)"), "an unchecked return");
+        assert_eq!(
+            fetch.matches("return refuse_at_intake(elf).await;").count(),
+            4
+        );
+        assert!(
+            fetch.ends_with("    refuse_at_intake(elf).await"),
+            "{}",
+            &fetch[fetch.len() - 80..]
+        );
+        // Both wrappers fetch through it (the claim step calls it itself).
+        for wrapper in [
+            "\npub(crate) async fn fetch_or_download_elf(",
+            "\nasync fn fetch_elf_before_claim(",
+        ] {
+            let at = src.find(wrapper).expect(wrapper);
+            let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+            assert!(body.contains("fetch_elf(\n"), "{wrapper}");
+        }
+    }
+}
+
+/// A kept ELF and when it was downloaded.
+type StashedElf = (Arc<Vec<u8>>, std::time::Instant);
+
+/// risc0 ELFs downloaded for a measurement that then did not run (no host memory, no free worker,
+/// preempted by a claimed proof), by program, for the next attempt a tick later. risc0 bytes reach
+/// the on-disk cache only once a measure worker has verified their image id, so until a first
+/// execute ran, every attempt downloaded the ELF again: on a host short of memory while it proves,
+/// such attempts would spend an honest program's download allowance for the day
+/// (`zkminer_chain::programs::FetchLedger`) within minutes, and the program would then be held.
+/// The bytes are as unverified as a fresh download and go where one would: to a worker that checks
+/// their image id. Bounded: [`ELF_STASH_BYTES`] in all (a larger ELF is not kept: real guests are
+/// a few megabytes), each for [`ELF_STASH_TTL`].
+static UNVERIFIED_ELF_STASH: Mutex<Option<HashMap<B256, StashedElf>>> = Mutex::new(None);
+const ELF_STASH_BYTES: usize = 64 * 1024 * 1024;
+const ELF_STASH_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Keep `elf` for `program_id`'s next measurement attempt (see [`UNVERIFIED_ELF_STASH`]).
+fn stash_unverified_elf(program_id: B256, elf: &Arc<Vec<u8>>) {
+    if elf.is_empty() || elf.len() > ELF_STASH_BYTES {
+        return;
+    }
+    let mut g = UNVERIFIED_ELF_STASH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    let now = std::time::Instant::now();
+    m.retain(|_, (_, at)| now.saturating_duration_since(*at) < ELF_STASH_TTL);
+    m.remove(&program_id);
+    // The oldest go until it fits.
+    while m.values().map(|(e, _)| e.len()).sum::<usize>() + elf.len() > ELF_STASH_BYTES {
+        let Some(oldest) = m.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) else {
+            break;
+        };
+        m.remove(&oldest);
+    }
+    m.insert(program_id, (elf.clone(), now));
+}
+
+/// The ELF kept for `program_id`, if there is one and it is not too old. It is taken out.
+fn take_stashed_elf(program_id: B256) -> Option<Vec<u8>> {
+    let (elf, at) = UNVERIFIED_ELF_STASH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()?
+        .remove(&program_id)?;
+    (at.elapsed() < ELF_STASH_TTL).then(|| Arc::try_unwrap(elf).unwrap_or_else(|a| (*a).clone()))
 }
 
 /// The dashboard's line for an ELF fetch. A program with no download address is not fetched at all
@@ -19123,6 +25038,14 @@ fn preclaim_elf_action(
         Ok(_) => PreclaimElfAction::Claim,
         Err(e) if e.downcast_ref::<ElfNotCached>().is_some() => PreclaimElfAction::RequeuePrefetch,
         Err(e) if e.downcast_ref::<ElfHashChanged>().is_some() => PreclaimElfAction::Remeasure,
+        // Held by the download allowance or its sources' back-offs: the job waits, and is not
+        // counted toward the failures that drop it (nothing failed for it).
+        Err(e)
+            if e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>()
+                .is_some() =>
+        {
+            PreclaimElfAction::RequeueStrike
+        }
         Err(_) if elf_failures() < MAX_PRECLAIM_ELF_FAILURES => PreclaimElfAction::RequeueStrike,
         Err(_) => PreclaimElfAction::Drop,
     }
@@ -19236,7 +25159,7 @@ fn schedule_elf_prefetch(
         let _slot = slot;
         let fetched = tokio::time::timeout(
             MEASURE_FETCH_BUDGET,
-            fetch_or_download_elf(
+            fetch_elf_before_claim(
                 &client,
                 &state,
                 program_id,
@@ -19259,6 +25182,22 @@ fn schedule_elf_prefetch(
                     .is_some() =>
             {
                 mark_program_no_elf_source(program_id);
+                note_program_lists_no_source(program_id);
+            }
+            // Held by the download allowance or its sources' back-offs: no strike, and no other
+            // fetch of the program before this one could do more.
+            Err(e)
+                if e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>()
+                    .is_some() =>
+            {
+                if let Some(held) = e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>() {
+                    mark_program_no_elf_source_for(program_id, held.retry_in);
+                }
+                tracing::debug!(
+                    "ELF prefetch for {}: {}",
+                    short_id(program_id),
+                    zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
+                );
             }
             // An RPC failure, or one of the artifact endpoint's, says nothing about the program.
             Err(e)
@@ -19452,8 +25391,16 @@ fn note_rollout_pending(program_id: B256) -> u32 {
     }
 }
 
-/// A fetch of `program_id`'s ELF succeeded: its rollout is over, and its back-off starts over.
+/// The witness path fetched `program_id`'s ELF ([`note_registry_fetch_ok`]): its jobs rank as ones
+/// this miner can measure too.
+pub(crate) fn note_program_fetched(program_id: B256) {
+    note_program_has_source(program_id);
+}
+
+/// A fetch of `program_id`'s ELF succeeded: its rollout is over, its back-off starts over, and its
+/// jobs rank as ones this miner can measure ([`open_key`]).
 fn note_registry_fetch_ok(program_id: B256) {
+    note_program_has_source(program_id);
     let mut g = REGISTRY_ELF_HASH.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(e) = g.as_mut().and_then(|m| m.get_mut(&program_id)) {
         e.rollout_pending = 0;
@@ -19464,8 +25411,9 @@ fn note_registry_fetch_ok(program_id: B256) {
 /// What the measure path does with a failed ELF fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MeasureFetchFailure {
-    /// No ELF source now: not registered, no URIs, the registry unreadable, or the artifact
-    /// endpoint failing (`ArtifactEndpointUnavailable`). A back-off.
+    /// No ELF source now: not registered, no URIs, the registry unreadable, the artifact
+    /// endpoint failing (`ArtifactEndpointUnavailable`), or the download held (`ElfFetchHeld`).
+    /// A back-off.
     NoSource,
     /// The URIs still serve the bytes of the registry's previous `elf_hash`: the new hash was set
     /// before its bytes were uploaded. A back-off, not a strike: a strike-out here would retire the
@@ -19483,6 +25431,10 @@ fn measure_fetch_failure(e: &anyhow::Error, rollout: Option<RolloutState>) -> Me
         .is_some()
         || e.downcast_ref::<RegistryUnavailable>().is_some()
         || e.downcast_ref::<zkminer_chain::programs::ArtifactEndpointUnavailable>()
+            .is_some()
+        // The download was held (the day's allowance, or every source waiting out a failure):
+        // nothing was learned of the program.
+        || e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>()
             .is_some()
     {
         MeasureFetchFailure::NoSource
@@ -19596,6 +25548,16 @@ async fn lock_ownership(
     }
 }
 
+/// Whether `job_id`'s record, read at a block at or after `block`, shows this prover holding it
+/// Locked. `false` when it cannot be read.
+async fn pinned_ours_at(client: &ChainClient, job_id: B256, block: u64) -> bool {
+    matches!(
+        client.read_job_record(job_id, Some(block)).await,
+        Ok((rec, _)) if rec.prover == client.address
+            && rec.status == zkminer_chain::jobs::JOB_STATUS_LOCKED
+    )
+}
+
 /// The journal's evidence of where we last saw our lock on `job_id` (see `release_job_with_nonce`).
 fn lock_seen(journal: &SharedJournal, job_id: B256) -> zkminer_chain::jobs::LockSeen {
     let j = journal.lock().unwrap_or_else(|p| p.into_inner());
@@ -19621,10 +25583,12 @@ async fn ownership_now(client: &ChainClient, job_id: B256) -> Option<bool> {
         .map(|(rec, _)| rec.prover == client.address)
 }
 
-/// Waits until `job_id`'s record shows this prover holding it, or it is no longer Open (another
-/// prover's, cancelled), or its journal entry is gone or `in_flight` says no claim is being sent any
-/// more (the claim's task gave it up), or `budget` has passed: whether it is ours, `None` when no
-/// read succeeded (the caller keeps the job's verdict then).
+/// Waits until `job_id`'s record shows this prover holding it, or its journal entry is gone or
+/// `in_flight` says no claim is being sent any more (the claim's task settled it: its last word is
+/// a read then), or `budget` has passed: whether it is ours, `None` when no read succeeded (the
+/// caller keeps the job's verdict then). A read showing another prover or an ended job does not
+/// end the wait: it is unpinned, and a replica behind our claim still shows the job's previous
+/// holder; the claim's own task learns the answer from its receipt.
 async fn await_claim_settled(
     client: &ChainClient,
     journal: &SharedJournal,
@@ -19652,9 +25616,6 @@ async fn await_claim_settled(
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
                 return Some(true);
-            }
-            if rec.status != zkminer_chain::jobs::JOB_STATUS_OPEN {
-                return Some(false);
             }
         }
         if tokio::time::Instant::now() >= until {
@@ -19716,11 +25677,81 @@ async fn release_and_clean(
     journal: &SharedJournal,
     job_id: alloy::primitives::B256,
 ) {
-    release_and_clean_with_nonce(client, state, journal, job_id, None).await
+    release_held_lock(client, state, journal, job_id, None).await
+}
+
+/// [`release_and_clean_with_nonce`] in the held-lock lane. Whoever calls (a lifecycle that failed,
+/// recovery, the shutdown's abandon, a refused account's hold): the reads before a release are a
+/// held lock's, like the release itself, at the urgency the caller's scope names
+/// (`rpc_meter::with_urgency`). Called directly, a spawned release's reads went out in the lowest
+/// lane, behind everything else, under a supervisor's kill window.
+async fn release_held_lock(
+    client: &ChainClient,
+    state: &zkminer_tui::state::SharedState,
+    journal: &SharedJournal,
+    job_id: alloy::primitives::B256,
+    pre_nonce: Option<u64>,
+) {
+    zkminer_chain::rpc_meter::with_lane(
+        zkminer_chain::rpc_meter::Lane::HeldLock,
+        release_and_clean_with_nonce(client, state, journal, job_id, pre_nonce),
+    )
+    .await
+}
+
+/// The pacer's urgency for releasing a lock whose recorded cutoff is `deadline`
+/// (`rpc_meter::with_urgency`): the nearest cutoff first; one not known yet (0: a claim never
+/// confirmed) after every known one, and still before held-lock requests that name none.
+fn release_urgency(deadline: u64) -> u64 {
+    if deadline == 0 {
+        zkminer_chain::rpc_meter::NO_URGENCY - 1
+    } else {
+        deadline
+    }
+}
+
+/// During a stop, what `governance_hold` read for a proof system a moment ago (one read, shared:
+/// the others wait for it). Every release of a stop's burst needs the same answer, and four reads
+/// for each lock queued every later lock's send behind them under a supervisor's kill window.
+static STOP_GOVERNANCE: tokio::sync::Mutex<
+    std::collections::BTreeMap<
+        B256,
+        (
+            std::time::Instant,
+            Option<zkminer_chain::jobs::GovernanceHold>,
+        ),
+    >,
+> = tokio::sync::Mutex::const_new(std::collections::BTreeMap::new());
+
+/// How long a stop's governance read ([`STOP_GOVERNANCE`]) stands for the releases after it.
+const STOP_GOVERNANCE_FRESH: Duration = Duration::from_secs(10);
+
+/// `governance_hold(proof_system)` for a release: read for each release while the miner runs;
+/// during a stop, once per proof system for [`STOP_GOVERNANCE_FRESH`] (an error is not kept: the
+/// next release reads again).
+async fn release_governance_hold(
+    client: &ChainClient,
+    proof_system: B256,
+) -> Result<Option<zkminer_chain::jobs::GovernanceHold>> {
+    if !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        return client.governance_hold(proof_system).await;
+    }
+    let mut seen = STOP_GOVERNANCE.lock().await;
+    if let Some((at, hold)) = seen.get(&proof_system) {
+        if at.elapsed() < STOP_GOVERNANCE_FRESH {
+            return Ok(*hold);
+        }
+    }
+    let read = client.governance_hold(proof_system).await;
+    if let Ok(hold) = &read {
+        seen.insert(proof_system, (std::time::Instant::now(), *hold));
+    }
+    read
 }
 
 /// As [`release_and_clean`], but with a nonce the caller already reserved (see
-/// `ChainClient::release_job_with_nonce`). Every path that skips the release recycles it.
+/// `ChainClient::release_job_with_nonce`). Every path that skips the release recycles it. Call it
+/// through [`release_held_lock`], which puts its reads in the held-lock lane.
 async fn release_and_clean_with_nonce(
     client: &ChainClient,
     state: &zkminer_tui::state::SharedState,
@@ -19783,8 +25814,9 @@ async fn release_and_clean_with_nonce(
     // a stuck fulfil nonce of its own needs this release to displace it.
     if ladder_phase() == PHASE_KEEPING && keep_exempt(job_id) && !client.has_abandoned_nonce(job_id)
     {
-        if let Ok(v) = &view_read {
-            let cutoff = effective_cutoff(v);
+        // Only a read pinned at our lock block may keep it after all: one lagging, lying or
+        // other-fork answer with a later deadline would keep a lock the keep chose to release.
+        if let Some(cutoff) = pinned_cutoff(client, journal, job_id).await {
             if cutoff != 0 && cutoff > keep_horizon() {
                 if let Some(set) = KEEP_LOCKS_EXEMPT
                     .lock()
@@ -19812,10 +25844,10 @@ async fn release_and_clean_with_nonce(
         .as_ref()
         .map(|v| v.proofSystemId)
         .unwrap_or_default();
-    let mut hold = client.governance_hold(proof_system).await;
+    let mut hold = release_governance_hold(client, proof_system).await;
     if hold.is_err() {
         tokio::time::sleep(DEADLINE_READ_RETRY_DELAY).await;
-        hold = client.governance_hold(proof_system).await;
+        hold = release_governance_hold(client, proof_system).await;
     }
     // A state we could not read is UNKNOWN, not "no hold": `releaseJob` has no pause gate, so sending
     // it during a pause we failed to see burns the penalty for nothing, and a Disabled adapter has a
@@ -19826,7 +25858,7 @@ async fn release_and_clean_with_nonce(
     if view_read.is_err() && hold.is_ok() {
         if let Ok(ps) = client.job_proof_system(job_id).await {
             if ps != B256::ZERO {
-                hold = client.governance_hold(ps).await;
+                hold = release_governance_hold(client, ps).await;
             }
         }
     }
@@ -19877,11 +25909,8 @@ async fn release_and_clean_with_nonce(
         if let Ok(v) = &view_read {
             let d = effective_cutoff(v);
             if v.prover == client.address && d != 0 {
-                journal_update(journal, |j| {
-                    if let Some(e) = j.entries.get_mut(&job_id) {
-                        e.lock_deadline = d;
-                    }
-                });
+                // Raised only, and only on a pinned read (`raise_recorded_deadline`).
+                raise_recorded_deadline(client, journal, job_id, d).await;
             }
         }
         note_pause_kept(job_id);
@@ -20077,6 +26106,13 @@ async fn release_and_clean_with_nonce(
                     "ended after its deadline (slashed, or its end could not be read)"
                 }
                 Some(MinerJobStatus::Fulfilled { .. }) => "fulfilled",
+                // A lock this miner held (its claim confirmed) that reads Open now was released
+                // or reopened, not "never locked".
+                Some(MinerJobStatus::Released { .. })
+                    if view.prover == alloy::primitives::Address::ZERO =>
+                {
+                    "no longer locked (it reads Open: released or reopened)"
+                }
                 _ if not_ours => {
                     if view.prover == alloy::primitives::Address::ZERO {
                         "never locked on-chain"
@@ -20136,38 +26172,68 @@ async fn release_and_clean_with_nonce(
         // stranded case; only a slash frees the collateral now.) Judged with the LOWER chain-time
         // estimate: skipping a release that could still land rides the lock to a 100% slash.
         let now = zkminer_chain::client::chain_now_floor();
-        let lock_deadline = effective_cutoff(&view);
+        // A read that lags behind our lock (it names the job's previous holder, and a read pinned
+        // at our lock block showed the lock ours) carries THAT lock's deadline fields, not ours:
+        // read them where our lock is on record. If that read fails, no field of it is used: the
+        // recorded deadline stands and no self-slash is tried.
+        let view = if pinned_ours {
+            match client
+                .get_job_status_view_at(job_id, lock_block_of(journal, job_id))
+                .await
+            {
+                Ok(v) if v.prover == client.address && v.status == JOB_STATUS_LOCKED => Some(v),
+                _ => None,
+            }
+        } else {
+            Some(view)
+        };
+        let read_deadline = view.as_ref().map_or(0, effective_cutoff);
+        // A lock's effective deadline only moves out (pause credit), and a read can only
+        // understate it: one below the recorded deadline is of an earlier lock or from a lagging
+        // replica. The recorded one stands; skipping a release that could still land rides the
+        // lock to a 100% slash.
+        let recorded = {
+            let j = journal.lock().unwrap_or_else(|p| p.into_inner());
+            j.entries.get(&job_id).map_or(0, |e| e.lock_deadline)
+        };
+        let lock_deadline = read_deadline.max(recorded);
         // Persist the authoritative deadline into the breadcrumb. A fresh claim records intent
         // with the PRE-claim snapshot (0 for an open job) and `mark_claimed` never runs if the
         // lifecycle died before its post-claim view read, so an entry can sit at 0 forever —
         // and once the lifecycle is gone nothing else ever writes it. Every shutdown decision
         // keys off this field (the drain's stranded filter, the nearest-deadline cut, the
         // abandon ordering, the EX_TEMPFAIL gate), and all of them mis-handle 0.
-        if lock_deadline != 0 {
-            journal_update(journal, |j| {
-                if let Some(e) = j.entries.get_mut(&job_id) {
-                    e.lock_deadline = lock_deadline;
-                }
-            });
+        // The journal takes a raise only from a read pinned at our lock block
+        // (`raise_recorded_deadline`); this decision uses the higher figure either way, as a
+        // release sent too early only reverts at estimation.
+        if read_deadline > recorded {
+            raise_recorded_deadline(client, journal, job_id, read_deadline).await;
         }
         if lock_deadline != 0 && now >= lock_deadline {
             // It can be neither fulfilled nor released any more: once the slash opens, slash it
             // ourselves (`slash_own_expired_lock`). The collateral is lost whoever slashes; done
             // here, the keeper share comes back to this prover instead of a stranger, and the lock
-            // is cleared now. Judged on the LOWER chain-time estimate, and only on a lock the view
-            // shows as ours and Locked (checked above); an early send just reverts "Not expired
-            // yet" and is tried again on a later pass.
-            let slash_opens = view.slashOpensAt.to::<u64>();
+            // is cleared now. Judged on the LOWER chain-time estimate, and only on the fields of a
+            // view that shows the lock ours and Locked (directly, or read pinned at our lock block
+            // above); an early send just reverts "Not expired yet" and is tried again later.
+            let slash_opens = view.as_ref().map_or(0, |v| v.slashOpensAt.to::<u64>());
+            if view.is_none() {
+                // Its own fields could not be read: look again soon rather than at the periodic
+                // cadence.
+                request_recovery();
+            }
             if slash_opens != 0 && now >= slash_opens {
+                // The caller's reserved nonce goes back BEFORE the slash is sent: the slash
+                // reserves its own, and one of ours below it held unsent would keep it from mining.
+                if let Some(n) = pre_nonce.take() {
+                    client.abort_nonce(n);
+                }
                 match client.slash_own_expired_lock(job_id).await {
                     Ok(true) => {
                         journal_update(journal, |j| j.remove(job_id));
-                        if let Some(n) = client.take_abandoned_nonce(job_id) {
-                            client.abort_nonce(n);
-                        }
-                        if let Some(n) = pre_nonce {
-                            client.abort_nonce(n);
-                        }
+                        // Settled, not recycled: when the slash mined above it, the stashed fulfil's
+                        // nonce has mined too (the settle reads the mined count).
+                        client.settle_abandoned_nonce(job_id).await;
                         let detail = format!(
                             "Job {} could no longer be proved or released: slashed it ourselves. \
                              Its collateral is lost either way; the keeper share (2%, at least 0.5 \
@@ -20229,6 +26295,10 @@ async fn release_and_clean_with_nonce(
                     "past its deadline, so it cannot be released; its slash is open and this miner \
                      sends it on the next recovery pass"
                         .to_string()
+                } else if slash_opens == 0 {
+                    "past its deadline, so it cannot be released; this miner slashes it itself once \
+                     its slash opens"
+                        .to_string()
                 } else {
                     format!(
                         "past its deadline, so it cannot be released; this miner slashes it itself \
@@ -20254,12 +26324,19 @@ async fn release_and_clean_with_nonce(
     let seen = lock_seen(journal, job_id);
     // Its penalty, read while the lock is still on record. Noted with the slash latch BEFORE the send
     // when it reads within 2 s (review 7 LD-1: a refresh can see the fall before the receipt); else
-    // read on beside the release, never delaying it more than that.
+    // read on beside the release, never delaying it more than that. During a stop not even that:
+    // under a supervisor's kill window every second before the send is a lock nearer its cutoff
+    // not released, and the chain's events explain the fall the release causes.
+    let stopping = SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
     let mut penalty_read = tokio::spawn(slash_latch::release_penalty(client.clone(), job_id));
-    let penalty_early = tokio::time::timeout(Duration::from_secs(2), &mut penalty_read)
-        .await
-        .ok()
-        .map(|r| r.ok().flatten());
+    let penalty_early = if stopping {
+        None
+    } else {
+        tokio::time::timeout(Duration::from_secs(2), &mut penalty_read)
+            .await
+            .ok()
+            .map(|r| r.ok().flatten())
+    };
     if let Some(Some(p)) = penalty_early {
         slash_latch::note_release_sending(job_id, p);
     }
@@ -20292,9 +26369,11 @@ async fn release_and_clean_with_nonce(
         tokio::time::sleep(Duration::from_secs(5)).await;
         release = client.release_job_with_nonce(job_id, None, seen).await;
     }
+    let mut ended_fulfilled = false;
     let release_ok = match release {
-        Ok(()) => {
+        Ok(end) => {
             journal_update(journal, |j| j.remove(job_id));
+            ended_fulfilled = end == zkminer_chain::jobs::ReleaseEnd::FulfilledByUs;
             true
         }
         Err(e) => {
@@ -20309,14 +26388,21 @@ async fn release_and_clean_with_nonce(
             false
         }
     };
-    // `release_job_with_nonce` reports success whenever our lock is gone, which includes the fulfil
-    // it was displacing having mined: the history says which.
-    let fulfilled = release_ok
-        && client.get_job_status_view(job_id).await.is_ok_and(|v| {
-            v.status == zkminer_chain::jobs::JOB_STATUS_FULFILLED && v.prover == client.address
-        });
+    // `release_job_with_nonce` reports success whenever our lock is gone. It says when it ended on
+    // the job Fulfilled by us (the fulfil it was displacing mined first); a lock it saw gone may
+    // still have ended that way (the fulfil mined between its reads): the history says which.
+    let fulfilled = ended_fulfilled
+        || (release_ok
+            && client.get_job_status_view(job_id).await.is_ok_and(|v| {
+                v.status == zkminer_chain::jobs::JOB_STATUS_FULFILLED && v.prover == client.address
+            }));
     let penalty = match penalty_early {
         Some(p) => p,
+        // During a stop the release is out; its penalty is waited for a few seconds more at most.
+        None if stopping => tokio::time::timeout(Duration::from_secs(5), penalty_read)
+            .await
+            .ok()
+            .and_then(|r| r.ok().flatten()),
         None => penalty_read.await.ok().flatten(),
     };
     if release_ok && !fulfilled {
@@ -20364,6 +26450,62 @@ async fn release_and_clean_with_nonce(
     }
 }
 
+/// A keep-locks stop's wait for the proofs being submitted to reach the chain, until `grace_end`,
+/// and for the console ladder's hold ([`CONSOLE_KEEP_HOLD`]). The locks within the keep's horizon
+/// are freed to release at once and again each second: a lifecycle reaching its release margin
+/// during the wait must not be held back by the keep. The wait of a keep the operator began
+/// (`operators`) ends at a close ([`KeepWait::Closing`]).
+async fn keep_wait_for_submitting(
+    state: &zkminer_tui::state::SharedState,
+    journal: &SharedJournal,
+    client: &ChainClient,
+    sig_rx: &mut tokio::sync::watch::Receiver<u8>,
+    headless: bool,
+    grace_end: std::time::Instant,
+    operators: bool,
+) -> KeepWait {
+    let mut warned = false;
+    loop {
+        exempt_from_keep(keep_too_close(journal, client));
+        let submitting = {
+            let s = state.read().await;
+            s.active_jobs
+                .iter()
+                .filter(|j| matches!(j.status, MinerJobStatus::Submitting))
+                .count()
+        };
+        let now = std::time::Instant::now();
+        if submitting > 0 && now >= grace_end && !warned {
+            warned = true;
+            tracing::warn!(
+                "keep-locks: {submitting} proof(s) still being submitted after {}s — exiting \
+                 anyway; the next start re-checks them",
+                KEEP_LOCKS_SUBMIT_GRACE.as_secs()
+            );
+        }
+        match keep_wait_step(
+            ladder_phase(),
+            operators,
+            submitting,
+            now,
+            grace_end,
+            console_keep_hold(),
+            SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst),
+        ) {
+            Ok(KeepWait::Abandoned) => {
+                tracing::warn!("keep-locks stop escalated — abandoning");
+                return KeepWait::Abandoned;
+            }
+            Ok(end) => return end,
+            Err(status) => shutdown_status(state, headless, status).await,
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            _ = sig_rx.changed() => {}
+        }
+    }
+}
+
 /// Save the journal, logging a warning on error. All transitional state writes
 /// go through this helper so that disk-full / permission errors are visible
 /// rather than silently swallowed.
@@ -20405,6 +26547,140 @@ thread_local! {
 /// The proving journal, shared across concurrent per-job tasks (one job per GPU).
 type SharedJournal = Arc<Mutex<JobJournal>>;
 
+/// The chain client's record of the fulfils and releases this key signs
+/// (`zkminer_chain::client::SignedTxJournal`): each is written to its lock's own file
+/// (`crate::journal::record_send`) before it is broadcast. A record that cannot be written leaves
+/// the send to go out as before.
+struct SendRecorder(PathBuf);
+
+impl zkminer_chain::client::SignedTxJournal for SendRecorder {
+    fn signed(&self, job: B256, kind: zkminer_chain::client::SignedKind, nonce: u64, raw: &[u8]) {
+        if let Err(e) = crate::journal::record_send(&self.0, job, recorded_kind(kind), nonce, raw) {
+            tracing::warn!(
+                "the {kind:?} of {} at nonce {nonce} could not be recorded ({e:#}); a restart \
+                 would not send it again",
+                short_id(job)
+            );
+        }
+    }
+
+    fn withdrawn(&self, job: B256, kind: zkminer_chain::client::SignedKind, nonce: u64) {
+        crate::journal::withdraw_send(&self.0, job, recorded_kind(kind), nonce);
+    }
+}
+
+fn signed_kind(kind: crate::journal::RecordedKind) -> zkminer_chain::client::SignedKind {
+    match kind {
+        crate::journal::RecordedKind::Fulfil => zkminer_chain::client::SignedKind::Fulfil,
+        crate::journal::RecordedKind::Release => zkminer_chain::client::SignedKind::Release,
+    }
+}
+
+fn recorded_kind(kind: zkminer_chain::client::SignedKind) -> crate::journal::RecordedKind {
+    match kind {
+        zkminer_chain::client::SignedKind::Fulfil => crate::journal::RecordedKind::Fulfil,
+        zkminer_chain::client::SignedKind::Release => crate::journal::RecordedKind::Release,
+    }
+}
+
+/// A recorded send of a lock: `(job, kind, nonce, signed bytes)`.
+type RecordedSend = (B256, crate::journal::RecordedKind, u64, Vec<u8>);
+
+/// Which recorded sends a start takes back, each with whether its lock goes on at its nonce. Each
+/// nonce carries one transaction: where records of two locks still name one nonce (written before
+/// a later record cleared the other), only a release is taken back, and none when releases of two
+/// locks name it (which of them the node holds is not known). A lock with both a fulfil and a
+/// release taken back goes on at its release's nonce: the release displaces the fulfil.
+fn takeback_plan(txs: Vec<RecordedSend>) -> Vec<(RecordedSend, bool)> {
+    use crate::journal::RecordedKind;
+    let mut by_nonce: std::collections::BTreeMap<u64, Vec<RecordedSend>> = Default::default();
+    for t in txs {
+        by_nonce.entry(t.2).or_default().push(t);
+    }
+    let mut kept = Vec::new();
+    for (nonce, mut at) in by_nonce {
+        let locks: std::collections::HashSet<B256> = at.iter().map(|t| t.0).collect();
+        if locks.len() > 1 {
+            at.retain(|t| t.1 == RecordedKind::Release);
+            let releasing: std::collections::HashSet<B256> = at.iter().map(|t| t.0).collect();
+            if releasing.len() != 1 {
+                tracing::warn!(
+                    "{} locks have a transaction recorded at nonce {nonce}: none is sent again",
+                    locks.len()
+                );
+                continue;
+            }
+        }
+        kept.extend(at);
+    }
+    let released: std::collections::HashSet<B256> = kept
+        .iter()
+        .filter(|t| t.1 == RecordedKind::Release)
+        .map(|t| t.0)
+        .collect();
+    kept.into_iter()
+        .map(|t| {
+            let resume = t.1 == RecordedKind::Release || !released.contains(&t.0);
+            (t, resume)
+        })
+        .collect()
+}
+
+/// The fulfils and releases recorded for the last run's locks, taken back before this run sends
+/// anything (`ChainClient::adopt_recorded_send`, as [`takeback_plan`] decides): sent again unless
+/// the lock is no longer ours, never replaced by the nonce watchdog, and resumed by the lock's next
+/// fulfil or release at their nonce.
+async fn adopt_recorded_sends(client: &ChainClient, journal: &JobJournal) {
+    let txs = crate::journal::recorded_sends(
+        &crate::journal::sends_dir(),
+        |job| journal.entries.contains_key(&job),
+        |job| journal.other_deployment.contains_key(&job),
+    );
+    for ((job, kind, nonce, raw), resume) in takeback_plan(txs) {
+        if let Err(e) = client
+            .adopt_recorded_send(job, signed_kind(kind), nonce, &raw, resume)
+            .await
+        {
+            tracing::warn!(
+                "the transaction recorded for {} at nonce {nonce} is not taken back: {e:#}",
+                short_id(job)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod takeback_tests {
+    use super::takeback_plan;
+    use crate::journal::RecordedKind::{Fulfil, Release};
+    use alloy::primitives::B256;
+
+    /// One transaction per nonce is taken back: of two locks at one nonce only the release, of
+    /// two releases there none; a lock with a fulfil and a release goes on at the release's.
+    #[test]
+    fn a_start_takes_back_one_transaction_per_nonce() {
+        let (a, b, c) = (
+            B256::repeat_byte(1),
+            B256::repeat_byte(2),
+            B256::repeat_byte(3),
+        );
+        let plan = takeback_plan(vec![
+            // A's refused fulfil and B's release, both at 100.
+            (a, Fulfil, 100, vec![1]),
+            (b, Release, 100, vec![2]),
+            // C's fulfil at 101 and its release at 102.
+            (c, Fulfil, 101, vec![3]),
+            (c, Release, 102, vec![4]),
+            // Two releases at 103.
+            (a, Release, 103, vec![5]),
+            (b, Release, 103, vec![6]),
+        ]);
+        let got: Vec<(B256, u64, bool)> =
+            plan.iter().map(|((j, _, n, _), r)| (*j, *n, *r)).collect();
+        assert_eq!(got, vec![(b, 100, true), (c, 101, false), (c, 102, true)]);
+    }
+}
+
 /// Apply a mutation to the shared journal and persist it, holding the lock only
 /// for the brief mutation (never across an `.await`). Recovers from a poisoned
 /// lock (a panicked task) rather than cascading the panic.
@@ -20412,6 +26688,29 @@ fn journal_update(journal: &SharedJournal, f: impl FnOnce(&mut JobJournal)) {
     let mut j = journal.lock().unwrap_or_else(|p| p.into_inner());
     f(&mut j);
     save_journal_or_warn(&j);
+}
+
+/// [`journal_update`] for a change to `job_id`'s entry, saved only when the entry changed: a
+/// recovery pass re-notes what every held lock already shows, and each save is a full rewrite
+/// (one that fails closes the claim gate until the next succeeds).
+fn journal_update_entry(journal: &SharedJournal, job_id: B256, f: impl FnOnce(&mut JobJournal)) {
+    update_entry_then(journal, job_id, f, save_journal_or_warn)
+}
+
+/// [`journal_update_entry`] with its `save`.
+fn update_entry_then(
+    journal: &SharedJournal,
+    job_id: B256,
+    f: impl FnOnce(&mut JobJournal),
+    save: impl FnOnce(&JobJournal),
+) {
+    let mut j = journal.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = |j: &JobJournal| j.entries.get(&job_id).map(|e| serde_json::to_value(e).ok());
+    let before = entry(&j);
+    f(&mut j);
+    if entry(&j) != before {
+        save(&j);
+    }
 }
 
 /// [`journal_update`], with the save's error.
@@ -20454,18 +26753,416 @@ fn storage_short(
     })
 }
 
-/// Page `code` (`JOURNAL-UNWRITABLE`, `DISK-LOW`) for `why`, at most every 10 minutes: no job is
+/// Page `code` (`JOURNAL-UNWRITABLE`, `DISK-LOW`) for `why`, each at most every 10 minutes: no job is
 /// claimed and no proof started while it lasts.
 fn page_storage(code: &str, why: &str) {
-    static PAGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static PAGED: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
     let mut paged = PAGED.lock().unwrap_or_else(|p| p.into_inner());
-    if paged.is_none_or(|at| at.elapsed() >= Duration::from_secs(600)) {
-        *paged = Some(std::time::Instant::now());
+    if storage_page_due(&mut paged, code, std::time::Instant::now()) {
         tracing::error!(
             "PAGE: {code} — {why}: no job is claimed and no proof started until it is fixed (a \
              proof whose start cannot be recorded could crash the miner over and over without the \
-             crash-loop limit ever seeing it). Free disk space on that volume"
+             crash-loop limit ever seeing it). {}",
+            storage_remedy(code)
         );
+    }
+}
+
+/// Whether a storage page of `code` is due at `now`, given when each code was last paged (`paged`,
+/// updated): each code has its own 10 minutes, so one cause's page never hides the other's.
+fn storage_page_due(
+    paged: &mut Vec<(String, std::time::Instant)>,
+    code: &str,
+    now: std::time::Instant,
+) -> bool {
+    const EVERY: Duration = Duration::from_secs(600);
+    match paged.iter_mut().find(|(c, _)| c == code) {
+        Some((_, at)) if now.saturating_duration_since(*at) < EVERY => false,
+        Some((_, at)) => {
+            *at = now;
+            true
+        }
+        None => {
+            paged.push((code.to_string(), now));
+            true
+        }
+    }
+}
+
+/// What to do about a storage page: a full volume for `DISK-LOW`; for a journal that cannot be
+/// saved, what the error above names (it need not be the disk: the folder's permissions, another
+/// program keeping the file open).
+fn storage_remedy(code: &str) -> &'static str {
+    if code == "DISK-LOW" {
+        "Free disk space on that volume"
+    } else {
+        "The error says why: free disk space if the volume is full; otherwise let the miner's \
+         account write `~/.zkminer` and replace the file there (its permissions, a program keeping \
+         it open)"
+    }
+}
+
+/// How often a job whose attempt failed for want of disk space looks for the room again.
+const DISK_ROOM_WAIT: Duration = Duration::from_secs(15);
+
+/// The longest one job waits for disk space in all, not counting attempts, as for host memory
+/// (`HOST_MEMORY_WAIT_LIMIT`): past it, its attempts count again, so a disk that stays full ends
+/// the job as before, at most this much later.
+const DISK_ROOM_WAIT_LIMIT: Duration = HOST_MEMORY_WAIT_LIMIT;
+
+/// Whether this host's disk is short of room for a `backend` proof of `job_id` (sized at `cycles`)
+/// now: risc0, its segments beside the other proofs' ([`segment_disk::inline_short`]); SP1 on
+/// Windows, the Low workers' temporary directory ([`segment_disk::sp1_short`]); `credit` bytes
+/// counted as room. Elsewhere an SP1 worker writes only a private directory of its own, whose
+/// filling would be its own doing: not read as the host's.
+fn disk_room_short(backend: &str, job_id: B256, cycles: u64, credit: u64) -> bool {
+    match backend {
+        zkminer_prover_protocol::BACKEND_RISC0 => {
+            segment_disk::inline_short(job_id, cycles, credit)
+        }
+        zkminer_prover_protocol::BACKEND_SP1 => cfg!(windows) && segment_disk::sp1_short(credit),
+        _ => false,
+    }
+}
+
+/// Windows: whether a `backend` proof started now would have the page file grow into disk space
+/// promised to proofs' segments or the ELF cache: a claim's commit figures, which do not count on
+/// that space (`memory::claim_commit_figures`), are short of it while the figures its start is
+/// admitted on, which do, have more. `false` elsewhere.
+fn page_file_would_take_promised_disk(
+    pool: &zkminer_prover::dispatcher::WorkerPool,
+    backend: &str,
+) -> bool {
+    let (Some(claim), Some(start)) = (
+        zkminer_prover::memory::claim_commit_figures(),
+        zkminer_prover::memory::commit_figures(),
+    ) else {
+        return false;
+    };
+    claim.available < start.available
+        && pool.claim_short_of_commit(
+            pool.expected_host_peak(backend),
+            backend,
+            0,
+            0,
+            1,
+            None,
+            None,
+        )
+}
+
+/// The disk as an attempt of `job_id` begins ([`segment_disk::AttemptStart`]).
+fn attempt_start(backend: &str, job_id: B256, cycles: u64) -> segment_disk::AttemptStart {
+    segment_disk::AttemptStart {
+        short: disk_room_short(backend, job_id, cycles, 0),
+        page_files: zkminer_prover::memory::page_files_size(),
+    }
+}
+
+/// What on this host, not in the job, made a held lock be released ([`page_host_release`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HostCause {
+    /// Another program held the card's memory for as long as the lock's window allowed.
+    GpuMemory,
+    /// Host memory (RAM or commit) held by something else on the host.
+    HostMemory,
+    /// No enabled risc0 card here had a job size.
+    NoCard,
+    /// Every card's worker declined the backend before it ran the guest.
+    Declined,
+    /// The segment disk had too little room for the job's segments.
+    SegmentDisk,
+}
+
+impl HostCause {
+    /// What happened, and what the operator can do about it.
+    fn what(self) -> (&'static str, &'static str) {
+        match self {
+            Self::GpuMemory => (
+                "another program held the GPU memory its proof needs",
+                "close what holds the card's memory (a game, a browser with hardware acceleration, \
+                 another GPU program), or keep it off the cards the miner uses",
+            ),
+            Self::HostMemory => (
+                "memory it needs was held by something else on this host",
+                "free memory on this host, or (Windows) enlarge the page file",
+            ),
+            Self::NoCard => (
+                "no enabled risc0 card here had a job size",
+                "switch a card back on, or give one a po2 under Settings, Advanced",
+            ),
+            Self::Declined => (
+                "this host's cards could not run its backend (each worker declined before it ran \
+                 the guest)",
+                "see `zkminer doctor` for what each card can prove",
+            ),
+            Self::SegmentDisk => (
+                "this host's disk had too little room for its proof's files (risc0 segments, SP1's \
+                 temporary files)",
+                "free space on the segment disk or the workers' temporary directory's volume \
+                 (README, risc0 segments)",
+            ),
+        }
+    }
+}
+
+/// How long a host-caused release is not paged again for the same cause (it is still logged), nor
+/// a backend that cannot run here for the same backend.
+const HOST_RELEASE_PAGE_EVERY: Duration = Duration::from_secs(3600);
+
+/// Whether a page for `key` (a cause, a backend) is raised at `now`: not when one for the same key
+/// was within [`HOST_RELEASE_PAGE_EVERY`] (`paged`: when each was last).
+fn host_release_paged<K: std::hash::Hash + Eq>(
+    paged: &mut HashMap<K, std::time::Instant>,
+    key: K,
+    now: std::time::Instant,
+) -> bool {
+    if paged
+        .get(&key)
+        .is_some_and(|at| now.saturating_duration_since(*at) < HOST_RELEASE_PAGE_EVERY)
+    {
+        return false;
+    }
+    paged.insert(key, now);
+    true
+}
+
+/// How often a lock whose backend cannot run here (every worker declined, or none registered) is
+/// tried again: the dispatcher looks at its declined cards as often.
+const BACKEND_BACK_WAIT: Duration = Duration::from_secs(30);
+
+/// The `PAGE: BACKEND-UNAVAILABLE` line: no `backend` worker can run here now (`why`), and `job_id`
+/// is held for one until its release point (from its cutoff `lock_deadline`, 0 unknown).
+fn backend_unavailable_page(backend: &str, job_id: B256, why: &str, lock_deadline: u64) -> String {
+    let until = if lock_deadline == 0 {
+        "its release point".to_string()
+    } else {
+        format!(
+            "its release point at {}",
+            zkminer_chain::exit::fmt_unix(
+                lock_deadline.saturating_sub(DEADLINE_RELEASE_MARGIN_SECS)
+            )
+        )
+    };
+    format!(
+        "PAGE: BACKEND-UNAVAILABLE — no {backend} worker can run on this host now ({}): job {} is \
+         held, not proven and not counted against its attempts, until one starts again (a declined \
+         card is tried again after 10 minutes, then less often) or {until}, when it is released at \
+         the release penalty. See the worker's log and `zkminer doctor`; a worker from another build \
+         than this miner declines (replace it, then restart the miner)",
+        zkminer_chain::programs::sanitize_log(why),
+        short_id(job_id)
+    )
+}
+
+/// Raises [`backend_unavailable_page`], at most once an hour per backend.
+fn page_backend_unavailable(backend: &str, job_id: B256, why: &str, lock_deadline: u64) {
+    static PAGED: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+    let paged = {
+        let mut g = PAGED.lock().unwrap_or_else(|p| p.into_inner());
+        host_release_paged(
+            g.get_or_insert_with(Default::default),
+            backend.to_string(),
+            std::time::Instant::now(),
+        )
+    };
+    if paged {
+        let page = backend_unavailable_page(backend, job_id, why, lock_deadline);
+        tracing::error!("{page}");
+        note_page(page);
+    }
+}
+
+/// The `PAGE: HOST-RELEASE` line for `job_id`, released for `cause`.
+fn host_release_page(cause: HostCause, job_id: B256) -> String {
+    let (what, remedy) = cause.what();
+    format!(
+        "PAGE: HOST-RELEASE — job {} is released at the release penalty because of this host, not \
+         the job: {what}. Neither its program nor its submitter is held against it. {remedy}. \
+         (Paged once an hour for the same cause; the log has every release.)",
+        short_id(job_id)
+    )
+}
+
+/// A held lock is given up for this host's state (`cause`), not its job's: paged, at most once an
+/// hour per cause. The lifecycle's own error line still says it for each lock.
+fn page_host_release(cause: HostCause, job_id: B256) {
+    static PAGED: Mutex<Option<HashMap<HostCause, std::time::Instant>>> = Mutex::new(None);
+    let paged = {
+        let mut g = PAGED.lock().unwrap_or_else(|p| p.into_inner());
+        host_release_paged(
+            g.get_or_insert_with(Default::default),
+            cause,
+            std::time::Instant::now(),
+        )
+    };
+    if paged {
+        let page = host_release_page(cause, job_id);
+        tracing::error!("{page}");
+        note_page(page);
+    }
+}
+
+#[cfg(test)]
+mod host_release_tests {
+    use super::*;
+
+    /// A release the host caused is paged once an hour per cause (and a backend that cannot run
+    /// here once an hour per backend); another cause, or the hour over, pages again.
+    #[test]
+    fn a_host_caused_release_is_paged_once_an_hour_per_cause() {
+        let t0 = std::time::Instant::now();
+        let mut paged = HashMap::new();
+        assert!(host_release_paged(&mut paged, HostCause::GpuMemory, t0));
+        assert!(!host_release_paged(
+            &mut paged,
+            HostCause::GpuMemory,
+            t0 + Duration::from_secs(3_599)
+        ));
+        assert!(host_release_paged(&mut paged, HostCause::Declined, t0));
+        assert!(host_release_paged(
+            &mut paged,
+            HostCause::GpuMemory,
+            t0 + HOST_RELEASE_PAGE_EVERY
+        ));
+        for cause in [
+            HostCause::GpuMemory,
+            HostCause::HostMemory,
+            HostCause::NoCard,
+            HostCause::Declined,
+            HostCause::SegmentDisk,
+        ] {
+            let page = host_release_page(cause, B256::repeat_byte(7));
+            assert!(page.starts_with("PAGE: HOST-RELEASE — job "), "{page}");
+            assert!(page.contains(cause.what().1), "{page}");
+        }
+        assert_eq!(crate::logging::event_id("HOST-RELEASE"), 154);
+        let page = backend_unavailable_page(
+            "sp1",
+            B256::repeat_byte(7),
+            "worker sp1:cuda:0 found it cannot run its backend here",
+            1_900_000_000,
+        );
+        assert!(
+            page.starts_with("PAGE: BACKEND-UNAVAILABLE — no sp1 worker"),
+            "{page}"
+        );
+        assert!(page.contains(&zkminer_chain::exit::fmt_unix(
+            1_900_000_000 - DEADLINE_RELEASE_MARGIN_SECS
+        )));
+        assert_eq!(crate::logging::event_id("BACKEND-UNAVAILABLE"), 155);
+        // A journal that cannot be saved is not always a full disk: the page says so.
+        assert!(storage_remedy("DISK-LOW").starts_with("Free disk space"));
+        assert!(storage_remedy("JOURNAL-UNWRITABLE").contains("permissions"));
+    }
+
+    /// Where the prove loop pages a release the host caused, and where it holds a lock whose backend
+    /// cannot run here instead of spending its attempts: a declined backend (by the dispatcher's own
+    /// record) and one with no worker at all wait, not counted, and their budget running out is the
+    /// host's (no divergence mark, the host's page).
+    #[test]
+    fn the_prove_loop_pages_host_releases_and_holds_for_a_declined_backend() {
+        let src = include_str!("run.rs");
+        let job = &src[src.find("\nasync fn process_job_lifecycle(").unwrap()..];
+        let job = &job[..job.find("\n}\n").unwrap()];
+        for cause in [
+            "page_host_release(HostCause::NoCard, job_id);",
+            "page_host_release(HostCause::GpuMemory, job_id);",
+            "page_host_release(HostCause::HostMemory, job_id);",
+            "page_host_release(HostCause::SegmentDisk, job_id);",
+            "page_host_release(HostCause::Declined, job_id);",
+        ] {
+            assert!(job.contains(cause), "{cause}");
+        }
+        let declined = job
+            .find("e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()")
+            .unwrap();
+        let held = job[declined..]
+            .find("if every_candidate || !pool.is_backend_healthy(backend) {")
+            .expect("a declined backend is waited for")
+            + declined;
+        let counted = job[declined..]
+            .find("if attempt < MAX_PROVE_ATTEMPTS {")
+            .unwrap()
+            + declined;
+        assert!(held < counted);
+        let wait = &job[held..counted];
+        assert!(wait.contains("attempt = attempt.saturating_sub(1);"));
+        assert!(wait.contains("waiting_for_backend = true;"));
+        assert!(wait.contains("continue;"));
+        let absent = job
+            .find("if !pool.has_slots(backend) {")
+            .expect("no worker at all is waited for");
+        assert!(absent < job.find("let worker_err =").unwrap());
+        assert!(job.contains("&& !waiting_for_backend"));
+        // A card set aside is held for as a declined one is, through the same arm.
+        let aside = job
+            .find(".downcast_ref::<zkminer_prover_protocol::types::SlotSetAside>()")
+            .expect("a card set aside is matched by type");
+        assert!(aside < declined && declined < held);
+        assert!(job[declined..held].contains("set_aside"));
+        // Each carries the dispatcher's word that every card the job may go to is out.
+        assert!(job[aside..held].contains("(a.to_string(), a.every_candidate)"));
+        assert!(job[aside..held].contains("(d.to_string(), d.every_candidate)"));
+    }
+
+    /// An attempt that failed for want of this host's disk (either backend) is not counted and
+    /// waits for room before the next one, within a limit; the job is never marked for it, and a
+    /// budget that runs out is paged as the host's.
+    #[test]
+    fn the_prove_loop_waits_for_disk_room_without_counting_the_attempt() {
+        let src = include_str!("run.rs");
+        let job = &src[src.find("\nasync fn process_job_lifecycle(").unwrap()..];
+        let job = &job[..job.find("\n}\n").unwrap()];
+        let judged = job
+            .find("let disk = ")
+            .expect("a failed attempt reads the disk");
+        let counted = job[judged..]
+            .find("if attempt < MAX_PROVE_ATTEMPTS {")
+            .unwrap()
+            + judged;
+        let arm = &job[judged..counted];
+        // Both backends by the same rule (an SP1 failure on a disk that ran short during it is
+        // the job's too).
+        assert!(
+            arm.starts_with("let disk = segment_disk::verdict("),
+            "{}",
+            &arm[..80]
+        );
+        // The job's verdict is counted and spares no mark; only the host's waits.
+        let job_arm = arm
+            .find("if disk == segment_disk::DiskVerdict::Job {")
+            .unwrap();
+        let host_arm = arm
+            .find("if disk == segment_disk::DiskVerdict::Host {")
+            .unwrap();
+        assert!(arm[job_arm..host_arm].contains("disk_short = false;"));
+        assert!(!arm[job_arm..host_arm].contains("continue;"));
+        assert!(arm.contains("disk_short = true;"));
+        assert!(arm.contains("&& disk_waited < DISK_ROOM_WAIT_LIMIT"));
+        assert!(arm.contains("attempt = attempt.saturating_sub(1);"));
+        assert!(arm.contains("waiting_for_disk = true;"));
+        assert!(arm.contains("continue;"));
+        let wait = job.find("if waiting_for_disk {").expect("waited out");
+        let starts = job
+            .find("Some(attempt_start(backend, job_id, sizing_cycles))")
+            .unwrap();
+        assert!(wait < starts && starts < judged);
+        assert!(job[wait..starts].contains("disk_room_short(backend, job_id, sizing_cycles, 0)"));
+        // Read again when a worker accepts the proof (after its commit's page-file growth).
+        let accepted = job.find("counted_start.count();").unwrap();
+        assert!(job[accepted..accepted + 300]
+            .contains("Some(attempt_start(&backend_at_start, job_id, sizing_cycles));"));
+        assert!(job.contains("&& !disk_short\n"));
+        assert!(job.contains("&& !warned_page_file_disk\n"));
+        // A start that would grow the page file into promised disk waits first, within the limit.
+        let page_file = job
+            .find("&& page_file_would_take_promised_disk(pool, backend);")
+            .unwrap();
+        assert!(page_file < starts);
+        assert!(job[page_file..wait].contains("attempt = attempt.saturating_sub(1);"));
+        assert!(job.contains("if disk_short || warned_page_file_disk {\n                            page_host_release(HostCause::SegmentDisk, job_id);"));
+        assert!(job.contains("if rode_measurement && !env_declined && !disk_short {"));
     }
 }
 
@@ -20522,22 +27219,49 @@ fn start_record_hold(
 /// cannot be done, so a proof never starts unrecorded. Handed back to recovery, which tries again,
 /// while its lock can still survive a restart; a plain error (the job released) once it is within
 /// the keep horizon, rather than left to a slash.
+///
+/// Under the disk floor ([`disk_low`]) a lock far from its cutoff is handed back to wait for room,
+/// as a claim waits. One within the keep horizon, which handing back would only release at its
+/// penalty, is recorded and proven if its record can be saved: the record is a few kilobytes, the
+/// floor is kept for what a proof writes, and a proof short of room for its files waits for it
+/// within its budget (`disk_room_short`).
 fn record_proving(journal: &SharedJournal, job_id: B256, lock_deadline: u64) -> Result<()> {
-    let refused = match disk_low() {
-        Some(why) => Some(why),
-        None => journal_update_checked(journal, |j| j.mark_proving(job_id))
+    record_proving_with(journal, job_id, lock_deadline, disk_low())
+}
+
+/// [`record_proving`], with the disk floor's verdict read (`low`).
+fn record_proving_with(
+    journal: &SharedJournal,
+    job_id: B256,
+    lock_deadline: u64,
+    low: Option<String>,
+) -> Result<()> {
+    let near_cutoff = lock_deadline <= keep_horizon();
+    let refused = match low {
+        Some(why) if !near_cutoff => Some(why),
+        low => journal_update_checked(journal, |j| j.mark_proving(job_id))
             .err()
             .map(|e| {
                 let why = format!("the job journal cannot be saved: {e:#}");
                 page_storage("JOURNAL-UNWRITABLE", &why);
                 why
+            })
+            .or_else(|| {
+                if let Some(why) = low {
+                    tracing::warn!(
+                        "{}: {why}; proving it all the same, as its start is recorded and its \
+                         cutoff is too near to wait for room",
+                        short_id(job_id)
+                    );
+                }
+                None
             }),
     };
     let Some(why) = refused else {
         return Ok(());
     };
     let why = format!("the proof's start could not be recorded: {why}");
-    if lock_deadline <= keep_horizon() {
+    if near_cutoff {
         return Err(anyhow::anyhow!("{why}"));
     }
     Err(HandBack(why).into())
@@ -20599,7 +27323,13 @@ struct ProveStart {
     token: u64,
     job_id: B256,
     journal: SharedJournal,
+    /// When the save of its counted start last failed (`None`: saved, or not counted): it is
+    /// saved again as the proof goes on ([`Self::save_again`]).
+    unsaved: Mutex<Option<std::time::Instant>>,
 }
+
+/// How often a proof start that could not be saved is tried again while its proof runs.
+const PROVE_START_SAVE_RETRY: Duration = Duration::from_secs(30);
 
 impl ProveStart {
     fn new(journal: &SharedJournal, job_id: B256) -> Arc<Self> {
@@ -20608,6 +27338,7 @@ impl ProveStart {
             token: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             job_id,
             journal: journal.clone(),
+            unsaved: Mutex::new(None),
         })
     }
 
@@ -20630,12 +27361,68 @@ impl ProveStart {
         counted.push((self.token, self.job_id, self.journal.clone()));
         let job_id = self.job_id;
         if let Err(e) = journal_update_checked(&self.journal, |j| j.note_prove_start(job_id)) {
+            *self.unsaved.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(std::time::Instant::now());
             tracing::error!(
-                "PAGE: JOURNAL-UNWRITABLE — {e:#}; the start of {}'s proof is not recorded, so a \
-                 crash during it would not count towards its crash-loop limit",
-                short_id(job_id)
+                "PAGE: JOURNAL-UNWRITABLE — {e:#}; the start of {}'s proof is not recorded yet, so \
+                 a crash before it is would not count towards its crash-loop limit. It is saved \
+                 again every {}s while the proof runs",
+                short_id(job_id),
+                PROVE_START_SAVE_RETRY.as_secs()
             );
         }
+    }
+
+    /// The proof goes on (one of its events): a counted start whose save failed is saved again, at
+    /// most every [`PROVE_START_SAVE_RETRY`], until it is on disk (the count is in the journal in
+    /// memory already; the save writes it).
+    fn save_again(&self) {
+        let due = self
+            .unsaved
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|at| at.elapsed() >= PROVE_START_SAVE_RETRY || cfg!(test));
+        if !due {
+            return;
+        }
+        // In `count_now`'s order (the counted list, then the journal; this one's own state after
+        // both), and not once the start was taken back (a stop, `end_counted_prove_starts`).
+        let counted = COUNTED_PROVE_STARTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let saved = counted
+            .iter()
+            .any(|(token, ..)| *token == self.token)
+            .then(|| save_journal_checked(&self.journal.lock().unwrap_or_else(|p| p.into_inner())));
+        drop(counted);
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(|p| p.into_inner());
+        match saved {
+            None => *unsaved = None,
+            Some(Ok(())) => {
+                *unsaved = None;
+                tracing::info!(
+                    "the start of {}'s proof is recorded now",
+                    short_id(self.job_id)
+                );
+            }
+            Some(Err(_)) => *unsaved = Some(std::time::Instant::now()),
+        }
+    }
+
+    /// Calls [`Self::save_again`] every `every` until the proof start is dropped (the task holds
+    /// it only weakly). Needs a Tokio runtime.
+    fn save_again_every(start: &Arc<Self>, every: Duration) {
+        let start = Arc::downgrade(start);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(start) = start.upgrade() else {
+                    return;
+                };
+                // A few kilobytes, at most every `every`, as the lifecycle's other journal saves.
+                start.save_again();
+            }
+        });
     }
 
     /// The proof completed: the runs that ended in the middle of this job's earlier proofs no
@@ -20712,8 +27499,9 @@ struct RecoveryPass {
     /// The pass was cut short (a rate-limit storm, a failed chain scan, a transient descriptor
     /// failure): retry SOONER than the periodic cadence.
     deferred: bool,
-    /// The on-chain locked-job scan covered the whole lookback window by this pass: every lock of
-    /// ours is among the ids the pass considered (decided, or in `undecided`).
+    /// The on-chain locked-job scan has covered the whole lookback window by this pass (a start's
+    /// pass never has: the window is read by the passes after it): every lock of ours is among the
+    /// ids the pass considered (decided, or in `undecided`).
     scan_ok: bool,
     /// Ids the pass considered but left without a decision (unreadable, a claim that may still be
     /// pending, cut short): a later pass decides them.
@@ -20726,20 +27514,12 @@ struct RecoveryPass {
     ended: Vec<(B256, zkminer_tui::state::MinerJobStatus, u64)>,
 }
 
-/// Incremental discovery of locks we hold. Only the startup pass scans the whole lookback window;
-/// later passes scan the blocks since `cursor` and re-read only `known` (ids last seen locked to us,
-/// or whose claim may still be pending) plus the journal — so a pass costs O(locks held), not
-/// O(every job claimed in the window).
-struct RecoveryScan {
-    cursor: u64,
-    known: std::collections::HashSet<B256>,
-}
-
-/// The full recovery scan logs its progress every this many chunks (of 9,000 blocks).
+/// The recovery scan of the lookback window logs its progress every this many chunks (of 9,000
+/// blocks).
 const RECOVERY_PROGRESS_EVERY: u64 = 4;
 
-/// The INFO line for a full recovery scan at `p`: its start (with the block range), then every
-/// [`RECOVERY_PROGRESS_EVERY`] chunks before the last; `None` otherwise.
+/// The INFO line for the recovery scan of the lookback window at `p`: its start (with the block
+/// range), then every [`RECOVERY_PROGRESS_EVERY`] chunks before the last; `None` otherwise.
 fn recovery_progress_line(p: &zkminer_chain::stake_logs::ScanProgress) -> Option<String> {
     if p.chunks_done == 0 {
         return Some(format!(
@@ -20796,6 +27576,32 @@ async fn gc_unparsed_journal_entries(client: &ChainClient, journal: &SharedJourn
     });
 }
 
+/// [`lock_end`] for an entry a recovery pass drops, given what the job's view showed (`caller`,
+/// `status`, `prover`): `None`, so no history row and no slash counted, when the router has no such
+/// job (`caller` is zero; the contracts never delete one). The entry is then another deployment's:
+/// this journal was written against another chain or router (a testnet rehearsal, a config pointed
+/// elsewhere). It was kept as unknown while its recorded cutoff was ahead; dropped now, it must not
+/// read as a lock of this prover's that ended past its deadline, which would stop every claim
+/// until `zkminer resume-claims` over a slash that never happened here.
+fn recovered_lock_end(
+    journal: &SharedJournal,
+    job_id: B256,
+    (caller, status, prover): (alloy::primitives::Address, u8, alloy::primitives::Address),
+    us: alloy::primitives::Address,
+) -> Option<zkminer_tui::state::MinerJobStatus> {
+    if caller == alloy::primitives::Address::ZERO {
+        if journal_has(journal, job_id) {
+            tracing::warn!(
+                "recover: {job_id} is not a job of this deployment's router: its journal entry is \
+                 another deployment's (the chain or the router in the config changed under this \
+                 journal). Dropped, and not counted as a lock this prover lost"
+            );
+        }
+        return None;
+    }
+    lock_end(journal, job_id, Some((status, prover)), us)
+}
+
 /// Reconcile every lock we might hold — the journal's breadcrumbs plus every job the chain says we
 /// locked within `lookback_blocks` — against live chain state.
 ///
@@ -20834,71 +27640,97 @@ async fn recover_claimed_jobs(
     }
     let mut scan_failed = false;
     let mut next_scan = scan;
-    let scanned = match client.head_block_cached().await {
-        Ok(head) => match &next_scan {
-            None => {
-                // The full scan: up to ~12 chunks of 9,000 blocks at the default lookback, which
-                // on a slow or rate-limited RPC takes a while. Said as it goes, in the log and on
-                // the dashboard's status bar, so a start does not look hung.
-                let progress = |p: zkminer_chain::stake_logs::ScanProgress| {
-                    if let Some(line) = recovery_progress_line(&p) {
-                        tracing::info!("{line}");
-                    }
-                    if let Ok(mut s) = state.try_write() {
-                        s.recovery_scan = (p.chunks_done < p.chunks).then(|| {
-                            format!(
-                                "Recovering locks: blocks {}..{} ({}/{})",
-                                p.from, p.to, p.chunks_done, p.chunks
-                            )
-                        });
-                    }
-                };
-                let found = client
-                    .find_locked_jobs_in_with_progress(
-                        head.saturating_sub(lookback_blocks),
-                        head,
-                        &progress,
-                    )
-                    .await;
-                state.write().await.recovery_scan = None;
-                if let Ok((ids, _)) = &found {
-                    tracing::info!(
-                        "recovery scan done: {} job(s) this miner locked in the window",
-                        ids.len()
-                    );
-                }
-                found.map(|(ids, to)| (ids, to, true))
-            }
-            // Overlapping the last RECOVERY_SCAN_OVERLAP blocks: the cursor moves to the head we
-            // asked for, and a lagging replica can answer for less without an error.
-            Some(sc) if head > sc.cursor => client
-                .find_locked_jobs_in((sc.cursor + 1).saturating_sub(RECOVERY_SCAN_OVERLAP), head)
-                .await
-                .map(|(ids, to)| (ids, to, false)),
-            Some(sc) => Ok((Vec::new(), sc.cursor, false)),
-        },
-        Err(e) => Err(e),
-    };
-    match scanned {
-        Ok((onchain, to, full)) => {
-            let sc = next_scan.get_or_insert_with(|| RecoveryScan {
-                cursor: to,
-                known: Default::default(),
+    let window_was_read = next_scan.as_ref().is_some_and(RecoveryScan::window_read);
+    // A start with locks in the journal reads nothing of the window in this pass: it decides those
+    // locks, which the brain drives as soon as it returns, and the passes that follow read the
+    // window (see `recovery_scan`). Read here first, with the state of every job this miner claimed
+    // in it, the window could take longer than a lock kept across the restart had left.
+    let journal_first = recovery_scan::journal_first(next_scan.as_ref(), job_ids.len());
+    match client.head_block_cached().await {
+        Ok(head) => {
+            let sc = next_scan.get_or_insert_with(|| {
+                let floor = head
+                    .saturating_sub(lookback_blocks)
+                    .max(client.scan_from_block.min(head));
+                RecoveryScan::at_start(floor, head)
             });
-            if full {
-                sc.known.clear();
+            // The blocks since the last pass, overlapping the last RECOVERY_SCAN_OVERLAP: the cursor
+            // moves to the head we asked for, and a lagging replica can answer for less without an
+            // error.
+            // Read in two parts around the start head: a claim in a block after it was made while
+            // this run ran, and this run writes a journal entry before each claim it sends.
+            if head > sc.cursor {
+                let from = (sc.cursor + 1).saturating_sub(RECOVERY_SCAN_OVERLAP);
+                let mut reached = None;
+                for (part, after) in sc.split_at_start(from, head).into_iter().zip([false, true]) {
+                    let Some((a, b)) = part else {
+                        continue;
+                    };
+                    match client.find_locked_jobs_in(a, b).await {
+                        Ok((ids, to)) => {
+                            if after {
+                                sc.since_start.extend(ids.iter().copied());
+                            }
+                            sc.known.extend(ids);
+                            reached = Some(to);
+                        }
+                        Err(e) => {
+                            tracing::warn!("recover: on-chain locked-job scan failed: {e:#}");
+                            scan_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if !scan_failed {
+                    if let Some(to) = reached {
+                        sc.cursor = to;
+                    }
+                }
             }
-            sc.cursor = to;
-            sc.known.extend(onchain);
+            // The window from before the start, newest first: a bounded part of it per pass, and a
+            // bounded number of the jobs found in it.
+            let mut slices = 0;
+            while !journal_first
+                && !scan_failed
+                && slices < recovery_scan::BACKLOG_SLICES_PER_PASS
+                && sc.unread.len() < recovery_scan::BACKLOG_IDS_PER_PASS
+            {
+                let Some(backlog) = sc.backlog else {
+                    break;
+                };
+                // Said as it goes, in the log and (below) on the dashboard's status bar.
+                if let Some(line) = recovery_progress_line(&backlog.progress()) {
+                    tracing::info!("{line}");
+                }
+                let (from, to) = backlog.slice();
+                match client.find_locked_jobs_in(from, to).await {
+                    Ok((ids, _)) => {
+                        sc.note_slice(ids);
+                        slices += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!("recover: scan of blocks {from}..={to} failed: {e:#}");
+                        scan_failed = true;
+                    }
+                }
+            }
+            sc.admit_unread();
+            if !window_was_read && sc.window_read() {
+                tracing::info!(
+                    "recovery scan done: every block of the lookback window has been read"
+                );
+            }
         }
         // A window that could not be scanned may hide a lock we must settle or release before D+G:
         // drive the journal's jobs now, but report the pass DEFERRED so the brain re-scans soon
-        // (with its back-off) instead of waiting for the next periodic pass. The cursor stays put.
+        // (with its back-off) instead of waiting for the next periodic pass. The cursor and the
+        // part of the window left stay put.
         Err(e) => {
             tracing::warn!("recover: on-chain locked-job scan failed: {e:#}");
             scan_failed = true;
         }
     }
+    state.write().await.recovery_scan = next_scan.as_ref().and_then(RecoveryScan::left_line);
     if let Some(sc) = &next_scan {
         let mut discovered = 0usize;
         for jid in &sc.known {
@@ -20927,6 +27759,11 @@ async fn recover_claimed_jobs(
     }
     // One pause read per pass (a failed read counts as not paused: the per-job paths re-check).
     let paused = matches!(client.protocol_paused().await, Ok(true));
+    // Locks claimed while this run ran (see `RecoveryScan::since_start`).
+    let since_start: std::collections::HashSet<B256> = next_scan
+        .as_ref()
+        .map(|sc| sc.since_start.clone())
+        .unwrap_or_default();
 
     // Fetch EVERY candidate's view in ONE (chunked) batch and FILTER to jobs we
     // currently hold Locked, up front. Terminal/not-ours jobs are dropped from the journal here
@@ -20977,9 +27814,29 @@ async fn recover_claimed_jobs(
             }
         }
     }
+    // A lock the journal lost, found only by the scan (no entry, so no lock block to pin to),
+    // that this unpinned batch shows not ours: the scan found its claim at or below its cursor,
+    // so a read pinned there is the evidence. Ours and Locked there: this read lags, and the lock
+    // is kept (looked at again soon) instead of dropped and forgotten on one lagging answer.
+    let scan_cursor = next_scan.as_ref().map(|sc| sc.cursor);
+    let mut scan_pinned_ours: std::collections::HashSet<B256> = std::collections::HashSet::new();
+    if let Some(cursor) = scan_cursor {
+        for jid in &job_ids {
+            if let Some(v) = views_map.get(jid) {
+                if v.prover != client.address
+                    && !journal_has(journal, *jid)
+                    && pinned_ours_at(client, *jid, cursor).await
+                {
+                    scan_pinned_ours.insert(*jid);
+                }
+            }
+        }
+    }
     let before = job_ids.len();
     // Stashed fulfil nonces of dropped breadcrumbs, settled after the (synchronous) retain.
     let mut stash_drains: Vec<B256> = Vec::new();
+    // Deadlines this batch reads above the recorded ones, raised only on a pinned read.
+    let mut raise_later: Vec<(B256, u64)> = Vec::new();
     let mut open_intent = false;
     job_ids.retain(|jid| match views_map.get(jid) {
         // Ours AND still Locked → re-drive. Persist a breadcrumb NOW for anything
@@ -20988,7 +27845,24 @@ async fn recover_claimed_jobs(
         // PROVEN the collateral is ours and locked.
         Some(v) if v.prover == client.address && v.status == JOB_STATUS_LOCKED => {
             let d = effective_cutoff(v);
+            // Locked by this address now: not the previous owner's, whatever the journal held.
+            crate::journal::note_lock_ours(*jid);
+            if held_for_copy(journal, *jid) {
+                // This copy of the home's own record of it, set aside: not driven here.
+                return false;
+            }
             if !journal_has(journal, *jid) {
+                if let Some(why) = unrecorded_lock_refusal(
+                    since_start.contains(jid),
+                    crate::journal::claimed_here(*jid),
+                    JOURNAL_FROM_ELSEWHERE.load(std::sync::atomic::Ordering::SeqCst),
+                    slash_latch::second_sender_seen(),
+                    crate::journal::adopting(),
+                ) {
+                    refuse_unrecorded_lock(*jid, why, d);
+                    return false;
+                }
+                crate::journal::note_claimed_here(*jid);
                 tracing::warn!(
                     "recover: {} is locked to us with no journal entry — recording breadcrumb \
                      so the shutdown drain/abandon can see it",
@@ -21000,18 +27874,23 @@ async fn recover_claimed_jobs(
                 // too: every shutdown decision keys off it. Field-level write, not `mark_claimed`:
                 // that would regress a Proving/Fulfilling entry's state back to Claimed. A claim
                 // never confirmed is confirmed now: this view proves the lock ours.
-                journal_update(journal, |j| {
+                // Saved only when it changed: each held lock was rewritten several times a pass.
+                // An unknown (0) deadline takes this read; a raise of a known one waits for a
+                // read pinned at the lock block, after this (synchronous) retain.
+                journal_update_entry(journal, *jid, |j| {
                     if let Some(e) = j.entries.get_mut(jid) {
-                        if d != 0 {
+                        if e.lock_deadline == 0 {
                             e.lock_deadline = d;
+                        } else if d > e.lock_deadline {
+                            raise_later.push((*jid, d));
                         }
                         if e.state == crate::journal::JournalState::Claiming {
                             e.state = crate::journal::JournalState::Claimed;
                         }
                     }
+                    j.note_lock_seen(*jid, None, v.reopenCount);
                 });
             }
-            journal_update(journal, |j| j.note_lock_seen(*jid, None, v.reopenCount));
             true
         }
         // Reads OPEN (prover == ZERO), or held by ANOTHER prover, while our claim could still be in
@@ -21040,6 +27919,18 @@ async fn recover_claimed_jobs(
             open_intent = true;
             false
         }
+        // Found by the scan, not in the journal, and ours and Locked at the scan's cursor: this
+        // read lags (see `scan_pinned_ours`). Kept, not driven this pass; looked at again soon.
+        Some(v) if v.prover != client.address && scan_pinned_ours.contains(jid) => {
+            tracing::warn!(
+                "recover: {} reads {} but a read at the scan's block shows it ours and Locked — \
+                 keeping it (this read lags)",
+                jid,
+                v.prover
+            );
+            open_intent = true;
+            false
+        }
         // Present but settled / held by another prover → drop the stale breadcrumb.
         Some(v) => {
             // Held by the address this journal belonged to before a key change the operator
@@ -21058,10 +27949,15 @@ async fn recover_claimed_jobs(
                 note_page(msg);
             }
             settled.push(*jid);
-            if let Some(end) = lock_end(journal, *jid, Some((v.status, v.prover)), client.address) {
+            if let Some(end) = recovered_lock_end(
+                journal,
+                *jid,
+                (v.caller, v.status, v.prover),
+                client.address,
+            ) {
                 ended.push((*jid, end, lock_block_of(journal, *jid)));
             }
-            journal_update(journal, |j| j.remove(*jid));
+            // Its entry, if it has one, goes with the others' in one save after this loop.
             take_pause_kept(*jid);
             // Dropping the breadcrumb means no `release_job` will ever run for this job again,
             // and that is the ONLY consumer of the abandoned-nonce stash. Leaking one leaves a
@@ -21072,6 +27968,12 @@ async fn recover_claimed_jobs(
         // View unreadable (RPC miss / lagging node) → keep and re-read per-job (lag-tolerant).
         None => true,
     });
+    // Every id dropped above (`settled` holds no other yet): one journal save, and none when none of
+    // them had an entry, which is the case for nearly every job the window's scan finds.
+    recovery_scan::forget(journal, &settled);
+    for (jid, d) in raise_later {
+        raise_recorded_deadline(client, journal, jid, d).await;
+    }
     for jid in stash_drains {
         client.settle_abandoned_nonce(jid).await;
     }
@@ -21156,10 +28058,17 @@ async fn recover_claimed_jobs(
             // unpinned read (see the batch arm above) unless a read pinned at our lock block agrees
             // — keep the breadcrumb while our claim could still be live; a later pass GCs it once it
             // ages out.
-            if live_claim_intent.contains(&jid)
-                && lock_ownership(client, journal, jid, view.reopenCount).await
-                    != LockOwnership::Gone
-            {
+            let lagging = if live_claim_intent.contains(&jid) {
+                lock_ownership(client, journal, jid, view.reopenCount).await != LockOwnership::Gone
+            } else {
+                // A lock the journal lost: pinned at the scan's cursor (see `scan_pinned_ours`).
+                !journal_has(journal, jid)
+                    && match scan_cursor {
+                        Some(cursor) => pinned_ours_at(client, jid, cursor).await,
+                        None => false,
+                    }
+            };
+            if lagging {
                 tracing::warn!(
                     "recover: {} reads prover {} but our claim may still be pending or the read \
                      lags — retaining breadcrumb",
@@ -21171,15 +28080,15 @@ async fn recover_claimed_jobs(
             }
             tracing::info!("recover: {} no longer ours (prover={})", jid, view.prover);
             settled.push(jid);
-            if let Some(end) = lock_end(
+            if let Some(end) = recovered_lock_end(
                 journal,
                 jid,
-                Some((view.status, view.prover)),
+                (view.caller, view.status, view.prover),
                 client.address,
             ) {
                 ended.push((jid, end, lock_block_of(journal, jid)));
             }
-            journal_update(journal, |j| j.remove(jid));
+            recovery_scan::forget(journal, &[jid]);
             take_pause_kept(jid);
             client.settle_abandoned_nonce(jid).await;
             continue;
@@ -21193,25 +28102,41 @@ async fn recover_claimed_jobs(
                 view.status,
             );
             settled.push(jid);
-            if let Some(end) = lock_end(
+            if let Some(end) = recovered_lock_end(
                 journal,
                 jid,
-                Some((view.status, view.prover)),
+                (view.caller, view.status, view.prover),
                 client.address,
             ) {
                 ended.push((jid, end, lock_block_of(journal, jid)));
             }
-            journal_update(journal, |j| j.remove(jid));
+            recovery_scan::forget(journal, &[jid]);
             take_pause_kept(jid);
             client.settle_abandoned_nonce(jid).await;
             continue;
         }
         let lock_deadline = effective_cutoff(&view);
+        // Locked by this address now (proven above): not the previous owner's.
+        crate::journal::note_lock_ours(jid);
         // What it locked, should this pass release it (`recovered_lock_collateral`).
         note_recovered_settled_price(jid, view.settledPrice.to::<u128>());
         // Ownership is PROVEN by the read above. An id that reached the loop via the `None => true`
         // arm may have NO journal entry: write one so the shutdown paths can see the lock.
+        if held_for_copy(journal, jid) {
+            continue;
+        }
         if !journal_has(journal, jid) {
+            if let Some(why) = unrecorded_lock_refusal(
+                since_start.contains(&jid),
+                crate::journal::claimed_here(jid),
+                JOURNAL_FROM_ELSEWHERE.load(std::sync::atomic::Ordering::SeqCst),
+                slash_latch::second_sender_seen(),
+                crate::journal::adopting(),
+            ) {
+                refuse_unrecorded_lock(jid, why, lock_deadline);
+                continue;
+            }
+            crate::journal::note_claimed_here(jid);
             tracing::warn!(
                 "recover: {} is locked to us with no journal entry — recording breadcrumb so \
                  the shutdown drain/abandon can see it",
@@ -21220,14 +28145,15 @@ async fn recover_claimed_jobs(
             journal_update(journal, |j| j.mark_claimed(jid, None, lock_deadline));
         }
         // Ours and Locked, read just now: a claim never confirmed is confirmed (see the batch arm).
-        journal_update(journal, |j| {
+        // Saved only when it changed.
+        journal_update_entry(journal, jid, |j| {
             if let Some(e) = j.entries.get_mut(&jid) {
                 if e.state == crate::journal::JournalState::Claiming {
                     e.state = crate::journal::JournalState::Claimed;
                 }
             }
+            j.note_lock_seen(jid, None, view.reopenCount);
         });
-        journal_update(journal, |j| j.note_lock_seen(jid, None, view.reopenCount));
         // A lock KEPT through this pause after its lifecycle failed: re-driving it now would repeat
         // the failure (the fulfil cannot land until the lift) and releasing would burn the penalty
         // for nothing (handoff §11). Its clock is credited; leave it until the lift.
@@ -21333,9 +28259,12 @@ async fn recover_claimed_jobs(
         }
 
         // We need program_id to fetch the ELF — derive from the descriptor (checked fetch, handed
-        // to the lifecycle so it is fetched ONCE per recovered job). Only a PERMANENT decode verdict
-        // releases: a transient fetch failure on a lock we hold is never a release reason (handoff
-        // §9) — keep the breadcrumb and retry sooner.
+        // to the lifecycle so it is fetched ONCE per recovered job). A fetch failure on a lock we
+        // hold is never a release reason (handoff §9) — keep the breadcrumb and retry sooner. Nor
+        // is a "cannot be decoded" verdict: it is judged from the endpoint's answers alone (the
+        // transaction it returns, the logs that name it), and this lock's descriptor was decoded
+        // and checked when it was claimed. Kept and looked at again at the periodic pass; the
+        // room rule above releases it while there is still time to if it never decodes.
         let descriptor = match fetch_job_descriptor_checked(client, jid, view.descriptorHash).await
         {
             Ok(d) => d,
@@ -21343,11 +28272,17 @@ async fn recover_claimed_jobs(
                 if e.downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>()
                     .is_some() =>
             {
-                tracing::error!(
-                    "recover: descriptor for {} can never be reconstructed ({e:#}) — releasing",
+                tracing::warn!(
+                    "recover: the endpoint's answers for {}'s descriptor do not decode ({e:#}) — \
+                     keeping the lock (an endpoint's word alone is no reason to release it); \
+                     looked at again on the next pass",
                     jid
                 );
-                actions.push((jid, RecoveryAction::Release(jid)));
+                note_kept_reason(
+                    jid,
+                    "its descriptor could not be read back from the endpoint's answers; the next \
+                     recovery pass tries again",
+                );
                 continue;
             }
             Err(e) => {
@@ -21360,11 +28295,12 @@ async fn recover_claimed_jobs(
             }
         };
         if let Err(e) = verify_descriptor_hash(&descriptor, view.descriptorHash) {
-            tracing::error!(
-                "recover: descriptor hash verify failed for {}: {e:#} — releasing",
+            // As above: a descriptor that does not hash to the job's is the endpoint's answer.
+            tracing::warn!(
+                "recover: descriptor hash verify failed for {}: {e:#} — keeping the lock; looked \
+                 at again on the next pass",
                 jid
             );
-            actions.push((jid, RecoveryAction::Release(jid)));
             continue;
         }
         // A witness lock with no breadcrumb and no pin (adopted): never proven inline (its input is
@@ -21423,15 +28359,26 @@ async fn recover_claimed_jobs(
         for jid in &settled {
             sc.known.remove(jid);
         }
+        // Only locks still known: it is copied every pass, and must not grow with every claim
+        // this run ever made.
+        let known = &sc.known;
+        sc.since_start.retain(|id| known.contains(id));
     }
     let decided: std::collections::HashSet<B256> = settled
         .iter()
         .copied()
         .chain(actions.iter().map(|(j, _)| *j))
         .collect();
+    // The whole lookback window read, and every job found in it handed to a pass.
+    let window_read = next_scan.as_ref().is_some_and(RecoveryScan::window_read);
+    // More of it to read, or more of its jobs to check: the next pass soon, not at the periodic
+    // cadence. (After a failed scan the pass is deferred instead, with the brain's back-off.)
+    if !window_read && !scan_failed {
+        request_recovery();
+    }
     RecoveryPass {
         deferred: deferred || scan_failed || open_intent,
-        scan_ok: !scan_failed && next_scan.is_some(),
+        scan_ok: !scan_failed && window_read,
         undecided: considered
             .into_iter()
             .filter(|j| !decided.contains(j))
@@ -21577,6 +28524,20 @@ fn undo_commit_admission(jid: B256) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The memory brake names a stall figure only where one was read (PSI, on Linux); Windows and
+    /// macOS have none, and their messages say so instead of a stall of 0.
+    #[test]
+    fn the_brake_says_no_stall_figure_instead_of_zero() {
+        assert_eq!(stall_text(None), "n/a");
+        assert_eq!(stall_text(Some(0.0)), "0.0%");
+        assert_eq!(stall_text(Some(12.34)), "12.3%");
+        #[cfg(windows)]
+        assert_eq!(
+            stall_text(zkminer_prover::memory::memory_stall_percent()),
+            "n/a"
+        );
+    }
 
     /// The VRAM hold-back's INFO line is said once a minute per backend and card set, whatever
     /// order the job lists its cards in; other backends and card sets have their own minute.
@@ -22032,6 +28993,84 @@ mod tests {
         TEST_JOURNAL_SAVES.set(None);
     }
 
+    /// Under the disk floor a held lock far from its cutoff is handed back to wait for room; one
+    /// within the keep horizon, which handing back would only release, is recorded and proven when
+    /// its record saves, and released only when it does not.
+    #[test]
+    fn a_lock_near_its_cutoff_is_proven_under_the_disk_floor_when_its_start_is_recorded() {
+        let _serial = JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let job = B256::repeat_byte(0x4f);
+        let journal = journal_with(job);
+        let low = || Some("C:\\Users\\z\\.zkminer has 1990 MiB free".to_string());
+        TEST_JOURNAL_SAVES.set(Some(true));
+        let far = keep_horizon() + 3600;
+        let e = record_proving_with(&journal, job, far, low()).expect_err("far: waits for room");
+        assert!(e.downcast_ref::<HandBack>().is_some(), "{e:#}");
+        assert_ne!(
+            journal.lock().unwrap().entries.get(&job).map(|e| e.state),
+            Some(crate::journal::JournalState::Proving)
+        );
+        record_proving_with(&journal, job, keep_horizon(), low()).expect("near: recorded, proven");
+        assert_eq!(
+            journal.lock().unwrap().entries.get(&job).map(|e| e.state),
+            Some(crate::journal::JournalState::Proving)
+        );
+        TEST_JOURNAL_SAVES.set(Some(false));
+        let e = record_proving_with(&journal, job, keep_horizon(), low()).expect_err("unrecorded");
+        assert!(e.downcast_ref::<HandBack>().is_none(), "{e:#}");
+        TEST_JOURNAL_SAVES.set(None);
+    }
+
+    /// A proof start whose save failed is saved again as the proof goes on, once the journal can
+    /// be written: a crash after that counts towards the crash-loop limit.
+    #[test]
+    fn a_proof_start_that_could_not_be_saved_is_saved_again_on_a_clock() {
+        let _serial = JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let job = B256::repeat_byte(0x51);
+        let journal = journal_with(job);
+        TEST_JOURNAL_SAVES.set(Some(false));
+        let start = ProveStart::new(&journal, job);
+        start.count_now();
+        assert!(start.unsaved.lock().unwrap().is_some());
+        rt.block_on(async {
+            ProveStart::save_again_every(&start, Duration::from_millis(5));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(start.unsaved.lock().unwrap().is_some(), "still unwritable");
+            // No progress report arrives: the clock alone saves it once the journal can be written.
+            TEST_JOURNAL_SAVES.set(Some(true));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        });
+        assert!(start.unsaved.lock().unwrap().is_none(), "saved");
+        drop(start);
+        TEST_JOURNAL_SAVES.set(None);
+    }
+
+    /// A proof start whose save failed is saved again on its next progress report.
+    #[test]
+    fn a_proof_start_that_could_not_be_saved_is_saved_again() {
+        let _serial = JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let job = B256::repeat_byte(0x50);
+        let journal = journal_with(job);
+        TEST_JOURNAL_SAVES.set(Some(false));
+        let start = ProveStart::new(&journal, job);
+        start.count_now();
+        assert!(start.unsaved.lock().unwrap().is_some());
+        start.save_again();
+        assert!(start.unsaved.lock().unwrap().is_some(), "still unwritable");
+        TEST_JOURNAL_SAVES.set(Some(true));
+        start.save_again();
+        assert!(start.unsaved.lock().unwrap().is_none(), "saved");
+        assert!(!JOURNAL_SAVE_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(starts(&journal, job), 1);
+        drop(start);
+        assert_eq!(starts(&journal, job), 0);
+        TEST_JOURNAL_SAVES.set(None);
+    }
+
     /// A job released as a crash loop is marked: neither it nor its submitter's jobs of the same
     /// program are claimed again for a while.
     #[test]
@@ -22297,7 +29336,11 @@ mod tests {
         assert_eq!((invalid.pin, invalid.min_vram), (None, None));
     }
 
-    fn row(device: &str, backend: &str, bus: &str) -> zkminer_prover::benchmark::DeviceBenchmark {
+    pub(super) fn row(
+        device: &str,
+        backend: &str,
+        bus: &str,
+    ) -> zkminer_prover::benchmark::DeviceBenchmark {
         zkminer_prover::benchmark::DeviceBenchmark {
             device_id: device.to_string(),
             device_label: String::new(),
@@ -22613,6 +29656,422 @@ mod tests {
         assert!(planned_throughput(&sp1, &[], &none, None, None, one).is_some());
     }
 
+    /// An SP1 job is claimed only when the key this host derived for its ELF is its program id:
+    /// another key drops it and marks the program, and no key yet is a wait, never a claim.
+    #[test]
+    fn an_sp1_job_is_claimed_only_on_an_elf_whose_key_is_its_program_id() {
+        let (program, other) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+        assert_eq!(sp1_claim_gate(Some(program), program), Sp1ClaimGate::Claim);
+        assert_eq!(
+            sp1_claim_gate(Some(other), program),
+            Sp1ClaimGate::NotTheProgram(other)
+        );
+        assert_eq!(sp1_claim_gate(None, program), Sp1ClaimGate::Wait);
+        // A zero key is a key like any other.
+        assert_eq!(
+            sp1_claim_gate(Some(B256::ZERO), program),
+            Sp1ClaimGate::NotTheProgram(B256::ZERO)
+        );
+    }
+
+    /// Where the SP1 key is asked for: by the lifecycle after the ELF is in hand and before
+    /// anything is recorded or sent for a claim (the watch-only preview included), on the bytes
+    /// the prove gets; and by the measure path before the guest is executed. A mismatch marks the
+    /// program in both, and the lifecycle's wait puts the job back.
+    #[test]
+    fn the_sp1_key_is_checked_before_the_execute_and_before_the_claim() {
+        let src = include_str!("run.rs");
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let gate = job
+            .find("match sp1_claim_gate(sp1_bind::known(elf_keccak).await, program_id) {")
+            .expect("the lifecycle asks for the key");
+        assert_eq!(job.matches("sp1_claim_gate(").count(), 1);
+        let fetched = job
+            .find("match preclaim_elf_action(&fetched")
+            .expect("the pre-claim ELF fetch");
+        assert!(fetched < gate, "the key is asked for of the bytes fetched");
+        for later in [
+            "if watch_only() {",
+            "j.record_claim_intent(job_id",
+            ".claim_job_idempotent(job_id",
+        ] {
+            let at = job.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(gate < at, "the key is checked before `{later}`");
+        }
+        let arms = &job[gate..job[gate..].find("\n    }\n").unwrap() + gate];
+        assert!(arms.contains("Sp1ClaimGate::Claim => elf_in_hand = Some(elf),"));
+        let not_the_program = &arms[arms.find("Sp1ClaimGate::NotTheProgram(vkey) => {").unwrap()..];
+        assert!(not_the_program.contains(
+            "mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);"
+        ));
+        let wait = &arms[arms.find("Sp1ClaimGate::Wait => {").unwrap()..];
+        assert!(wait.contains("requeue_open_job(state, requeue_job.clone()).await;"));
+        assert!(wait.contains("schedule_sp1_setup(program_id, submitter, elf_keccak, elf);"));
+        assert!(wait.contains("return Ok(());"));
+
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let bind = measure
+            .find("match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone(), asker, spent).await {")
+            .expect("the measure path asks for the key");
+        let execute = measure.find("pool.execute_cycles(").expect("the execute");
+        assert!(
+            bind < execute,
+            "no guest is executed before its ELF's key is known"
+        );
+        let arms = &measure[bind..execute];
+        let mismatch = &arms[arms.find("sp1_bind::Binding::Mismatch(vkey) => {").unwrap()..];
+        assert!(mismatch.contains(
+            "mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);\n                return;"
+        ));
+        let deferred = &arms[arms
+            .find("sp1_bind::Binding::Deferred(refusal) => {")
+            .unwrap()..];
+        assert!(deferred.contains("return;"));
+        assert!(!deferred.contains("mark_program_vkey_mismatch"));
+    }
+
+    /// risc0 bytes downloaded for a measurement that did not run are kept for the next attempt:
+    /// taken once, within a byte bound, read only by a fetch before a claim of bytes no hash
+    /// binds, and before any download.
+    #[test]
+    fn an_unverified_elf_is_kept_for_the_next_measurement_attempt() {
+        let id = |n: u8| B256::repeat_byte(n);
+        let elf = |len: usize, b: u8| Arc::new(vec![b; len]);
+        assert_eq!(take_stashed_elf(id(0xE1)), None);
+        stash_unverified_elf(id(0xE1), &elf(1_000, 7));
+        assert_eq!(take_stashed_elf(id(0xE1)), Some(vec![7u8; 1_000]));
+        assert_eq!(take_stashed_elf(id(0xE1)), None, "taken once");
+        // Too large an ELF is not kept, and neither is an empty one.
+        stash_unverified_elf(id(0xE2), &elf(ELF_STASH_BYTES + 1, 1));
+        stash_unverified_elf(id(0xE3), &Arc::new(Vec::new()));
+        assert_eq!(take_stashed_elf(id(0xE2)), None);
+        assert_eq!(take_stashed_elf(id(0xE3)), None);
+        // Four that fit two at a time: the newest stays, and two in all.
+        let third = ELF_STASH_BYTES / 3 + 1;
+        for n in 0xE4..=0xE7u8 {
+            stash_unverified_elf(id(n), &elf(third, n));
+        }
+        let kept: Vec<u8> = (0xE4..=0xE7u8)
+            .filter(|n| take_stashed_elf(id(*n)).is_some())
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept.contains(&0xE7), "{kept:?}");
+
+        let src = include_str!("run.rs");
+        let fetch = body(src, "\nasync fn fetch_elf(");
+        let hook = fetch
+            .find("if let Some(elf) = take_stashed_elf(program_id) {")
+            .expect("the fetch reads the kept bytes");
+        assert!(fetch[..hook].ends_with(
+            "if before_claim && integrity_hash.is_none() && !honor_registry_hash {\n        "
+        ));
+        let download = fetch
+            .find("download_elf_bounded(")
+            .expect("the bounded download");
+        assert!(hook < download, "read before anything is downloaded");
+        let measure = body(src, "\nasync fn measure_cycles(");
+        assert!(measure.contains("if capture_risc0_keccak && !elf_cached && not_run {"));
+    }
+
+    /// A prove worker's verdict that an ELF is not the job's program marks the program only when
+    /// a measure worker's derivation of the same bytes agrees. When that derives the job's own
+    /// program id the program is not marked and the attempt goes on as a failure of the worker;
+    /// with no derivation to be had the lock is released as before, and the program not marked.
+    #[test]
+    fn a_prove_workers_mismatch_marks_the_program_only_when_a_measure_worker_agrees() {
+        let (program, other) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+        use MeasureDerivation::{Id, Refused, Unavailable};
+        assert_eq!(
+            prove_mismatch_check(Id(program), program),
+            MismatchCheck::Contradicted
+        );
+        assert_eq!(
+            prove_mismatch_check(Id(other), program),
+            MismatchCheck::Confirmed
+        );
+        assert_eq!(
+            prove_mismatch_check(Refused, program),
+            MismatchCheck::Confirmed
+        );
+        assert_eq!(
+            prove_mismatch_check(Unavailable, program),
+            MismatchCheck::Unconfirmed
+        );
+
+        let src = include_str!("run.rs");
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let arm = job
+            .find("if worker_err.map(|w| w.is_program_mismatch()).unwrap_or(false) {")
+            .expect("the prove loop's mismatch arm");
+        let end = job[arm..]
+            .find("let died = e")
+            .expect("the health-failure handling follows")
+            + arm;
+        let arm = &job[arm..end];
+        // The mark, once, and only under a confirmed check of a measure worker's derivation.
+        assert_eq!(arm.matches("mark_program_vkey_mismatch(").count(), 1);
+        let check = arm
+            .find("measure_workers_program_id(backend, &elf)")
+            .expect("a measure worker is asked");
+        // Within a bound that leaves the release its time.
+        assert!(arm[..check].contains("mismatch_check_bound(lock_deadline)"));
+        let now = zkminer_chain::client::chain_now();
+        assert_eq!(mismatch_check_bound(0), MISMATCH_CHECK_BOUND);
+        assert_eq!(mismatch_check_bound(now + 100_000), MISMATCH_CHECK_BOUND);
+        assert_eq!(mismatch_check_bound(now), Duration::ZERO);
+        assert_eq!(
+            mismatch_check_bound(now + DEADLINE_RELEASE_MARGIN_SECS),
+            Duration::ZERO
+        );
+        assert!(
+            mismatch_check_bound(now + DEADLINE_RELEASE_MARGIN_SECS + 5) <= Duration::from_secs(5)
+        );
+        let confirmed = arm
+            .find("if check == MismatchCheck::Confirmed {")
+            .expect("only a confirmed mismatch marks");
+        let mark = arm.find("mark_program_vkey_mismatch(").unwrap();
+        assert!(check < confirmed && confirmed < mark);
+        // A contradicted one neither marks nor returns: it falls through to the handling of a
+        // worker failure.
+        let not_contradicted = arm
+            .find("if check != MismatchCheck::Contradicted {")
+            .expect("the contradicted case is set apart");
+        assert!(not_contradicted < confirmed);
+        let returns = arm.find("return Err(").expect("the others end the proving");
+        let fallthrough = arm.find("treated \\\n").unwrap_or(arm.len());
+        assert!(returns < fallthrough);
+        // An SP1 key is never derived on a held lock, and nothing is derived on a prove worker.
+        let derive = body(src, "\nasync fn measure_workers_program_id(");
+        assert!(derive.contains("sp1_bind::known(k)"));
+        assert!(!derive.contains("sp1_bind::bind("));
+        assert!(derive.contains("p.measure_worker_count(backend).is_some_and(|n| n > 0)"));
+    }
+
+    /// The candidate loop only asks for measurements: none starts inside it, where the price order
+    /// would hand out the workers. They start after it, shared out between the submitters that
+    /// asked; a held submitter or program asks for none. The measure path counts a measurement
+    /// that ran out of time against both, for a miner's own measurements only.
+    #[test]
+    fn measurements_start_after_the_candidate_loop_shared_between_submitters() {
+        let src = include_str!("run.rs");
+        let brain = body(src, "\nasync fn miner_brain(");
+        let held = brain
+            .find("measure_held = measure_share::holds().held(")
+            .expect("the holds are read");
+        let ask = brain
+            .find("measure_asks.push(ask);")
+            .expect("asks are collected");
+        assert!(held < ask);
+        assert!(brain[held..ask].contains("if measure_held.is_none() {"));
+        // An SP1 job whose program is not set up is listed, and asks for nothing in the loop:
+        // after it, the one whose turn it is does, and that is the only ask of a waiting job.
+        let standing = brain
+            .find("sp1_bind::standing(pid, job.info.caller)")
+            .expect("an SP1 job's standing is read");
+        assert!(held < standing && standing < ask);
+        let listed = brain
+            .find("sp1_line.push((waiting, ask));")
+            .expect("a waiting job is listed");
+        assert!(standing < listed && listed < ask);
+        assert!(brain[listed..ask].contains("} else if let Some(ask) = ask {"));
+        let turn = brain
+            .find("if let Some(turn) = sp1_bind::line_pass(&line) {")
+            .expect("the turn is given after the loop");
+        assert!(ask < turn);
+        assert_eq!(brain.matches("measure_asks.push(").count(), 1);
+        assert_eq!(brain.matches("measure_asks.extend(").count(), 1);
+        let share = brain
+            .find("measure_share::admit_known(")
+            .expect("the asks are shared out");
+        // By time used, and with the submitters this miner was paid by ahead beyond a share.
+        let call = &brain[share..share + 300];
+        assert!(call.contains("&|s| holds.used_secs(s, now),"), "{call}");
+        assert!(call.contains("&measure_share::was_paid,"), "{call}");
+        assert!(turn < share);
+        let start = brain
+            .find("measure_cycles(\n")
+            .expect("a measurement is started");
+        assert!(share < start, "only what the share-out admitted is started");
+        assert_eq!(brain.matches("measure_cycles(\n").count(), 1);
+        // What the row says while it is held.
+        assert!(brain.contains("measure_held.unwrap_or(\"waiting to be measured\")"));
+
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let counted = measure
+            .find("if ran_for_nothing && paces_claims {")
+            .expect("a timeout is counted");
+        assert!(measure[counted..counted + 600]
+            .contains("let (program_hold, submitter_hold) = if wall_clock_timeout {"));
+        assert!(measure[counted..counted + 900]
+            .contains("measure_share::holds().note_submitter_run(submitter, now),"));
+        // A timeout, a run to the cycle cap, and a failure after half the time limit.
+        assert!(measure[..counted].contains(
+            "let ran_for_nothing =\n                    wall_clock_timeout || clean_cap_trip || ran >= MEASURE_TIMEOUT / 2;"
+        ));
+    }
+
+    /// With journal-bound jobs turned off, a NONE job assigned to this prover is claimed only for
+    /// a submitter the operator listed: anyone can assign one. With them on (the default) it is
+    /// claimed for anyone, as before. The measure path and the lifecycle both ask, before the
+    /// guest is fetched and before anything is done for a claim.
+    #[test]
+    fn an_assigned_job_is_claimed_with_bound_jobs_off_only_from_a_listed_submitter() {
+        use alloy::primitives::Address;
+        let (listed, stranger) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        // The default: every submitter, whatever the list.
+        assert!(assigned_job_admitted(true, &[], stranger));
+        assert!(assigned_job_admitted(true, &[listed], stranger));
+        // Bound jobs off: nobody by default, and then only the listed.
+        assert!(!assigned_job_admitted(false, &[], stranger));
+        assert!(!assigned_job_admitted(false, &[], listed));
+        assert!(!assigned_job_admitted(false, &[listed], stranger));
+        assert!(assigned_job_admitted(false, &[listed], listed));
+
+        let src = include_str!("run.rs");
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let gate = job
+            .find("if !assigned_job_admitted(claim_predicate, &client.assigned_job_callers, submitter) {")
+            .expect("the lifecycle asks");
+        let arm = &job[gate..job[gate..].find("\n            }\n").unwrap() + gate];
+        assert!(arm.contains("mark_job_bound(job_id);"));
+        assert!(arm.contains("requeue_open_job(state, requeue_job.clone()).await;"));
+        assert!(arm.contains("return Ok(());"));
+        // In the NONE branch, after the job is known to be assigned to this prover.
+        let none = job
+            .find("if d.expectedJournalHash == alloy_primitives::B256::ZERO {")
+            .expect("the NONE branch");
+        assert!(none < gate);
+        assert!(job[none..gate].contains("if d.assignedProver != client.address {"));
+        for later in [
+            "match preclaim_elf_action(&fetched",
+            "if watch_only() {",
+            "j.record_claim_intent(job_id",
+            ".claim_job_idempotent(job_id",
+        ] {
+            let at = job.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(gate < at, "asked before `{later}`");
+        }
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let gate = measure
+            .find("if !assigned_job_admitted(")
+            .expect("the measure path asks");
+        let arm = &measure[gate..measure[gate..].find("\n            }\n").unwrap() + gate];
+        assert!(arm.contains("&client.assigned_job_callers,"));
+        assert!(arm.contains("mark_job_bound(job_id);\n                return;"));
+        for later in ["fetch_elf_before_claim(", "pool.execute_cycles("] {
+            let at = measure
+                .find(later)
+                .unwrap_or_else(|| panic!("{later} moved"));
+            assert!(gate < at, "asked before `{later}`");
+        }
+    }
+
+    /// A job with a zero programId is evicted before any measurement is looked up or started,
+    /// never executed by the measure path, and dropped by the lifecycle before anything it does
+    /// for a claim. A recovered lock is still driven.
+    #[test]
+    fn a_job_that_names_no_program_is_not_measured_or_claimed() {
+        assert!(names_no_program(B256::ZERO));
+        assert!(!names_no_program(B256::with_last_byte(1)));
+
+        let src = include_str!("run.rs");
+        let brain = body(src, "\nasync fn miner_brain(");
+        let evict = brain
+            .find("if names_no_program(job.info.program_id) {")
+            .expect("the candidate loop evicts it");
+        let arm = &brain[evict..brain[evict..].find("\n            }\n").unwrap() + evict];
+        assert!(arm.contains(".retain(|j| j.info.job_id != jid);\n                continue;"));
+        for later in ["match resolve_measured_at(", "measure_cycles("] {
+            let at = brain.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(evict < at, "evicted before `{later}`");
+        }
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let refuse = measure
+            .find("if names_no_program(program_id) {\n        mark_job_undecodable(job_id);\n        return;")
+            .expect("the measure path refuses it");
+        for later in [
+            "fetch_job_descriptor_checked(",
+            "fetch_elf_before_claim(",
+            "pool.execute_cycles(",
+        ] {
+            let at = measure
+                .find(later)
+                .unwrap_or_else(|| panic!("{later} moved"));
+            assert!(refuse < at, "refused before `{later}`");
+        }
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let drop = job
+            .find("if !is_recovery && names_no_program(program_id) {")
+            .expect("the lifecycle drops it");
+        let arm = &job[drop..job[drop..].find("\n    }\n").unwrap() + drop];
+        assert!(arm.contains("return Ok(());"));
+        for later in [
+            "fetch_job_descriptor_checked(",
+            "j.record_claim_intent(job_id",
+            ".claim_job_idempotent(job_id",
+        ] {
+            let at = job.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(drop < at, "dropped before `{later}`");
+        }
+    }
+
+    /// A descriptor that names another program than the job's event did is found before the
+    /// guest is fetched or executed and before anything is recorded or sent for a claim, and the
+    /// job is dropped there.
+    #[test]
+    fn a_descriptor_for_another_program_is_refused_before_the_claim() {
+        let d = zkminer_contracts::bindings::JobDescriptor {
+            programId: B256::repeat_byte(0xA1),
+            proofSystemId: zkminer_chain::auction::sp1_groth16_v1_id(),
+            callbackContract: alloy::primitives::Address::ZERO,
+            assignedProver: alloy::primitives::Address::ZERO,
+            tag: B256::ZERO,
+            inputData: alloy::primitives::Bytes::new(),
+            callbackExtraData: alloy::primitives::Bytes::new(),
+            extraVerifierData: alloy::primitives::Bytes::new(),
+            expectedJournalHash: B256::repeat_byte(0x22),
+            journalFields: B256::ZERO,
+        };
+        assert!(!descriptor_names_another_program(
+            &d,
+            B256::repeat_byte(0xA1)
+        ));
+        assert!(descriptor_names_another_program(
+            &d,
+            B256::repeat_byte(0xA2)
+        ));
+
+        let src = include_str!("run.rs");
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let check = job
+            .find("if descriptor_names_another_program(&d, program_id) {")
+            .expect("the lifecycle compares the two before its claim");
+        let arm = &job[check..job[check..].find("\n        }\n").unwrap() + check];
+        assert!(arm.contains("mark_job_undecodable(job_id);"));
+        assert!(arm.contains("return Ok(());"));
+        for later in [
+            "match preclaim_elf_action(&fetched",
+            "if watch_only() {",
+            "j.record_claim_intent(job_id",
+            ".claim_job_idempotent(job_id",
+        ] {
+            let at = job.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(check < at, "compared before `{later}`");
+        }
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let check = measure
+            .find("if descriptor_names_another_program(&descriptor, program_id) {")
+            .expect("the measure path compares the two");
+        let arm = &measure[check..measure[check..].find("\n    }\n").unwrap() + check];
+        assert!(arm.contains("mark_job_undecodable(job_id);\n        return;"));
+        for later in ["fetch_elf_before_claim(", "pool.execute_cycles("] {
+            let at = measure
+                .find(later)
+                .unwrap_or_else(|| panic!("{later} moved"));
+            assert!(check < at, "compared before `{later}`");
+        }
+    }
+
     /// `f`'s body in `src`, up to the next item at module or impl depth.
     fn body<'a>(src: &'a str, f: &str) -> &'a str {
         let after = src
@@ -22893,29 +30352,243 @@ mod tests {
         );
     }
 
-    /// A shortage the proof did not cause (`ShortageFromOutside`) is read through its marker: the
-    /// retry loop still sees the shortage, waits instead of spending the attempt, and does not hold
-    /// it against the submitter. Without the marker, a proof that died mid-run still costs one.
+    /// An SP1 job queues only for the cards with an SP1 row: on a rig whose second card has RISC
+    /// Zero rows only, one RISC Zero job running is enough to put the SP1 job behind it, where both
+    /// cards used to count and the SP1 job read "starts now", waited behind the RISC Zero job on
+    /// the one SP1 card, and was released at its cutoff.
     #[test]
-    fn a_shortage_from_outside_waits_and_blames_no_one() {
-        use zkminer_prover_protocol::types::{HostMemoryShortage, ShortageFromOutside};
-        let shortage = || HostMemoryShortage {
-            kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
-            attempted: true,
-            slot_key: "risc0:cuda:0".to_string(),
-            needed: 8 << 30,
-            reserved: 13 << 30,
-            available: 54 << 30,
+    fn an_sp1_job_queues_only_for_the_cards_that_prove_sp1() {
+        let rows = vec![
+            ("gpu0".to_string(), "risc0".to_string(), 5_000_000.0),
+            ("gpu0".to_string(), "sp1".to_string(), 13_000_000.0),
+            ("gpu1".to_string(), "risc0".to_string(), 1_000_000.0),
+            ("cpu".to_string(), "sp1".to_string(), 100_000.0),
+        ];
+        assert_eq!(queue_cards(&rows, "sp1"), vec!["gpu0"]);
+        assert_eq!(queue_cards(&rows, "risc0"), vec!["gpu0", "gpu1"]);
+        assert!(queue_cards(&rows, "openvm").is_empty());
+        let rates = |b: &str| match b {
+            "sp1" => vec![13_000_000.0],
+            "risc0" => vec![5_000_000.0, 1_000_000.0],
+            _ => Vec::new(),
         };
-        let outside = anyhow::Error::new(shortage()).context(ShortageFromOutside);
-        assert!(outside
-            .downcast_ref::<HostMemoryShortage>()
-            .is_some_and(|s| s.attempted));
-        assert!(outside.downcast_ref::<ShortageFromOutside>().is_some());
-        let own = anyhow::Error::new(shortage());
-        assert!(own.downcast_ref::<ShortageFromOutside>().is_none());
-        // The loop: an outside shortage waits as a refusal does, and is not a divergence.
-        // The code only, not this test's own strings.
+        let ahead = [(600_000_000u64, "risc0")];
+        let cards = queue_cards(&rows, "sp1").len();
+        assert_eq!(
+            expected_queue_wait_secs(&ahead, "sp1", cards, 2, rates, |_| 0.0),
+            120,
+            "the RISC Zero job ahead, at the one card's RISC Zero rate"
+        );
+        assert_eq!(
+            expected_queue_wait_secs(&ahead, "sp1", 2, 2, rates, |_| 0.0),
+            0,
+            "what counting both cards gave"
+        );
+    }
+
+    /// Every held lock re-reads the cards switched off in Settings at each attempt, SP1's too, and
+    /// with every card of its backend switched off waits (attempt refunded, no mark, released by the
+    /// budget) as a risc0 lock does, rather than burning its attempts in seconds and being released.
+    #[test]
+    fn a_held_lock_of_any_backend_rereads_the_switched_off_cards_and_waits_for_one() {
+        let src = include_str!("run.rs");
+        let flat: String = src.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+        let reread = "disabled_slots = operator_disabled_slots(state).await;\n\
+                      if !risc0_job\n\
+                      && zkminer_prover::engine::worker_pool()\n\
+                      .is_some_and(|p| p.every_slot_disabled(backend, &disabled_slots))\n\
+                      {";
+        let at = flat
+            .find(reread)
+            .expect("re-read for every backend, then the wait");
+        let wait: String = flat[at..].chars().take(2000).collect();
+        assert!(
+            wait.contains("waiting_for_card = true;"),
+            "no mark, paged as no card"
+        );
+        assert!(wait.contains("attempt = attempt.saturating_sub(1);"));
+        assert!(wait.contains("continue;"));
+        assert!(
+            !flat
+                .contains("if risc0_job {\ndisabled_slots = operator_disabled_slots(state).await;"),
+            "no longer risc0's alone"
+        );
+    }
+
+    /// A slot left out for another program's GPU memory is tried again after
+    /// `GPU_MEMORY_EXCLUSION`; one excluded for anything else stays out.
+    #[test]
+    fn a_card_left_out_for_another_programs_memory_is_tried_again_later() {
+        let t0 = std::time::Instant::now();
+        let mut excluded = vec!["sp1:cuda:0".to_string(), "sp1:cuda:1".to_string()];
+        let mut memory: HashMap<String, std::time::Instant> =
+            [("sp1:cuda:1".to_string(), t0)].into();
+        readmit_after_memory_exclusion(&mut excluded, &mut memory, t0 + Duration::from_secs(5));
+        assert_eq!(excluded.len(), 2, "not yet");
+        readmit_after_memory_exclusion(&mut excluded, &mut memory, t0 + GPU_MEMORY_EXCLUSION);
+        assert_eq!(excluded, ["sp1:cuda:0"], "the memory one only");
+        assert!(memory.is_empty());
+    }
+
+    /// Host memory another program holds is waited for as GPU memory is: while the window covers
+    /// the proof, then released as the host's; the 60 s spell only with no estimate or deadline.
+    /// A lock with 3,000 s left and a 600 s proof was released a minute after a game took the RAM.
+    #[test]
+    fn host_memory_another_program_holds_is_waited_for_while_the_window_allows() {
+        let s = Duration::from_secs;
+        assert_eq!(
+            host_memory_held_wait(s(61), Some(s(600)), Some(s(3000)), false),
+            GpuMemoryWait::Wait
+        );
+        assert_eq!(
+            host_memory_held_wait(s(2000), Some(s(600)), Some(s(620)), false),
+            GpuMemoryWait::ReleaseForTime
+        );
+        assert_eq!(
+            host_memory_held_wait(s(2000), Some(s(600)), Some(s(620)), true),
+            GpuMemoryWait::Wait,
+            "the job clock held: the window is not running out"
+        );
+        assert_eq!(
+            host_memory_held_wait(s(59), None, Some(s(3000)), false),
+            GpuMemoryWait::Wait
+        );
+        assert_eq!(
+            host_memory_held_wait(s(61), None, Some(s(3000)), false),
+            GpuMemoryWait::CapReached
+        );
+        assert_eq!(
+            host_memory_held_wait(s(61), Some(s(600)), None, false),
+            GpuMemoryWait::CapReached
+        );
+    }
+
+    /// The work ahead of a claim is charged at the deadline margin, as its own proof is: the card
+    /// that runs slow runs both slow. Two cards and one SP1 proof at a time: a 300 s SP1 job with a
+    /// 2000 s window behind a 1500 s one was claimed on 1500 + 1.5 x 300 = 1950 s, and missed once
+    /// the card ran more than 1.11x slow (1800 s of work).
+    #[test]
+    fn a_queued_claim_is_charged_the_work_ahead_at_the_margin() {
+        let rates = |_: &str| vec![13_000_000.0, 13_000_000.0];
+        let ahead = [(19_500_000_000u64, "sp1")]; // 1500 s at 13 Mc/s
+        let wait = expected_queue_wait_secs(&ahead, "sp1", 2, 1, rates, |_| 0.0);
+        assert_eq!(wait, 1500);
+        // The evaluator's test of the job's own proof (300 s) in what the wait leaves.
+        let fits = |window: u64| {
+            zkminer_strategy::timing::can_finish_at_throughput(13e6, 3_900_000_000, window, 1.5).0
+        };
+        assert!(fits(2000 - wait), "the old charge left 500 s for 450");
+        let charged = queue_wait_at_margin(wait, 1.5);
+        assert_eq!(charged, 2250);
+        assert!(!fits(2000u64.saturating_sub(charged)), "not claimed now");
+        // A window that holds 1.5x of all of it, 2250 + 450 s, is claimed.
+        assert!(fits(2701 - charged));
+        // Rounded up; never less than the wait; nothing for no wait; a margin that is no number
+        // (or past a u64) takes the whole window.
+        assert_eq!(queue_wait_at_margin(101, 1.5), 152);
+        assert_eq!(queue_wait_at_margin(100, 0.5), 100);
+        assert_eq!(queue_wait_at_margin(0, f64::NAN), 0);
+        assert_eq!(queue_wait_at_margin(100, f64::NAN), u64::MAX);
+        assert_eq!(queue_wait_at_margin(100, f64::INFINITY), u64::MAX);
+    }
+
+    /// The fixed part of each SP1 proof queued ahead on a card (set-up, the Groth16 wrap, a wait
+    /// for the host-wide wrap slot) is in what the queue model is told, as the risc0 execute
+    /// allowance is: three SP1 jobs of 30 s of STARK work each on one card, each claimed at the
+    /// shortest window the planner admits, all meet their deadlines when every proof takes
+    /// 30 s + 65 s. Told only the STARK seconds, the model admitted the third into a window it
+    /// missed at exact estimates.
+    #[test]
+    fn a_queued_sp1_job_is_charged_the_fixed_part_of_the_proofs_ahead() {
+        use zkminer_strategy::queue::{plan_admission, QueueModel};
+        let (rate, stark, fixed_real, margin) = (1e9, 30u64, 65u64, 1.5);
+        let devs = vec![("gpu0".to_string(), rate)];
+        let mut model = QueueModel::new();
+        let mut free_at = 0;
+        for i in 0..3u8 {
+            let slots = model.slots(&devs);
+            // The planner's window: the job's own 120 s allowance and the fulfil margin are already
+            // off it. The shortest whole-second one it is admitted with.
+            let (window, a) = (1..10_000)
+                .find_map(|w| {
+                    plan_admission(
+                        &slots,
+                        Duration::from_secs(1800),
+                        stark * 1_000_000_000,
+                        Duration::from_secs(w),
+                        margin,
+                        rate,
+                    )
+                    .ok()
+                    .map(|a| (w, a))
+                })
+                .expect("admitted");
+            let fixed = queued_fixed_secs(
+                zkminer_prover_protocol::BACKEND_SP1,
+                Some(50.0),
+                Some(50.0),
+                1,
+            );
+            model.commit(
+                [i; 32],
+                &a.device_id,
+                a.finishes_in + Duration::from_secs(fixed),
+            );
+            free_at += stark + fixed_real;
+            let deadline =
+                window + fixed_proving_allowance_secs(zkminer_prover_protocol::BACKEND_SP1);
+            assert!(
+                free_at <= deadline,
+                "job {i} ends at {free_at} s, its deadline is {deadline} s"
+            );
+        }
+        // Never less than the allowance its own window was cut by; more for each other SP1 proof
+        // that can wrap at the same time, at the longest wrap; nothing for risc0.
+        let sp1 = zkminer_prover_protocol::BACKEND_SP1;
+        assert_eq!(queued_fixed_secs(sp1, None, None, 4), 120);
+        assert_eq!(queued_fixed_secs(sp1, Some(50.0), Some(50.0), 2), 120);
+        assert_eq!(queued_fixed_secs(sp1, Some(60.0), Some(60.0), 2), 135);
+        assert_eq!(queued_fixed_secs(sp1, Some(30.0), Some(50.0), 4), 195);
+        assert_eq!(queued_fixed_secs(sp1, None, Some(50.0), 3), 165);
+        assert_eq!(queued_fixed_secs(sp1, Some(f64::NAN), Some(-1.0), 3), 120);
+        assert_eq!(
+            queued_fixed_secs(zkminer_prover_protocol::BACKEND_RISC0, Some(50.0), None, 4),
+            0
+        );
+    }
+
+    /// A proof that ran into a host-memory shortage counts its attempt, and the last one marks the
+    /// program and submitter as any failure after a clean measurement does: on Windows a worker
+    /// can take commit where the miner does not see it, so no reading of whose doing the shortage
+    /// was excuses one. Only a refusal before anything ran waits free, as before.
+    #[test]
+    fn a_shortage_a_proof_ran_into_counts_its_attempt() {
+        let soon = Duration::from_secs(10);
+        assert!(host_memory_wait_is_free(false, soon, false, false));
+        assert!(host_memory_wait_is_free(
+            false,
+            HOST_MEMORY_WAIT_LIMIT * 2,
+            true,
+            false
+        ));
+        assert!(host_memory_wait_is_free(
+            false,
+            HOST_MEMORY_WAIT_LIMIT * 2,
+            false,
+            true
+        ));
+        assert!(!host_memory_wait_is_free(
+            false,
+            HOST_MEMORY_WAIT_LIMIT,
+            false,
+            false
+        ));
+        for (waited, behind) in [(soon, false), (soon, true), (HOST_MEMORY_WAIT_LIMIT, true)] {
+            assert!(!host_memory_wait_is_free(true, waited, behind, false));
+            assert!(!host_memory_wait_is_free(true, waited, behind, true));
+        }
+        // The loop asks it, and marks the last attempted shortage. The code only, not this test's
+        // own strings.
         let src = include_str!("run.rs");
         let code = &src[..src
             .find(
@@ -22923,9 +30596,28 @@ mod tests {
 mod tests {",
             )
             .unwrap()];
-        assert!(code.contains("if (!shortage.attempted || outside)"));
-        assert!(code.contains("&& (waited < HOST_MEMORY_WAIT_LIMIT || behind_ours)"));
-        assert!(code.contains("if rode_measurement && shortage.attempted && !outside {"));
+        assert!(code.contains(concat!(
+            "if host_memory_wait_is_free(\n",
+            "                            shortage.attempted,\n",
+            "                            waited,\n",
+            "                            behind_ours || host_too_small,\n",
+            "                            hopeless_next == Some(GpuMemoryWait::Wait),\n",
+        )));
+        assert!(code.contains("if rode_measurement && shortage.attempted && !host_short_outside {"));
+        // The miner's reading that the host ran short around a job within its charge marks no one,
+        // at the last attempt or at the budget's end.
+        assert!(code.contains(
+            "if e.downcast_ref::<zkminer_prover_protocol::types::ShortageOutsideTheJob>()"
+        ));
+        // A lock no card of its backend can ever be admitted for here waits, free, for the host to
+        // change, never given up as hopeless, and a budget that runs out meanwhile marks nobody.
+        assert!(code.contains(
+            "let host_too_small =\n                            !shortage.attempted && pool.backend_never_held(backend).is_some();"
+        ));
+        assert!(code.contains(
+            "&& !host_too_small\n                            && !pool.fits_when_ours_finish("
+        ));
+        assert!(code.contains("&& !waiting_for_host\n                            && !host_short_outside\n                        {"));
     }
 
     /// The same property for the host-memory class, where a forgery buys the opposite prize:
@@ -23015,8 +30707,372 @@ async fn release_and_clean_with_nonce(",
                         journal_update(journal, |j| j.remove(job_id));"
         ));
         assert!(f[page..release].contains("cannot release; this miner slashes it itself once"));
-        assert!(f.contains("let slash_opens = view.slashOpensAt.to::<u64>();"));
+        // The caller's reserved nonce is given back before the slash is sent (held unsent below
+        // it, it would keep the slash from mining), and a stashed fulfil nonce is settled, not
+        // recycled, once the slash went through.
+        assert!(f[opens..slash].contains("if let Some(n) = pre_nonce.take() {"));
+        assert!(f[slash..page].contains("client.settle_abandoned_nonce(job_id).await;"));
+        assert!(!f[slash..page].contains("take_abandoned_nonce"));
         assert!(f.contains("let now = zkminer_chain::client::chain_now_floor();"));
+        // The deadline fields are a view's that shows the lock ours: a read that lagged behind our
+        // lock (pinned_ours) is replaced by one pinned at our lock block, and none is used when
+        // that read fails. The recorded deadline is never lowered by a read.
+        let fields = f
+            .find("let view = if pinned_ours {")
+            .expect("the pinned view");
+        assert!(not_ours < fields && fields < cutoff);
+        assert!(f[fields..cutoff]
+            .contains(".get_job_status_view_at(job_id, lock_block_of(journal, job_id))"));
+        assert!(f[fields..cutoff].contains("let lock_deadline = read_deadline.max(recorded);"));
+        assert!(f[fields..cutoff]
+            .contains("raise_recorded_deadline(client, journal, job_id, read_deadline).await;"));
+        assert!(!f[fields..].contains("effective_cutoff(&view)"));
+        assert!(f.contains(
+            "let slash_opens = view.as_ref().map_or(0, |v| v.slashOpensAt.to::<u64>());"
+        ));
+    }
+
+    /// The stop's wait for a claim still in flight ends on our lock, on the claim's task letting
+    /// go, or on its budget: never on one unpinned read naming another prover, which a replica
+    /// behind our claim gives (the release then raced the claim's own post-claim steps).
+    #[test]
+    fn a_claim_in_flight_is_not_judged_lost_on_one_lagging_read() {
+        let f = body(include_str!("run.rs"), "\nasync fn await_claim_settled(");
+        assert!(!f.contains("JOB_STATUS_OPEN"));
+        assert!(f.contains(
+            "if !in_flight() {\n            return ownership_now(client, job_id).await;"
+        ));
+        assert_eq!(
+            f.matches("return Some(false);").count(),
+            1,
+            "only a journal entry gone"
+        );
+    }
+
+    /// The fulfil loop's last wait never sleeps past the release point on an unreadable clock;
+    /// a stopped clock keeps the usual wait; a running one releases now.
+    #[test]
+    fn the_fulfil_tail_never_sleeps_past_the_release_point_on_an_unreadable_clock() {
+        let five = Duration::from_secs(5);
+        assert_eq!(fulfil_tail_wait(None, five), Some(five));
+        assert_eq!(fulfil_tail_wait(None, Duration::ZERO), None);
+        assert_eq!(
+            fulfil_tail_wait(None, Duration::from_secs(80)),
+            Some(FULFIL_RETRY_WAIT)
+        );
+        assert_eq!(fulfil_tail_wait(Some(true), five), Some(FULFIL_RETRY_WAIT));
+        assert_eq!(fulfil_tail_wait(Some(false), five), None);
+    }
+
+    /// A panic on the proving thread is raised again in the lifecycle (whose catch applies the
+    /// panic rule), and an attempt or a Keccak stage ended by the workers' shutdown hands its lock
+    /// back: the stop decides what becomes of it.
+    #[test]
+    fn a_prove_panic_and_a_closing_pool_hand_the_lock_back() {
+        let job = body(include_str!("run.rs"), "\nasync fn process_job_lifecycle(");
+        assert!(
+            job.contains("Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),")
+        );
+        assert!(!job.contains("prove task panicked"));
+        assert!(job.contains("return Err(stopped_by_closing(job_id, \"proving\"));"));
+        assert!(job.contains("stopped_by_closing(job_id, \"the Keccak STARK stage\")"));
+        let e = stopped_by_closing(B256::repeat_byte(1), "proving")
+            .context("the Keccak STARK stage of 0101");
+        assert!(e.downcast_ref::<HandBack>().is_some());
+    }
+
+    /// A panic on a blocking thread, raised again as the prove call now does, reaches the
+    /// lifecycle's panic rule: handed back the first time, not released.
+    #[tokio::test]
+    async fn a_panic_on_the_proving_thread_is_handed_back_by_the_panic_rule() {
+        let job = B256::repeat_byte(0x5a);
+        let caught = supervise::catch_panic(async {
+            match tokio::task::spawn_blocking(|| -> u8 { panic!("a defect on the proving thread") })
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
+        })
+        .await;
+        let (out, crash_loop) = supervise::lifecycle_outcome(job, caught, || true);
+        assert!(out.unwrap_err().downcast_ref::<HandBack>().is_some());
+        assert!(!crash_loop);
+        supervise::lifecycle_ended_well(job);
+    }
+
+    /// A held lock is never released on a "cannot be decoded" verdict about its descriptor: it is
+    /// judged from the endpoint's answers alone. Recovery keeps the lock (its room rule, earlier
+    /// in the pass, releases it in time), and the lifecycle hands it back.
+    #[test]
+    fn an_undecodable_answer_is_no_release_of_a_held_lock() {
+        let src = include_str!("run.rs");
+        let rec = body(src, "\nasync fn recover_claimed_jobs(");
+        let room = rec.find("let drive_floor =").expect("the room rule");
+        let fetch = rec
+            .find("fetch_job_descriptor_checked(client, jid, view.descriptorHash)")
+            .expect("the descriptor fetch");
+        assert!(room < fetch);
+        let after = &rec[fetch..];
+        let witness = after
+            .find("if witness::policy::is_witness_input(&descriptor.inputData)")
+            .expect("the step after the descriptor");
+        assert!(!after[..witness].contains("RecoveryAction::Release"));
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let rebuild = job
+            .find("\"descriptor reconstruction\"")
+            .expect("the lifecycle's rebuild");
+        // The check after it hands back too: the lifecycle calls it, and a mismatch is a HandBack.
+        let next = job[rebuild..]
+            .find("held_descriptor_check(&descriptor, view.descriptorHash)?;")
+            .expect("the hash check after the rebuild")
+            + rebuild;
+        assert!(!job[rebuild..next].contains("UndecodableDescriptor"));
+        assert!(!job.contains("descriptor hash mismatch: {e:#}\"))?;"));
+        let d = zkminer_contracts::bindings::JobDescriptor {
+            programId: B256::repeat_byte(0xA2),
+            proofSystemId: B256::ZERO,
+            callbackContract: alloy::primitives::Address::ZERO,
+            assignedProver: alloy::primitives::Address::ZERO,
+            tag: B256::ZERO,
+            inputData: alloy::primitives::Bytes::new(),
+            callbackExtraData: alloy::primitives::Bytes::new(),
+            extraVerifierData: alloy::primitives::Bytes::new(),
+            expectedJournalHash: B256::ZERO,
+            journalFields: B256::ZERO,
+        };
+        let e = held_descriptor_check(&d, B256::repeat_byte(0x5c)).expect_err("a mismatch");
+        assert!(e.downcast_ref::<HandBack>().is_some(), "{e:#}");
+        let right = zkminer_chain::descriptor::compute_descriptor_hash(&d);
+        assert!(held_descriptor_check(&d, right).is_ok());
+        assert!(job[rebuild..next]
+            .contains("Err(e) => return Err(HandBack(format!(\"{e:#}\")).into()),"));
+    }
+
+    /// A pause pressed during a fresh job's pre-claim fetches stops its claim: the last gate
+    /// before the breadcrumb reads it (recovered locks are still driven).
+    #[test]
+    fn a_pause_during_the_pre_claim_checks_stops_the_claim() {
+        let job = body(include_str!("run.rs"), "\nasync fn process_job_lifecycle(");
+        let gate = job
+            .find("if !is_recovery && state.read().await.paused {")
+            .expect("the pause gate");
+        let held = job
+            .rfind("if !is_recovery && claims_held_for(")
+            .expect("the last claim gate");
+        let intent = job
+            .find("// 1. Record claim intent")
+            .expect("the breadcrumb");
+        assert!(held < gate && gate < intent);
+        assert!(job[gate..intent].contains("requeue_open_job(state, requeue_job.clone()).await;"));
+    }
+
+    /// The look-ahead planner places a job only on a card the dispatcher may give it: with the
+    /// fast card past the horizon and the slow one not eligible (over the per-attempt cap), there
+    /// is no slot for it, so it is refused rather than claimed on the idle slow card's time.
+    #[test]
+    fn the_planner_places_a_job_only_where_the_dispatcher_may_send_it() {
+        let mut slots = vec![("F".to_string(), 5.0e6), ("S".to_string(), 1.0e6)];
+        narrow_to_eligible(&mut slots, &["F".to_string()]);
+        assert_eq!(slots, vec![("F".to_string(), 5.0e6)]);
+        let mut all = vec![("F".to_string(), 5.0e6), ("S".to_string(), 1.0e6)];
+        narrow_to_eligible(&mut all, &[]);
+        assert_eq!(all.len(), 2);
+        let brain = body(include_str!("run.rs"), "\nasync fn miner_brain(");
+        let narrowed = brain
+            .find("narrow_to_eligible(&mut device_throughputs, &snapshot.eligible_devices);")
+            .expect("the planner narrows to the eligible cards");
+        let plan = brain[narrowed..]
+            .find("zkminer_strategy::queue::plan_admission(")
+            .expect("before it plans");
+        assert!(plan > 0);
+    }
+
+    /// A malformed `prover.risc0_groth16_selector` ends a start only with no lock on record; with
+    /// locks it runs held-locks-only on the linked selector, paged.
+    #[test]
+    fn a_malformed_selector_does_not_leave_held_locks_undriven() {
+        let run = body(include_str!("run.rs"), "\npub async fn run(");
+        let at = run
+            .find("Some(s) => match parse_seal_selector(s) {")
+            .expect("the selector parse");
+        let arm = &run[at..at + 1500];
+        assert!(arm.contains("if !locks.any() {"));
+        assert!(arm.contains("hold_locks_only(HELD_SELECTOR);"));
+        // A bit of its own: the config re-read clears only HELD_CONFIG, never this hold.
+        assert!(!run.contains("fetch_and(!HELD_SELECTOR"));
+        assert_eq!(held_locks_only_reason(HELD_SELECTOR).0, "SELECTOR");
+        assert!(arm.contains("note_page(page);"));
+        assert!(!run.contains("is not a 4-byte hex selector\")\n        })?,"));
+    }
+
+    /// A task run by `spawn_restarting` that panics is started again; one that returns is not.
+    /// The stop watcher and the watch-only inspector run that way.
+    #[tokio::test]
+    async fn a_task_nothing_watches_is_started_again_after_a_panic() {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let r = runs.clone();
+        let starts = restarting(
+            "test",
+            move || {
+                let r = r.clone();
+                async move {
+                    if r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                        panic!("a defect in a task nothing watches");
+                    }
+                }
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(starts, 3);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let src = include_str!("run.rs");
+        assert!(body(src, "\nfn spawn_stop_watcher(").contains("spawn_restarting(\"stop watcher\""));
+        assert!(src.contains("spawn_restarting(\"watch-only inspector\""));
+        assert!(!src.contains(&["tokio::spawn(", "watch_inspector("].concat()));
+    }
+
+    /// A lock the journal lost, found by the scan, is not dropped on one unpinned read naming
+    /// another prover: a read pinned at the scan's cursor decides, in the batch arm and the
+    /// per-job arm alike.
+    #[test]
+    fn a_lock_found_by_the_scan_is_not_dropped_on_one_lagging_read() {
+        let rec = body(include_str!("run.rs"), "\nasync fn recover_claimed_jobs(");
+        let pinned = rec
+            .find("let mut scan_pinned_ours")
+            .expect("the pinned reads");
+        let retain = rec
+            .find("job_ids.retain(|jid| match views_map.get(jid) {")
+            .unwrap();
+        assert!(pinned < retain);
+        let keep = rec
+            .find("Some(v) if v.prover != client.address && scan_pinned_ours.contains(jid) => {")
+            .expect("the keep arm");
+        let drop = rec[retain..]
+            .find("// Present but settled / held by another prover")
+            .unwrap()
+            + retain;
+        assert!(retain < keep && keep < drop);
+        assert!(rec.contains("Some(cursor) => pinned_ours_at(client, jid, cursor).await,"));
+    }
+
+    /// A journal change that changes nothing is not saved; one that does is.
+    #[test]
+    fn an_entry_update_that_changes_nothing_is_not_saved() {
+        let jid = B256::repeat_byte(0x31);
+        let journal: SharedJournal = Arc::new(Mutex::new(JobJournal::default()));
+        journal
+            .lock()
+            .unwrap()
+            .mark_claimed(jid, None, 2_000_000_000);
+        let raise = |to: u64| {
+            move |j: &mut JobJournal| {
+                if let Some(e) = j.entries.get_mut(&jid) {
+                    e.lock_deadline = e.lock_deadline.max(to);
+                }
+                j.note_lock_seen(jid, None, 0);
+            }
+        };
+        let saves = std::cell::Cell::new(0);
+        // The first note of the reopen count changes the entry; the same note again does not.
+        update_entry_then(&journal, jid, raise(1_000), |_| saves.set(saves.get() + 1));
+        assert_eq!(saves.get(), 1);
+        update_entry_then(&journal, jid, raise(1_000), |_| saves.set(saves.get() + 1));
+        assert_eq!(saves.get(), 1, "nothing changed: no save");
+        update_entry_then(&journal, jid, raise(2_000_000_100), |_| {
+            saves.set(saves.get() + 1)
+        });
+        assert_eq!(saves.get(), 2);
+        assert_eq!(
+            journal.lock().unwrap().entries[&jid].lock_deadline,
+            2_000_000_100
+        );
+    }
+
+    /// A keep-locks stop judges a lock whose deadline this run raised on its deadline from before
+    /// the raise (a raise rests on one read): released when that one is inside the horizon, even
+    /// if the raised one is not, or is past. Others as before.
+    #[test]
+    fn a_raised_deadline_does_not_keep_a_lock_in_a_keep_locks_stop() {
+        let mut j = JobJournal::default();
+        let jid = B256::repeat_byte(0x61);
+        j.mark_claimed(jid, None, 5_000);
+        let e = j.entries[&jid].clone();
+        let (past, horizon) = (1_000, 2_000);
+        // Recorded 5,000 (beyond the horizon): kept, unless it was raised from inside it.
+        assert!(!keep_is_too_close(&e, None, false, past, horizon));
+        assert!(keep_is_too_close(&e, Some(1_500), false, past, horizon));
+        assert!(!keep_is_too_close(&e, Some(3_000), false, past, horizon));
+        // A stashed fulfil nonce is always released.
+        assert!(keep_is_too_close(&e, None, true, past, horizon));
+        // Every write that raises a known deadline goes through the pinned raise.
+        let src = include_str!("run.rs");
+        let raise = body(src, "\nasync fn raise_recorded_deadline(");
+        assert!(raise.contains("pinned_cutoff(client, journal, job_id).await"));
+        // The raise itself, the save-on-change test's closure, and this needle.
+        assert_eq!(
+            src.matches("e.lock_deadline = e.lock_deadline.max(")
+                .count(),
+            3
+        );
+        let keep = body(src, "\nfn keep_too_close(");
+        assert!(keep.contains("raised_from(id)"));
+    }
+
+    /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
+    /// quiet for ten minutes, and each repeats at most every ten minutes.
+    #[test]
+    fn each_storage_page_has_its_own_limit() {
+        let t0 = std::time::Instant::now();
+        let mut paged = Vec::new();
+        assert!(storage_page_due(&mut paged, "DISK-LOW", t0));
+        assert!(storage_page_due(&mut paged, "JOURNAL-UNWRITABLE", t0));
+        let later = t0 + Duration::from_secs(60);
+        assert!(!storage_page_due(&mut paged, "DISK-LOW", later));
+        assert!(!storage_page_due(&mut paged, "JOURNAL-UNWRITABLE", later));
+        let much_later = t0 + Duration::from_secs(601);
+        assert!(storage_page_due(
+            &mut paged,
+            "JOURNAL-UNWRITABLE",
+            much_later
+        ));
+        assert!(!storage_page_due(
+            &mut paged,
+            "JOURNAL-UNWRITABLE",
+            much_later
+        ));
+        assert!(storage_page_due(&mut paged, "DISK-LOW", much_later));
+    }
+
+    /// A release's reads go out in the held-lock lane: nothing calls the release's body but
+    /// `release_held_lock`, which puts them there (a spawned release called it directly, and its
+    /// reads went out in the lowest lane, behind everything else, during a stop). The stop's live
+    /// releases name their cutoff as their urgency, so the nearest lock's reads and send go first.
+    #[test]
+    fn every_release_goes_out_in_the_held_lock_lane() {
+        let src = include_str!("run.rs");
+        let refused = include_str!("run/refused.rs");
+        let calls = |text: &str| text.matches("release_and_clean_with_nonce(").count();
+        // The definition, the call in `release_held_lock`, the two tests' needles above and this
+        // test's own.
+        assert_eq!(
+            calls(src),
+            5,
+            "a new direct call: route it through release_held_lock"
+        );
+        assert_eq!(calls(refused), 0);
+        assert!(refused.contains("release_held_lock(&c, &st, &jr, jid, pre_nonce).await;"));
+        let wrapper = body(src, "\nasync fn release_held_lock(");
+        assert!(wrapper.contains("Lane::HeldLock"));
+        let run = body(src, "\npub async fn run(");
+        assert!(run.contains(
+            "with_urgency(\n                        release_urgency(deadline),\n                        \
+             release_held_lock(&c, &st, &jr, jid, pre_nonce),"
+        ));
+        assert_eq!(release_urgency(0), zkminer_chain::rpc_meter::NO_URGENCY - 1);
+        assert_eq!(release_urgency(1_800_000_000), 1_800_000_000);
     }
 
     /// Every path of a release that drops the job's row also drops its notes. The "releasing the
@@ -23766,6 +31822,36 @@ mod r2_sizing_tests {
         assert_eq!(est(0, None), FALLBACK_ESTIMATED_CYCLES);
     }
 
+    /// A measurement whose worker died while the host was out of memory (the dispatcher's
+    /// `HostMemoryShortage { attempted }`) is struck, and three such set its input aside for the
+    /// timeout's while (`insert_unmeasurable`), never for good; a refusal before anything ran is
+    /// not struck at all.
+    #[test]
+    fn a_measurement_the_host_ran_short_under_is_struck_with_a_verdict_that_ends() {
+        let src = include_str!("run.rs");
+        let measure = src
+            .split_once("\nasync fn measure_cycles(")
+            .expect("measure_cycles moved; move this test with it")
+            .1;
+        let measure = &measure[..measure.find("\nasync fn ").unwrap_or(measure.len())];
+        let arm = measure
+            .find("if shortage.attempted {")
+            .expect("a shortage a measurement ran into has an arm");
+        let arm = &measure[arm..];
+        let arm = &arm[..arm.find("continue;").expect("and ends there")];
+        assert!(arm.contains("bump_measure_strikes("));
+        assert!(
+            arm.contains("insert_unmeasurable(measured, backend, po2, program_id, input_hash);")
+        );
+        assert!(!arm.contains("UNMEASURABLE_CYCLES"));
+        // The refusal's transient handling comes after the arm, so only a refusal reaches it.
+        let at = measure.find("if shortage.attempted {").unwrap();
+        let starved = measure
+            .find(".refused(backend, std::time::Instant::now());")
+            .unwrap();
+        assert!(at < starved);
+    }
+
     #[test]
     fn wall_clock_timeout_strikes_bound_before_permanent_blacklist() {
         // A wall-clock measure-timeout must NOT permanently blacklist on the first one:
@@ -24244,6 +32330,352 @@ mod r2_sizing_tests {
         assert_eq!(k, None);
     }
 
+    /// The brain never waits for a Keccak unit busy with a Rewrap (its lock held up to 600 s): the
+    /// check returns at its short wait, a second check while one runs returns at once, and the
+    /// answer still lands when the unit lets go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // The guard held across the awaits is the busy unit this test stands for.
+    #[allow(clippy::await_holding_lock)]
+    async fn the_keccak_unit_check_never_holds_the_brain_behind_a_busy_unit() {
+        static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let unit = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let held = unit.lock().unwrap();
+        let u = unit.clone();
+        let t = std::time::Instant::now();
+        PQ_UNIT_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+        run_unit_check(
+            &RUNNING,
+            move || {
+                let _g = u.lock().unwrap();
+                Ok(())
+            },
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+        let t = std::time::Instant::now();
+        run_unit_check(&RUNNING, || Ok(()), Duration::from_secs(10)).await;
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "one at a time: no queueing"
+        );
+        drop(held);
+        for _ in 0..100 {
+            if !RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(PQ_UNIT_READY.load(std::sync::atomic::Ordering::SeqCst));
+        let src = include_str!("run.rs");
+        let f = &src[src.find("\nasync fn check_pq_unit()").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(
+            f.contains("run_unit_check(") && !f.contains("ensure_ready(expected))\n        .await")
+        );
+    }
+
+    /// A start with locks kept from the last run benchmarks after their proofs, not beside them:
+    /// the wait covers every entry not yet at its fulfil, resolves when they are, and is passed to
+    /// the start-up benchmark before the brain starts.
+    #[tokio::test]
+    async fn the_start_up_benchmark_waits_for_the_kept_locks_proofs() {
+        use crate::journal::{JobJournal, JournalEntry, JournalState};
+        let mut j = JobJournal::default();
+        assert!(held_locks_proven(&Arc::new(Mutex::new(j.clone()))).is_none());
+        for (n, st) in [(1u8, JournalState::Proving), (2, JournalState::Fulfilling)] {
+            j.entries.insert(
+                B256::repeat_byte(n),
+                JournalEntry {
+                    job_id: B256::repeat_byte(n),
+                    state: st,
+                    ..JournalEntry::default()
+                },
+            );
+        }
+        assert_eq!(
+            proofs_ahead(&j),
+            [B256::repeat_byte(1)].into_iter().collect()
+        );
+        let shared: SharedJournal = Arc::new(Mutex::new(j));
+        // Before the first recovery pass nothing resolves it: the lifecycles are not spawned yet.
+        let wait = held_locks_proven(&shared).expect("a lock to prove");
+        assert!(
+            tokio::time::timeout(HELD_PROVEN_POLL * 2, wait)
+                .await
+                .is_err(),
+            "waits for the first recovery pass"
+        );
+        RECOVERY_PASSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        // After it, a kept lock with no live lifecycle (nothing proves it) holds nothing back.
+        let wait = held_locks_proven(&shared).expect("a lock to prove");
+        tokio::time::timeout(HELD_PROVEN_POLL * 3, held_locks_proven(&shared).unwrap())
+            .await
+            .expect("no proof in flight");
+        shared
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(&B256::repeat_byte(1))
+            .unwrap()
+            .state = JournalState::Fulfilling;
+        tokio::time::timeout(HELD_PROVEN_POLL * 3, wait)
+            .await
+            .expect("resolves once the proof is done");
+        let src = include_str!("run.rs");
+        let bench = src
+            .find("start_benchmark_if_incomplete(&state, !headless, held_locks_proven(&journal))")
+            .unwrap();
+        let journal = src
+            .find("let journal: SharedJournal = Arc::new(Mutex::new(loaded_journal));")
+            .unwrap();
+        let brain = src
+            .find("    let brain_handle = tokio::spawn(async move {")
+            .unwrap();
+        assert!(
+            journal < bench && bench < brain,
+            "journal, then benchmark, then the brain"
+        );
+    }
+
+    /// A proof attempt's `abort_at` is held to the chain's clock too: the same budget from the
+    /// chain time at its start, handed to the dispatcher's watchdog through its scope on the prove
+    /// thread, and the watch ends with the attempt.
+    #[tokio::test]
+    async fn a_proof_attempt_is_cut_at_its_release_point_on_the_chains_clock() {
+        assert_eq!(
+            release_point_on_chain(1_000, Duration::from_secs(600)),
+            1_600
+        );
+        assert_eq!(
+            release_point_on_chain(u64::MAX, Duration::from_secs(1)),
+            u64::MAX
+        );
+        let none = ReleasePointWatch::start(None, B256::ZERO);
+        assert!(none.task.is_none());
+        let watch = ReleasePointWatch::start(
+            Some(std::time::Instant::now() + Duration::from_secs(3600)),
+            B256::ZERO,
+        );
+        assert!(!watch.passed.load(std::sync::atomic::Ordering::SeqCst));
+        drop(watch);
+        let src = include_str!("run.rs");
+        let at = src
+            .find("let release_point = ReleasePointWatch::start(abort_at, job_id);")
+            .unwrap();
+        let scope = src
+            .find("zkminer_prover::dispatcher::ReleasePointScope::enter(passed_for_prove);")
+            .unwrap();
+        let ends = src.find("            drop(release_point);").unwrap();
+        assert!(at < scope && scope < ends);
+    }
+
+    /// A lock of this key that the journal does not record is taken up only as a lock the journal
+    /// lost: never one claimed while this run ran (it wrote an entry before each claim it sent),
+    /// nor while another miner was seen on the key, nor from a copy of the home; `--adopt` and this
+    /// run's own claims always are. Both places recovery takes one up ask, and a refusal is paged.
+    #[test]
+    fn recovery_takes_up_no_lock_of_another_miner_on_the_key() {
+        let r = unrecorded_lock_refusal;
+        assert_eq!(
+            r(false, false, false, false, false),
+            None,
+            "a restore, a cleared journal"
+        );
+        assert!(
+            r(true, false, false, false, false).is_some(),
+            "claimed while we ran"
+        );
+        assert!(
+            r(false, false, false, true, false).is_some(),
+            "a second miner seen"
+        );
+        assert!(
+            r(false, false, true, false, false).is_some(),
+            "a copy of the home"
+        );
+        assert_eq!(r(true, true, true, true, false), None, "our own claim");
+        assert_eq!(r(false, false, true, true, true), None, "--adopt");
+        assert!(
+            r(true, false, false, false, true).is_some(),
+            "--adopt never takes up a claim made while this run ran"
+        );
+        let src = include_str!("run.rs");
+        // A copy of the home: its entries are set aside at the start (neither driven nor released,
+        // nothing claimed) and taken back only once the window is read with nothing refused.
+        assert!(src.contains("let aside = loaded_journal.set_aside_for_copy();"));
+        assert!(src.contains("slash_latch::set_copy_hold(true);"));
+        assert!(src.contains("after_recovery_pass(&journal, recovery_scan.as_ref());"));
+        let f = &src[src.find("\nfn after_recovery_pass(").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(
+            f.contains("RecoveryScan::window_read") && f.contains("crate::journal::adopt_done();")
+        );
+        let src = include_str!("run.rs");
+        let rec = &src[src.find("\nasync fn recover_claimed_jobs(").unwrap()..];
+        let rec = &rec[..rec.find("\n}\n").unwrap()];
+        assert_eq!(
+            rec.matches("if let Some(why) = unrecorded_lock_refusal(")
+                .count(),
+            2
+        );
+        assert_eq!(rec.matches("refuse_unrecorded_lock(").count(), 2);
+        assert_eq!(rec.matches("j.mark_claimed(").count(), 2, "no other way in");
+    }
+
+    /// Every reap of finished tasks reads the witness locks' `held` messages first: a `done` reaped
+    /// before its `held` left the lock in `in_flight` for the process's life.
+    #[test]
+    fn every_reap_of_finished_tasks_reads_the_witness_held_messages_first() {
+        let src = include_str!("run.rs");
+        let brain = &src[src.find("\nasync fn miner_brain(").unwrap()..];
+        let brain = &brain[..brain.find("\n}\n").unwrap()];
+        let reaps: Vec<usize> = brain
+            .match_indices("while let Ok(jid) = done_rx.try_recv() {")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(reaps.len(), 3);
+        for at in reaps {
+            let before = &brain[..at];
+            let held = before
+                .rfind("take_witness_held!();")
+                .expect("a drain before the reap");
+            assert!(
+                !before[held..].contains("recover_claimed_jobs("),
+                "nothing awaited between the drain and the reap"
+            );
+        }
+    }
+
+    /// The Settings proving cap is read at the top of every pass, before recovery and before any
+    /// early end of the pass (paused, nothing open, held-locks-only), so a re-drive takes a raised
+    /// cap; jobs set aside under a lower cap are looked at again once the gate runs.
+    #[test]
+    fn the_settings_proving_cap_reaches_recovery_and_paused_passes() {
+        let src = include_str!("run.rs");
+        let brain = &src[src.find("\nasync fn miner_brain(").unwrap()..];
+        let brain = &brain[..brain.find("\n}\n").unwrap()];
+        let read = brain
+            .find("        proving_timeout = Duration::from_secs(")
+            .unwrap();
+        assert_eq!(
+            brain
+                .matches("        proving_timeout = Duration::from_secs(")
+                .count(),
+            1
+        );
+        let recovery = brain.find("let pass = recover_claimed_jobs(").unwrap();
+        let tick = brain
+            .find("last_pass = std::time::Instant::now();")
+            .unwrap();
+        assert!(tick < read && read < recovery);
+        assert!(brain.contains(
+            "let previous_timeout = std::mem::replace(&mut timeout_seen_by_gate, proving_timeout);"
+        ));
+    }
+
+    /// Every backend's lifecycle re-reads the switched-off cards each attempt, and an SP1 (or other
+    /// non-risc0) lock whose cards are all switched off waits, refunding the attempt, as a risc0 one
+    /// does: it does not burn its attempts in seconds and mark its submitter.
+    #[test]
+    fn a_lock_whose_cards_are_all_switched_off_waits_whatever_its_backend() {
+        let src = include_str!("run.rs");
+        let at = src
+            .find("            disabled_slots = operator_disabled_slots(state).await;\n            if !risc0_job\n                && zkminer_prover::engine::worker_pool()\n                    .is_some_and(|p| p.every_slot_disabled(backend, &disabled_slots))")
+            .expect("re-read every attempt, for every backend");
+        let arm = &src[at..];
+        let arm = &arm[..arm.find("let job_sizes").unwrap()];
+        assert!(
+            arm.contains("waiting_for_card = false;"),
+            "and not after a card is back"
+        );
+        assert!(arm.contains("waiting_for_card = true;"));
+        assert!(arm.contains("attempt = attempt.saturating_sub(1);"));
+        assert!(arm.contains("continue;"));
+    }
+
+    /// A held Keccak STARK lock whose route this process has not verified (a failed read at the
+    /// start, the opt-out) has it read for itself after its proof: a refusal releases as before, a
+    /// read that keeps failing hands the lock back; it is never released for "not verified here".
+    #[test]
+    fn a_held_keccak_lock_is_not_released_for_a_route_this_process_did_not_verify() {
+        let src = include_str!("run.rs");
+        assert!(src.contains("let route = match held_lock_keccak_route(client, ps).await {"));
+        let f = &src[src.find("\nasync fn held_lock_keccak_route(").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(
+            !f.contains("keccak_stark_disabled()"),
+            "the opt-out stops new claims only"
+        );
+        assert!(f.contains("ProofSystemRefused"));
+    }
+
+    /// A measurement's in-flight marker goes when its task ends, a panic included.
+    #[test]
+    fn a_measurement_that_panics_leaves_no_in_flight_marker() {
+        let map: MeasuringJobs = Default::default();
+        let dh = B256::repeat_byte(0x6d);
+        map.lock().unwrap().insert(dh, Default::default());
+        let m2 = map.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _marker = MeasuringMark { map: m2, dh };
+            panic!("a measurement that panics");
+        }));
+        assert!(r.is_err());
+        assert!(!map.lock().unwrap().contains_key(&dh));
+    }
+
+    /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash
+    /// latch's record): a restart no longer clears them. "Proven" does not come back.
+    #[test]
+    fn the_breakers_marks_and_hold_survive_a_restart() {
+        let now = std::time::Instant::now();
+        let now_unix = 1_700_000_000;
+        let mut st = DivergenceState::default();
+        let a = alloy::primitives::Address::repeat_byte(0xa1);
+        let p = |n: u8| B256::repeat_byte(n);
+        st.submitters
+            .insert(a, (3, now + Duration::from_secs(4 * 3600)));
+        st.submitters.insert(
+            alloy::primitives::Address::repeat_byte(0xa2),
+            (1, now.checked_sub(Duration::from_secs(1)).unwrap_or(now)),
+        );
+        st.programs
+            .insert((p(1), "sp1"), (1, now + Duration::from_secs(3600)));
+        for n in 1..=3 {
+            st.recent.push_back((now, p(n)));
+        }
+        st.failers.entry((p(1), "sp1")).or_default().push((now, a));
+        st.proven.insert((p(9), "risc0"));
+        let rec = divergence_record(&st, now, now_unix);
+        assert_eq!(rec.submitters.len(), 1, "an expired mark is not kept");
+        assert_eq!(rec.submitters[0].until, now_unix + 4 * 3600);
+        // Read back after a restart a few seconds later.
+        let later = now + Duration::from_secs(5);
+        let mut back = divergence_from_record(&rec, later, now_unix + 5);
+        assert_eq!(back.submitters[&a].0, 3);
+        assert!(back.programs.contains_key(&(p(1), "sp1")));
+        assert_eq!(back.failers[&(p(1), "sp1")].len(), 1);
+        assert_eq!(
+            back.distinct_recent(),
+            3,
+            "the hold holds across the restart"
+        );
+        assert!(back.proven.is_empty());
+        // A mark stamped far ahead (the clock was wrong) holds at most the longest mark.
+        let mut far = rec.clone();
+        far.submitters[0].until = now_unix + 365 * 24 * 3600;
+        let back = divergence_from_record(&far, later, now_unix + 5);
+        assert!(back.submitters[&a].1 <= later + DIVERGENCE_MARK_MAX);
+        // Every failure persists the state.
+        let src = include_str!("run.rs");
+        let f = &src[src.find("\nfn note_post_claim_divergence_for(").unwrap()..];
+        assert!(f[..f.find("\n}\n").unwrap()].contains("slash_latch::save_breaker(record);"));
+        assert!(src.contains("slash_latch::init(client.chain_id, client.address, !watch_only());\n    restore_divergence();"));
+    }
+
     #[test]
     fn post_claim_failures_mark_with_a_ttl_and_the_global_hold_spares_proven_programs() {
         let addr = alloy::primitives::Address::repeat_byte;
@@ -24473,6 +32905,139 @@ mod r2_sizing_tests {
         open.push(honest.clone());
         retain_top_by_key(&mut open, 1, open_rank);
         assert_eq!(open[0].info.job_id, honest.info.job_id);
+    }
+
+    /// Jobs that cannot be measured (their program has no ELF source) rank last in the Open set,
+    /// whatever their price: 4,096 of them from eight addresses, priced above an honest job, kept it
+    /// out of the set, at every ingest. Nor do decoys that each name another program not tried yet
+    /// push out a job of a program whose ELF this miner has fetched. No program's jobs hold more
+    /// than their share, and a job that cannot be measured for six hours is dropped.
+    #[test]
+    fn jobs_that_cannot_be_measured_never_keep_a_measurable_one_out_of_the_open_set() {
+        let id = |n: u32| {
+            B256::from(alloy::primitives::U256::from(
+                0x00A5_0000_0000u64 + n as u64,
+            ))
+        };
+        let job = |n: u32, caller: u32, program: B256, price: u128| TrackedJob {
+            info: zkminer_chain::jobs::JobInfo {
+                job_id: id(n),
+                caller: alloy::primitives::Address::left_padding_from(&caller.to_be_bytes()),
+                program_id: program,
+                ..Default::default()
+            },
+            status: zkminer_tui::state::MinerJobStatus::Open,
+            current_price: price,
+            gpu_bus_id: None,
+            prover_backend: String::new(),
+            estimated_cycles: 0,
+        };
+        let full = MAX_OPEN_JOBS as u32;
+        // Eight unregistered programs, 512 jobs each from eight addresses, at price 2.
+        let unregistered = |n: u32| keccak256(format!("w5-unregistered-{}", n % 8));
+        for n in 0..8 {
+            note_program_lists_no_source(unregistered(n));
+        }
+        // A program whose source is only backing off (a storage outage) keeps its jobs' rank, and
+        // they do not age out: the outage heals when the source answers.
+        let backing_off = keccak256(b"w5-backing-off");
+        mark_program_no_elf_source_for(backing_off, Duration::from_secs(4 * 3600));
+        let outage = job(full + 10, 9_990, backing_off, 7);
+        assert_eq!(open_rank(&outage), 7);
+        assert!(!open_unmeasurable(&outage));
+        // The registry read again lists no source; then a fetch succeeds: it can be measured.
+        note_program_lists_no_source(backing_off);
+        assert!(open_unmeasurable(&outage));
+        note_registry_fetch_ok(backing_off);
+        assert!(!open_unmeasurable(&outage));
+        let honest = job(full, 9_999, keccak256(b"w5-honest"), 1);
+        let decoys: Vec<TrackedJob> = (0..full)
+            .map(|n| job(n, n % 8, unregistered(n), 2))
+            .collect();
+        let mut open = decoys.clone();
+        cap_open_set(&mut open);
+        assert_eq!(open.len(), MAX_OPEN_JOBS);
+        open.push(honest.clone());
+        cap_open_set(&mut open);
+        assert!(
+            open.iter().any(|j| j.info.job_id == honest.info.job_id),
+            "the measurable job stays"
+        );
+        assert_eq!(open.len(), MAX_OPEN_JOBS, "a decoy went instead");
+        // As it was (by price alone): the honest job was the one dropped.
+        let mut by_price = decoys.clone();
+        by_price.push(honest.clone());
+        retain_top_by_key(&mut by_price, MAX_OPEN_JOBS, |j| j.current_price);
+        assert!(!by_price.iter().any(|j| j.info.job_id == honest.info.job_id));
+
+        // Each decoy names another program, none tried yet: a job of a program whose ELF was
+        // fetched goes first among jobs of its price, and only among them.
+        let fetched = keccak256(b"w5-fetched");
+        note_registry_fetch_ok(fetched);
+        let untried: Vec<TrackedJob> = (0..full)
+            .map(|n| job(n, n % 8, keccak256(format!("w5-untried-{n}")), 2))
+            .collect();
+        let mut open = untried.clone();
+        let known = job(full + 1, 9_998, fetched, 2);
+        open.push(known.clone());
+        cap_open_set(&mut open);
+        assert!(open.iter().any(|j| j.info.job_id == known.info.job_id));
+        let mut open = untried;
+        open.push(job(full + 2, 9_997, fetched, 1));
+        cap_open_set(&mut open);
+        assert!(
+            !open.iter().any(|j| j.info.job_id == id(full + 2)),
+            "price decides"
+        );
+        // So the cheapest jobs of programs already fetched, 512 from each of eight addresses, no
+        // longer push out a new program's job priced above them.
+        let fetched_n = |n: u32| keccak256(format!("w5-fetched-{}", n % 8));
+        for n in 0..8 {
+            note_registry_fetch_ok(fetched_n(n));
+        }
+        let mut open: Vec<TrackedJob> = (0..full).map(|n| job(n, n % 8, fetched_n(n), 1)).collect();
+        let new_program = job(full + 3, 9_996, keccak256(b"w5-new-program"), 20);
+        open.push(new_program.clone());
+        cap_open_set(&mut open);
+        assert!(open
+            .iter()
+            .any(|j| j.info.job_id == new_program.info.job_id));
+
+        // A busy program's jobs from many addresses all stay; one address's jobs of it are held to
+        // their share, and do not push out another's.
+        let busy = keccak256(b"w5-one-program");
+        let mut open: Vec<TrackedJob> = (0..600).map(|n| job(n, n, busy, 5)).collect();
+        cap_open_set(&mut open);
+        assert_eq!(open.len(), 600);
+        let mut open: Vec<TrackedJob> = (0..600).map(|n| job(n, 1, busy, 9)).collect();
+        open.push(job(700, 2, busy, 1));
+        cap_open_set(&mut open);
+        assert_eq!(open.len(), MAX_OPEN_JOBS_PER_PROGRAM + 1);
+        assert!(
+            open.iter().any(|j| j.info.job_id == id(700)),
+            "another's job of it stays"
+        );
+
+        // Six hours with no measurable moment, and a job is dropped; one that could be measured for
+        // an hour in between starts its spell over. A pass every ten minutes.
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let (stuck, healed) = (id(900_001), id(900_002));
+        let six = OPEN_UNMEASURABLE_AGE_OUT.as_secs();
+        let measurable = |secs: u64| (3 * 3600..4 * 3600).contains(&secs);
+        let mut dropped: Vec<(B256, u64)> = Vec::new();
+        for secs in (0..=2 * six).step_by(600) {
+            let listed: Vec<(B256, bool)> = [(stuck, true), (healed, !measurable(secs))]
+                .into_iter()
+                .filter(|(id, _)| !dropped.iter().any(|(d, _)| d == id))
+                .collect();
+            for id in open_jobs_aged_out(&listed, at(secs)) {
+                dropped.push((id, secs));
+            }
+        }
+        assert_eq!(dropped, vec![(stuck, six), (healed, 4 * 3600 + six)]);
+        // Jobs no longer listed are forgotten.
+        assert!(open_jobs_aged_out(&[], at(3 * six)).is_empty());
     }
 
     #[test]
@@ -24793,6 +33358,16 @@ mod r2_sizing_tests {
             preclaim_elf_action(&other(), || MAX_PRECLAIM_ELF_FAILURES),
             PreclaimElfAction::Drop
         );
+        // A download held by its allowance or its sources' back-offs puts the job back and is
+        // never one of the failures that drop it.
+        let held: Result<Vec<u8>> = Err(anyhow::Error::from(
+            zkminer_chain::programs::ElfFetchHeld::new(Duration::from_secs(600), "held"),
+        )
+        .context("ELF download failed"));
+        assert_eq!(
+            preclaim_elf_action(&held, not_called),
+            PreclaimElfAction::RequeueStrike
+        );
     }
 
     #[test]
@@ -25108,6 +33683,17 @@ mod r2_sizing_tests {
             ),
             NoSource
         );
+        // Nor does a download the allowance or the sources' back-offs held: no strike, whatever
+        // the program's rollout.
+        let held = || {
+            anyhow::Error::from(zkminer_chain::programs::ElfFetchHeld::new(
+                Duration::from_secs(600),
+                "held",
+            ))
+            .context("ELF download failed")
+        };
+        assert_eq!(measure_fetch_failure(&held(), None), NoSource);
+        assert_eq!(measure_fetch_failure(&held(), rollout(0, 60)), NoSource);
     }
 
     /// RP1: each change of the registry `elf_hash` starts its own free answers; a good fetch ends
@@ -25288,14 +33874,57 @@ mod r2_sizing_tests {
         );
     }
 
-    // A risc0 proof executes its guest again: its budget allows three times the measurement for it,
-    // whatever the guest's cycles say. Other backends, and a job with no measurement, get none.
+    // A risc0 proof executes its guest again, and an SP1 proof decodes its ELF twice where the
+    // measurement did once: its budget allows three times the measurement, whatever the guest's
+    // cycles say. Other backends, and a job with no measurement, get none.
     #[test]
-    fn the_execute_allowance_is_three_measurements_for_risc0_only() {
+    fn the_execute_allowance_is_three_measurements_for_risc0_and_sp1() {
         assert_eq!(execute_allowance_secs("risc0", Some(40)), 120);
         assert_eq!(execute_allowance_secs("risc0", None), 0);
-        assert_eq!(execute_allowance_secs("sp1", Some(40)), 0);
+        assert_eq!(execute_allowance_secs("sp1", Some(40)), 120);
+        assert_eq!(execute_allowance_secs("sp1", None), 0);
+        assert_eq!(execute_allowance_secs("openvm", Some(40)), 0);
         assert_eq!(execute_allowance_secs("risc0", Some(u64::MAX)), u64::MAX);
+    }
+
+    /// A small SP1 job whose measurement took 100 s (its ELF decodes that slowly: each proof
+    /// decodes it twice before proving) gets a watchdog that holds both decodes and the proof, not
+    /// the 210 s floor that killed every attempt; and it is not claimed into a window that holds
+    /// only the floor.
+    #[test]
+    fn a_slow_sp1_measurement_lengthens_its_watchdog_and_its_window() {
+        let cap = std::time::Duration::from_secs(4 * 3600);
+        let fixed = |execute: Option<u64>| {
+            fixed_proving_allowance_secs("sp1") + execute_allowance_secs("sp1", execute)
+        };
+        assert_eq!(
+            prove_watchdog(10_000, None, fixed(None), cap).as_secs(),
+            210
+        );
+        let watchdog = prove_watchdog(10_000, None, fixed(Some(100)), cap).as_secs();
+        assert_eq!(watchdog, 510);
+        // 10k cycles at 1M/s, with `time_remaining` before the deadline: the prove window is what
+        // the claim gate leaves of it (the fulfil margin, the fixed allowance, then the execute
+        // allowance off). 400 s more than the fulfil margin held the fixed allowance, but not three
+        // times a 100 s measurement as well.
+        let fits = |execute: Option<u64>, time_remaining: u64| {
+            let window = time_remaining
+                .saturating_sub(DEADLINE_FULFILL_MARGIN_SECS + fixed_proving_allowance_secs("sp1"))
+                .saturating_sub(execute_allowance_secs("sp1", execute));
+            card_finishes_in_time(
+                10_000,
+                1e6,
+                1.5,
+                fixed(execute) as f64,
+                prove_watchdog(10_000, None, fixed(execute), cap).as_secs_f64(),
+                window,
+            )
+        };
+        let margin = DEADLINE_FULFILL_MARGIN_SECS;
+        assert!(fits(None, margin + 400));
+        assert!(fits(Some(1), margin + 400));
+        assert!(!fits(Some(100), margin + 400));
+        assert!(fits(Some(100), margin + 1_200));
     }
 
     // Journals of up to 32 KiB in 100k entries would hold ~3 GiB: the cache evicts other entries past
@@ -26199,6 +34828,63 @@ mod r2_sizing_tests {
         assert!(total <= MEASURED_JOURNAL_BYTES_CAP);
     }
 
+    /// A lock kept across a restart has its measurement but not its claim's planning rate. Its
+    /// watchdog is tightened only with a rate (the slowest card the benchmark measured for its
+    /// backend): on the 400k floor alone a 77k c/s card's 100M-cycle proof (~1,300 s) was killed at
+    /// ~1,000 s on every attempt and the lock released. Without a rate it keeps `proving_timeout`.
+    #[test]
+    fn a_recovered_lock_is_watched_at_its_cards_rate_or_not_tightened() {
+        assert_eq!(recovered_watchdog_cps(true, None), None);
+        assert_eq!(recovered_watchdog_cps(true, Some(f64::NAN)), None);
+        assert_eq!(
+            recovered_watchdog_cps(true, Some(77_000.0)),
+            Some(Some(77_000.0))
+        );
+        // A fresh claim as before: its own rate, or the floor.
+        assert_eq!(recovered_watchdog_cps(false, None), Some(None));
+        assert_eq!(recovered_watchdog_cps(false, Some(2e6)), Some(Some(2e6)));
+        let cap = Duration::from_secs(3600);
+        let watchdog = prove_watchdog(100_000_000, Some(77_000.0), 0, cap);
+        assert!(
+            watchdog.as_secs() >= 100_000_000 / 77_000 * 2,
+            "{watchdog:?} leaves the slow card room"
+        );
+        // The rate is the slowest benchmarked card's for the backend.
+        // The rate is the slowest benchmarked card's for the backend, among the cards it may go to:
+        // never a CPU row, nor a card absent or switched off.
+        let row = |device: &str, backend: &str, throughput: f64| {
+            zkminer_prover::benchmark::DeviceBenchmark {
+                throughput,
+                ..super::tests::row(device, backend, "")
+            }
+        };
+        let suite = zkminer_prover::benchmark::BenchmarkSuite {
+            device_benchmarks: vec![
+                row("gpu0", "risc0", 1_300_000.0),
+                row("gpu1", "risc0", 116_000.0),
+                row("gpu1", "sp1", 50_000.0),
+                row("gpu2", "risc0", f64::NAN),
+                row("gpu3", "risc0", 20_000.0),
+                row("cpu", "risc0", 5_000.0),
+            ],
+            ..Default::default()
+        };
+        let cards = |c: &[&str]| c.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            slowest_benchmarked_cps(&suite, "risc0", &cards(&["gpu0", "gpu1", "gpu2", "cpu"])),
+            Some(116_000.0)
+        );
+        assert_eq!(
+            slowest_benchmarked_cps(&suite, "risc0", &cards(&["gpu0"])),
+            Some(1_300_000.0)
+        );
+        assert_eq!(slowest_benchmarked_cps(&suite, "risc0", &[]), None);
+        assert_eq!(
+            slowest_benchmarked_cps(&suite, "openvm", &cards(&["gpu0"])),
+            None
+        );
+    }
+
     #[test]
     fn the_watchdog_never_assumes_a_card_faster_than_the_slowest_it_was_sized_on() {
         let cap = Duration::from_secs(3600);
@@ -26520,6 +35206,22 @@ mod r2_sizing_tests {
         );
     }
 
+    /// The placeholder rates no card above the claim gate's own floor for a card without a row, at
+    /// any size: an unbenchmarked card is not sized faster than the gate would size it anyway.
+    #[test]
+    fn the_placeholder_benchmark_rates_no_card_above_the_gates_floor() {
+        let cards = vec![("gpu0".to_string(), "0000:06:10.0".to_string())];
+        let suite = synthetic_conservative_benchmark(&cards);
+        for d in &suite.device_benchmarks {
+            assert_eq!(d.throughput, CONSERVATIVE_SIZING_CPS);
+        }
+        assert!(suite
+            .results
+            .iter()
+            .all(|r| r.throughput <= CONSERVATIVE_SIZING_CPS));
+        assert!(suite.zkops <= CONSERVATIVE_SIZING_CPS);
+    }
+
     /// The placeholder suite is recognisable once it has been read back from the shared state, and a
     /// suite from a benchmark run is not mistaken for it.
     #[test]
@@ -26768,6 +35470,30 @@ mod r2_sizing_tests {
         );
     }
 
+    /// A card held by a proof past its margin is counted apart from a full look-ahead queue: the
+    /// one is a proof running long, the other the healthy steady state.
+    #[test]
+    fn the_admission_tally_tells_a_held_card_from_a_full_queue() {
+        use zkminer_strategy::queue::Rejection;
+        let mut t = AdmissionTally::default();
+        for r in [Rejection::Overrunning, Rejection::HorizonFull] {
+            t.note(Candidate {
+                recommended: true,
+                measurable: true,
+                planner_active: true,
+                model_complete: true,
+                planned: false,
+                rejection: Some(&r),
+                bypass_room: false,
+            });
+        }
+        assert_eq!((t.overrunning, t.horizon_full), (1, 1));
+        assert_eq!(
+            t.to_string(),
+            "2 at admission, 1 horizon full, 1 held by a proof past its estimate"
+        );
+    }
+
     /// A reservation is subtracted from the on-chain available figure only while that figure cannot
     /// count its lock: claim pending, locked after the read, or either block unknown.
     #[test]
@@ -26860,6 +35586,96 @@ mod r2_sizing_tests {
         // A risc0 card no job in flight can go to takes one more, within the total.
         assert!(risc0_bypass_room(2, 0, 4, true, 2, true, false));
         assert!(!risc0_bypass_room(4, 0, 4, true, 2, true, false));
+    }
+
+    /// A pool with no prove slot and nothing declined: every card refused at spawn. (Its measure
+    /// workers are no prove slot; the dispatcher's test
+    /// `a_pool_with_no_prove_slot_advertises_no_backend_outside_a_simulated_market` has them.) In a
+    /// real run the pre-claim gate declines every job, of every proof system, rather than read the
+    /// host as a demo and claim.
+    #[test]
+    fn a_run_with_no_prove_slot_claims_no_job() {
+        let pool = zkminer_prover::dispatcher::WorkerPool::new(HashMap::new(), Vec::new(), None);
+        let sources = zkminer_prover::engine::backend_sources_for(Some(&pool), false);
+        for backend in ["risc0", "sp1", "openvm"] {
+            assert_eq!(
+                backend_gate(&sources, backend, false),
+                BackendGate::NoProver,
+                "{backend}: sources {sources:?}"
+            );
+        }
+        // And nothing proves here: the brain's page reads it so.
+        assert!(provers_here(&sources, &served_backends()).is_empty());
+        // A simulated market's view of the same pool, as `zkminer run --mock` shows it.
+        let simulated = zkminer_prover::engine::backend_sources_for(Some(&pool), true);
+        assert_eq!(
+            backend_gate(&simulated, "sp1", true),
+            BackendGate::Simulated
+        );
+        assert!(provers_here(&simulated, &served_backends()).is_empty());
+    }
+
+    /// A `Simulated` entry is taken for a backend to claim for only in a simulated market; a real
+    /// prover is one in either; a backend the sources do not name is none.
+    #[test]
+    fn a_simulated_backend_is_claimed_for_only_in_a_simulated_market() {
+        let sources = [
+            ("risc0", BackendSource::Subprocess),
+            ("sp1", BackendSource::Simulated),
+            ("openvm", BackendSource::InProcess),
+        ];
+        for simulated_market in [false, true] {
+            assert_eq!(
+                backend_gate(&sources, "risc0", simulated_market),
+                BackendGate::Real
+            );
+            assert_eq!(
+                backend_gate(&sources, "openvm", simulated_market),
+                BackendGate::Real
+            );
+            assert_eq!(
+                backend_gate(&sources[..2], "openvm", simulated_market),
+                BackendGate::NoProver
+            );
+        }
+        assert_eq!(backend_gate(&sources, "sp1", false), BackendGate::NoProver);
+        assert_eq!(backend_gate(&sources, "sp1", true), BackendGate::Simulated);
+    }
+
+    /// Every prove slot retired for a while, then one back, then all retired again: the page is
+    /// raised once each time that state begins, and not every pass it lasts.
+    #[test]
+    fn the_no_prover_page_is_raised_once_each_time_no_prover_is_left() {
+        let served = ["risc0", "sp1"];
+        let up = [
+            ("risc0", BackendSource::Simulated),
+            ("sp1", BackendSource::Subprocess),
+            ("openvm", BackendSource::Subprocess),
+        ];
+        // A backend this miner does not serve proves nothing it claims, nor does a simulated one.
+        assert_eq!(provers_here(&up, &served), vec!["sp1"]);
+        assert!(provers_here(&up[..1], &served).is_empty());
+        assert!(provers_here(&[], &served).is_empty());
+
+        let mut page = NoProverPage::default();
+        assert_eq!(page.observe(!provers_here(&up, &served).is_empty()), None);
+        // Every slot retired: paged once, however many passes it lasts.
+        assert_eq!(
+            page.observe(!provers_here(&[], &served).is_empty()),
+            Some(NoProverChange::Raise)
+        );
+        assert_eq!(page.observe(false), None);
+        assert_eq!(page.observe(false), None);
+        // A slot cooled down.
+        assert_eq!(page.observe(true), Some(NoProverChange::Cleared));
+        assert_eq!(page.observe(true), None);
+        // And again.
+        assert_eq!(page.observe(false), Some(NoProverChange::Raise));
+
+        // A start that paged it already (no prover at all): not said twice for one state.
+        let mut page = NoProverPage { raised: true };
+        assert_eq!(page.observe(false), None);
+        assert_eq!(page.observe(true), Some(NoProverChange::Cleared));
     }
 
     /// A job kept off the card it failed on waits for the other: the card it left is free for a new
@@ -27057,5 +35873,73 @@ mod sp1_metal_pause_note_tests {
             .unwrap()
             .contains("no longer paused"));
         assert_eq!(sp1_metal_pause_note("sp1", None), None);
+    }
+}
+
+#[cfg(test)]
+mod nonce_jam_page_tests {
+    /// The jam page (`nonce_jam_page`) names the cause, the remedy and the time to act by.
+    #[test]
+    fn a_jam_with_locks_held_says_what_to_do() {
+        let page = super::nonce_jam_page(Some(42), 2, 4_000_000_000, Some("10:00 UTC".into()));
+        assert_eq!(crate::logging::page_code(&page), "NONCE-JAMMED");
+        assert!(
+            page.contains("nonce 42") && page.contains("4.00 gwei"),
+            "{page}"
+        );
+        assert!(page.contains("raise fee_ceiling_gwei") && page.contains("before 10:00 UTC"));
+        assert!(
+            page.contains("2 lock(s)") && page.contains("slashed"),
+            "{page}"
+        );
+    }
+    /// An idle miner short of gas is paged once a spell, and a spell ends only after the balance
+    /// has covered a claim for half an hour: flips near the threshold page nothing more.
+    #[test]
+    fn idle_funds_are_paged_once_a_spell_with_hysteresis() {
+        let t0 = std::time::Instant::now();
+        let mut f = super::IdleFunds::default();
+        assert!(f.short_due());
+        assert!(!f.short_due());
+        f.open(t0);
+        f.open(t0 + std::time::Duration::from_secs(600));
+        assert!(!f.short_due(), "a flip back within the band pages nothing");
+        f.open(t0 + std::time::Duration::from_secs(700));
+        f.open(t0 + std::time::Duration::from_secs(700 + 1_800));
+        assert!(f.short_due(), "a new spell after half an hour covered");
+    }
+
+    /// The jam is paged once per stuck nonce while something is held, again for a new nonce or
+    /// after the jam cleared, never with nothing held: the brain asks every pass, before the
+    /// claim gate's exits (slots full, no job open), so a busy miner is paged too.
+    #[test]
+    fn a_jam_is_paged_once_per_nonce_while_locks_are_held() {
+        use super::jam_page_due as due;
+        let mut paged = None;
+        assert_eq!(due(Some(7), 0, false, &mut paged), None, "nothing held");
+        assert_eq!(due(Some(7), 2, true, &mut paged), None, "watching");
+        assert_eq!(due(Some(7), 2, false, &mut paged), Some(Some(7)));
+        assert_eq!(due(Some(7), 2, false, &mut paged), None, "once");
+        assert_eq!(
+            due(Some(8), 2, false, &mut paged),
+            Some(Some(8)),
+            "a new nonce"
+        );
+        assert_eq!(due(None, 2, false, &mut paged), None);
+        assert_eq!(
+            due(Some(8), 2, false, &mut paged),
+            Some(Some(8)),
+            "after it cleared"
+        );
+        // Asked before every early exit of the claim gate.
+        let src = include_str!("run.rs");
+        let brain = &src[src.find("async fn miner_brain(").unwrap()..];
+        let ask = brain.find("if let Some(page) = jam_page_due(").unwrap();
+        let first_exit = brain
+            .find("if paused || held_locks_only() || open_jobs.is_empty() {")
+            .unwrap();
+        assert!(ask < first_exit);
+        let poll = brain.find("client.protocol_paused().await").unwrap();
+        assert!(poll < first_exit);
     }
 }

@@ -20,7 +20,7 @@ use zkminer_witness_broker::fdpass::{recv_with_fd, send_with_fd};
 use zkminer_witness_broker::hooks::Hooks;
 use zkminer_witness_broker::hostinfo::own_addresses;
 use zkminer_witness_broker::testkit::{
-    config_text, prefix, test_hooks, MockCodec, TestEgress, TestServer,
+    config_text, prefix, test_hooks, MockCodec, TestEgress, TestResponse, TestServer,
 };
 
 const EVM: &str = r#"
@@ -221,6 +221,15 @@ async fn raw_control_frames() {
         let (id, body) = ask(7, ControlRequest::CheckProvisioned { sources: vec![] }, None);
         assert_eq!(id, 7);
         assert!(matches!(body, zkminer_witness::ipc::ControlResponse::Provisioned { ok } if ok.is_empty()));
+        // The question the miner asks first: the broker's control version.
+        let (id, body) = ask(8, ControlRequest::Version, None);
+        assert_eq!(id, 8);
+        assert_eq!(
+            body,
+            zkminer_witness::ipc::ControlResponse::Version {
+                control_version: zkminer_witness::ipc::CONTROL_VERSION
+            }
+        );
         miner
     })
     .await
@@ -475,7 +484,92 @@ chain_id = 743111
     assert!(r
         .checks
         .contains(&(SelfTestCheck::ArtifactEndpointChainId, false)));
+    assert!(
+        r.checks
+            .contains(&(SelfTestCheck::ArtifactEndpointReachable, true)),
+        "it answered: {r:?}"
+    );
     assert!(!r.ok);
+}
+
+/// One `eth_chainId` an endpoint did not answer (a 429, a timeout) at the moment of the self-test
+/// failed it, and with it all witness serving for an hour. An endpoint is asked up to three
+/// times; what it answered and whether it answered are reported apart, so the miner can tell an
+/// endpoint that is briefly silent from one that serves another chain (asked once, final).
+#[tokio::test]
+async fn the_self_test_asks_a_silent_endpoint_again_and_tells_it_from_a_wrong_chain() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use SelfTestCheck::*;
+    let evm = |url: String| {
+        format!("[[evm_rpc]]\nalias = \"base\"\nurl = \"{url}\"\nchain_id = 8453\nmethod_sets = [\"state-read\"]\n")
+    };
+    let checks_of = |text: String| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, _t) = start(dir.path(), &config_text(dir.path(), &text), test_hooks()).await;
+        let r = client.self_test().await.unwrap();
+        r.checks
+            .iter()
+            .copied()
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    // Throttled once, healthy after.
+    let seen = std::sync::Arc::new(AtomicUsize::new(0));
+    let healthy = chain_id_node(8453);
+    let flaky = TestServer::start({
+        let seen = seen.clone();
+        move |req| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                TestResponse::status(429)
+            } else {
+                healthy(req)
+            }
+        }
+    })
+    .await;
+    let down = TestServer::start(|_| TestResponse::status(503)).await;
+    let wrong = TestServer::start(chain_id_node(1)).await;
+    let artifacts_down = TestServer::start(|_| TestResponse::status(503)).await;
+    let (flaky_checks, down_checks, wrong_checks, artifact_checks) = tokio::join!(
+        checks_of(evm(flaky.url())),
+        checks_of(evm(down.url())),
+        checks_of(evm(wrong.url())),
+        checks_of(format!(
+            "[artifacts]\nalias = \"hemi\"\nurl = \"{}\"\nchain_id = 743111\n",
+            artifacts_down.url()
+        ))
+    );
+    let expect = |checks: &std::collections::HashMap<SelfTestCheck, bool>,
+                  want: &[(SelfTestCheck, bool)]| {
+        for (c, passed) in want {
+            assert_eq!(checks.get(c), Some(passed), "{c:?}: {checks:?}");
+        }
+    };
+    // One 429, then its chain id: asked twice, nothing failed.
+    expect(
+        &flaky_checks,
+        &[(EndpointsReachable, true), (EndpointsChainId, true)],
+    );
+    assert_eq!(flaky.hits(), 2);
+    // Never an answer: unreachable after three tries, and nothing said about its chain.
+    expect(
+        &down_checks,
+        &[(EndpointsReachable, false), (EndpointsChainId, true)],
+    );
+    assert_eq!(down.hits(), 3);
+    // Another chain: reachable, wrong, and not asked again.
+    expect(
+        &wrong_checks,
+        &[(EndpointsReachable, true), (EndpointsChainId, false)],
+    );
+    assert_eq!(wrong.hits(), 1);
+    // The artifact endpoint's two checks are told apart the same way.
+    expect(
+        &artifact_checks,
+        &[
+            (ArtifactEndpointReachable, false),
+            (ArtifactEndpointChainId, true),
+        ],
+    );
 }
 
 /// The checks an unsandboxed, in-process broker fails by construction.

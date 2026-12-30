@@ -35,6 +35,9 @@ pub struct ExecSpec {
     pub name: String,
     /// The job's committed-memory cap (`memory.max` on Linux). Committed, not resident: Windows
     /// charges an allocation when it is made, so the cap refuses it rather than killing later.
+    /// The job object counts private commit only; what the worker commits in pagefile-backed
+    /// sections (SP1's trace chunks are such) counts against the cap too, measured by the
+    /// sandbox's watch, which ends the job once both together are past it.
     pub memory_max: u64,
     /// The job's CPU weight on the job object's 1–9 scale (5 is a normal process's share).
     pub cpu_weight: u32,
@@ -191,6 +194,10 @@ fn run_in(
     cancel: &AtomicBool,
 ) -> Result<Finished, WitnessExecError> {
     ws::grant_program_once(binary, ws::Role::ExecuteWorker)?;
+    // An AppContainer reads this user's registry environment: never beside a copy of the key it
+    // could read there (a `setx` copy), as no Low worker is.
+    crate::windows_sandbox::secrets_closed_to_sandboxes()
+        .map_err(|why| WitnessExecError::Spawn(std::io::Error::other(why)))?;
     let pipes_err = |e: std::io::Error| {
         WitnessExecError::Sandbox(ws::SandboxError::Os {
             what: "the execute worker's pipes",
@@ -264,7 +271,10 @@ fn run_in(
     let reader = std::thread::spawn(move || read_capped(&mut resp_read, MAX_RESPONSE_BYTES));
     let logger = std::thread::spawn(move || read_tail(&mut log_read, LOG_TAIL_BYTES));
 
-    let deadline = started + timeout;
+    // The guest's time is the time the machine is awake: `Instant` counts a sleep here, and a
+    // deadline on it fired at the wake, the job then judged the guest's (an SP1 execute's timeout
+    // is a guest failure) for the machine's sleep.
+    let awake = crate::slept::AwakeMark::now();
     let (mut timed_out, mut cancelled) = (false, false);
     let mut poll = Duration::from_millis(1);
     let kill_and_reap = |child: &ws::SandboxedChild| -> Result<u32, WitnessExecError> {
@@ -274,8 +284,7 @@ fn run_in(
         child.wait().map_err(WitnessExecError::Wait)
     };
     let code = loop {
-        let now = Instant::now();
-        match child.wait_timeout(poll.min(deadline.saturating_duration_since(now))) {
+        match child.wait_timeout(poll.min(timeout.saturating_sub(awake.elapsed()))) {
             Ok(Some(code)) => break Ok(code),
             Ok(None) => {}
             Err(e) => {
@@ -288,7 +297,7 @@ fn run_in(
             cancelled = true;
             break kill_and_reap(&child);
         }
-        if Instant::now() >= deadline {
+        if awake.elapsed() >= timeout {
             timed_out = true;
             break kill_and_reap(&child);
         }
@@ -296,10 +305,17 @@ fn run_in(
     };
     let peak_memory = child.peak_memory();
     tracing::debug!(
-        "witness execute {}: {code:?} after {:.2}s, job peak commit {peak_memory} bytes",
+        "witness execute {}: {code:?} after {:.2}s, job peak commit {peak_memory} bytes, and up to {} \
+         bytes in sections",
         spec.name,
         started.elapsed().as_secs_f64(),
+        child.peak_shared_memory(),
     );
+    // Ended by the sandbox's own measure of it (sections and kernel pool, which the job's cap does
+    // not count; threads and handles past its role's bounds): judged below as the cap's hit is.
+    if let Some(why) = child.ended_by_watch() {
+        tracing::warn!("witness execute {}: ended by the miner: {why}", spec.name);
+    }
     // The worker is gone: everything it wrote is in the pipes. End the reads once they are drained,
     // and a write it never read.
     stop.stop();

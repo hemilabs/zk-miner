@@ -113,7 +113,20 @@ use serde::{Deserialize, Serialize};
 /// `WitnessProve` is one field short, and a v21 SP1 worker refuses the job outright, so the
 /// handshake refuses both. The proof's ending is `Prove::output`, as for an inline proof (an SP1
 /// worker proves Groth16 and refuses any other).
-pub const PROTOCOL_VERSION: u32 = 22;
+/// 23: what a confined Linux worker reads. The wire is unchanged. From this version a worker
+/// reads, of the directory its binary is in, only what a release ships beside a worker (never
+/// the directory, which beside the miner holds the key file), and a library directory that is
+/// or holds the miner's own directory entry by entry, wherever `~/.zkminer` leads. The miner's
+/// start-up check of its secrets (`PAGE: SECRETS-IN-WORKER-REACH`) counts on exactly those
+/// rules, so the handshake must refuse a worker that reads more: a v22 worker may read all of
+/// its own directory. As with every version, each worker binary must be from the miner's
+/// release.
+/// 24: which card a worker is on. `WorkerCommand::Devices` / `WorkerResponse::Devices`, appended
+/// last: right after the handshake the miner asks a worker pinned to a card which GPUs its runtime
+/// shows it, and refuses one that does not see its slot's card alone ([`GPU_PCI_BUS_ID_ENV`]).
+/// `HelloAck` is unchanged, so a v23 worker is still refused by version at its handshake, before it
+/// could be asked a command it cannot read.
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// What a risc0 job proof must end in (`WorkerCommand::Prove::output`, protocol 20).
 ///
@@ -431,6 +444,129 @@ pub enum WorkerCommand {
     /// `request_id` (the `Rewrap`'s): a nonce a card found (the unit checks it), or `None`, when the
     /// unit grinds on its own CPU. Outside a `Rewrap` it is dropped.
     GrindNonce { request_id: u64, nonce: Option<u64> },
+    /// Which GPUs the worker's runtime shows it, under the miner's pin (protocol 24): answered with
+    /// `WorkerResponse::Devices`. The miner asks a worker pinned to a card
+    /// ([`GPU_PCI_BUS_ID_ENV`]) right after its handshake, before anything else is sent, and
+    /// refuses one that does not see its slot's card alone. Appended last.
+    Devices,
+}
+
+/// The most of an error message a worker sends, or the miner keeps of one it is sent, in bytes
+/// ([`bounded_error_message`]). An honest error says what it has to in far less. A guest can put
+/// text of its own in one (a risc0 guest names any syscall it likes, and the executor quotes the
+/// name whole, six bytes for each of the guest's), and the frame would carry it whole up to the
+/// frame limit, held again at each copy on its way to the log.
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
+
+/// `message` as it is sent and kept: whole when it fits [`MAX_ERROR_MESSAGE_BYTES`], else its start
+/// and its end (an error chain's outermost context and its root cause), cut on character
+/// boundaries, with how much was left out between them. Formats through a bounded buffer, so a long
+/// message is never held whole here.
+pub fn bounded_error_message(message: impl std::fmt::Display) -> String {
+    cut_error_message(message).0
+}
+
+/// [`bounded_error_message`], and whether it had to cut: a message that long holds text no error of
+/// a worker's own does (a guest's), so a worker that sorts errors by their text treats it as the
+/// guest's, as the cut may have taken the words that say so.
+pub fn cut_error_message(message: impl std::fmt::Display) -> (String, bool) {
+    use std::fmt::Write as _;
+    const MAX: usize = MAX_ERROR_MESSAGE_BYTES;
+    // What is kept of each end of a message that is cut, leaving room for the note between.
+    const KEEP: usize = (MAX - 64) / 2;
+    /// The last `n` bytes of `s` or fewer, from a character boundary.
+    fn last(s: &str, n: usize) -> &str {
+        let mut from = s.len().saturating_sub(n);
+        while !s.is_char_boundary(from) {
+            from += 1;
+        }
+        &s[from..]
+    }
+    /// The first `KEEP` bytes, and a window of the last `MAX` bytes after them (at most twice
+    /// that held): all of a message that fits, and both ends of one that does not.
+    #[derive(Default)]
+    struct Bounded {
+        head: String,
+        head_done: bool,
+        tail: String,
+        total: usize,
+    }
+    impl std::fmt::Write for Bounded {
+        fn write_str(&mut self, mut s: &str) -> std::fmt::Result {
+            self.total = self.total.saturating_add(s.len());
+            if !self.head_done {
+                let mut take = (KEEP - self.head.len()).min(s.len());
+                while !s.is_char_boundary(take) {
+                    take -= 1;
+                }
+                self.head.push_str(&s[..take]);
+                s = &s[take..];
+                self.head_done = !s.is_empty();
+            }
+            if s.len() >= MAX {
+                self.tail.clear();
+                self.tail.push_str(last(s, MAX));
+            } else {
+                self.tail.push_str(s);
+                if self.tail.len() > 2 * MAX {
+                    let keep = last(&self.tail, MAX).len();
+                    self.tail.drain(..self.tail.len() - keep);
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut out = Bounded::default();
+    // A `Display` that fails leaves what it wrote.
+    let _ = write!(out, "{message}");
+    if out.total <= MAX {
+        // Nothing was let go of: the window holds all that is not in the head.
+        out.head.push_str(&out.tail);
+        return (out.head, false);
+    }
+    let tail = last(&out.tail, KEEP);
+    let cut = out.total - out.head.len() - tail.len();
+    (format!("{} …[{cut} bytes cut]… {tail}", out.head), true)
+}
+
+fn serialize_bounded_message<S: serde::Serializer>(
+    message: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if message.len() <= MAX_ERROR_MESSAGE_BYTES {
+        serializer.serialize_str(message)
+    } else {
+        serializer.serialize_str(&bounded_error_message(message))
+    }
+}
+
+/// Read as a borrowed string where the decoder can lend one (a frame decoded from its bytes), so
+/// a long message is cut without being copied whole first.
+fn deserialize_bounded_message<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    struct Bounded;
+    impl serde::de::Visitor<'_> for Bounded {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an error message")
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<String, E> {
+            Ok(if s.len() <= MAX_ERROR_MESSAGE_BYTES {
+                s.to_string()
+            } else {
+                bounded_error_message(s)
+            })
+        }
+        fn visit_string<E: serde::de::Error>(self, s: String) -> Result<String, E> {
+            Ok(if s.len() <= MAX_ERROR_MESSAGE_BYTES {
+                s
+            } else {
+                bounded_error_message(&s)
+            })
+        }
+    }
+    deserializer.deserialize_str(Bounded)
 }
 
 /// Responses sent from worker to host via stdout.
@@ -551,6 +687,12 @@ pub enum WorkerResponse {
     Error {
         request_id: u64,
         kind: ErrorKind,
+        /// At most [`MAX_ERROR_MESSAGE_BYTES`] of it is written and read
+        /// ([`bounded_error_message`]), whatever was put in.
+        #[serde(
+            serialize_with = "serialize_bounded_message",
+            deserialize_with = "deserialize_bounded_message"
+        )]
         message: String,
     },
     /// Result of a CalibrateSegmentLimit run.
@@ -662,6 +804,52 @@ pub enum WorkerResponse {
         bits: u32,
         start: u64,
     },
+    /// Answer to `Devices` (protocol 24): the PCI address of each GPU the worker's runtime shows
+    /// it with the miner's pin applied (`zkminer_prover_protocol::gpu_devices`), in the runtime's
+    /// spelling; for an SP1 worker, of the card its server will open. `Ok` and empty for a worker
+    /// that drives no GPU, or whose pin names no card. `Err` with why where the runtime could not
+    /// be asked, or does not put its devices on PCI (an Apple GPU): no answer, which the miner
+    /// lets through. Appended last.
+    Devices { seen: Result<Vec<String>, String> },
+}
+
+impl WorkerResponse {
+    /// The variant's name.
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Self::HelloAck { .. } => "HelloAck",
+            Self::CapabilitiesReport { .. } => "CapabilitiesReport",
+            Self::BenchmarkResult { .. } => "BenchmarkResult",
+            Self::BenchmarkProgress { .. } => "BenchmarkProgress",
+            Self::ProofResult { .. } => "ProofResult",
+            Self::ExecuteResult { .. } => "ExecuteResult",
+            Self::Progress { .. } => "Progress",
+            Self::Cancelled { .. } => "Cancelled",
+            Self::Error { .. } => "Error",
+            Self::CalibrationResult { .. } => "CalibrationResult",
+            Self::WarmupDone { .. } => "WarmupDone",
+            Self::ProgramIdResult { .. } => "ProgramIdResult",
+            Self::SetupProgress { .. } => "SetupProgress",
+            Self::JournalDiverged { .. } => "JournalDiverged",
+            Self::ProveStage { .. } => "ProveStage",
+            Self::PqParamsResult { .. } => "PqParamsResult",
+            Self::RewrapResult { .. } => "RewrapResult",
+            Self::GrindResult { .. } => "GrindResult",
+            Self::GrindNeeded { .. } => "GrindNeeded",
+            Self::Devices { .. } => "Devices",
+        }
+    }
+
+    /// What a log line or an error says of a frame the miner did not expect: the variant's name
+    /// and its encoded size, e.g. `RewrapResult (67108901 bytes)`. Never the frame itself
+    /// (`{:?}`): every field is the worker's own word, a worker that ran a guest may be the
+    /// guest's, and one frame may be [`MAX_FRAME_SIZE`], which `{:?}` writes out five times over.
+    pub fn describe(&self) -> String {
+        match bincode::serialized_size(self) {
+            Ok(bytes) => format!("{} ({bytes} bytes)", self.variant_name()),
+            Err(_) => self.variant_name().to_string(),
+        }
+    }
 }
 
 /// A stage of a proof, in the order a proof goes through them (`WorkerResponse::ProveStage`).
@@ -729,10 +917,12 @@ pub struct WitnessProve {
     /// `sha256` of the journal the bundle recorded at this po2: the proof runs only if the execution
     /// commits exactly it.
     pub expect_journal_sha256: [u8; 32],
-    /// The directory the execution's segments are written to: an absolute path on an
-    /// operator-configured, non-tmpfs filesystem, one per prove slot. Created if missing; everything
-    /// in it is deleted before the execution and after the proof. risc0 only: SP1 writes no
-    /// segments (its worker ignores it).
+    /// Names the directory the execution's segments are written to: an absolute path below the
+    /// miner's segment directory (an operator-configured, non-tmpfs filesystem). The worker writes
+    /// them to a directory of that name (the path's last component) inside its own segment directory
+    /// there, the only place its confinement lets it write segments; created if missing, and
+    /// everything in it is deleted before the execution and after the proof. risc0 only: SP1 writes
+    /// no segments (its worker ignores it).
     pub segment_dir: String,
     /// The proof nonce of an SP1 job under the proof-nonce marker (protocol 22):
     /// `getProofNonce(jobId, prover).limbs`, which the execution and the proof carry
@@ -1116,18 +1306,27 @@ pub const WORKER_EXIT_SERVER_LOST: i32 = 75;
 /// host: an SP1 worker whose executor could not run its own small guest once confined (it cannot
 /// share memory with its runner process there, say). It answers nothing and exits; the dispatcher
 /// then declines the slot as it does a worker that declines its handshake (`WORKER_DECLINED`) and
-/// reports [`WorkerDeclined`]. An exit code, not a message, because no guest's text can produce it:
-/// the worker checks before it runs any requester's guest. 78 is `EX_CONFIG`.
+/// reports [`WorkerDeclined`]. An exit code, not a message, because no guest's text can produce it.
+/// A worker that declines the handshake itself exits with it too, after its answer (the answer is
+/// what the dispatcher acts on there), so that no decline exits as a clean shutdown's 0.
+/// A guest that took its worker over can produce the exit code, though, so the dispatcher believes
+/// it only from a worker it has sent no guest: the check runs on a command of the miner's own (an
+/// SP1 measure worker's set-up, a benchmark). 78 is `EX_CONFIG`.
 pub const WORKER_EXIT_DECLINED: i32 = 78;
 
-/// A worker exited [`WORKER_EXIT_DECLINED`] in the middle of a request: its backend cannot run on
-/// this host, its slot is declined (until a fresh worker is tried after a backoff), and nothing about
-/// the job or program it was given is known. Only the dispatcher constructs it, from the worker's exit
-/// code, or for a declined slot it will not respawn before then.
+/// A worker's slot is declined: it exited [`WORKER_EXIT_DECLINED`] before any guest was sent to it
+/// (its backend cannot run on this host), and the slot is out of use until a fresh worker is tried
+/// after a backoff. Nothing about the job or program that was waiting for it is known. Only the
+/// dispatcher constructs it, from the exit code of a worker it has sent no guest, or for a declined
+/// slot it will not respawn before then.
 #[derive(Debug, Clone)]
 pub struct WorkerDeclined {
     /// The declined slot, e.g. `sp1:cuda:0` or `sp1:measure:1`.
     pub slot_key: String,
+    /// Every card the job could be proved on (after its own filters: the cards it was admitted
+    /// on, the sizes it was measured at) has a declined worker: no card can take this job now,
+    /// though another card of the backend may be healthy.
+    pub every_candidate: bool,
 }
 
 impl std::fmt::Display for WorkerDeclined {
@@ -1142,6 +1341,35 @@ impl std::fmt::Display for WorkerDeclined {
 }
 
 impl std::error::Error for WorkerDeclined {}
+
+/// A proof refused because the slot it would run on is set aside: its workers failed to start, or
+/// died or stopped answering, in three proofs in a row, and it is not used until its cooldown has
+/// passed and a fresh worker has started there. Nothing of the job ran: an environment fault, not
+/// the job's. Only the dispatcher constructs it.
+#[derive(Debug, Clone)]
+pub struct SlotSetAside {
+    /// The slot, e.g. `risc0:cuda:0`.
+    pub slot_key: String,
+    /// How many failures in a row set it aside.
+    pub failures: u32,
+    /// Every card the job could be proved on is set aside (or declined), as
+    /// [`WorkerDeclined::every_candidate`]: no card can take this job now, though another card of
+    /// the backend may be healthy.
+    pub every_candidate: bool,
+}
+
+impl std::fmt::Display for SlotSetAside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "worker {} permanently failed after {} consecutive failures: its card is set aside \
+             until its cooldown has passed and a fresh worker starts there (not the job's fault)",
+            self.slot_key, self.failures
+        )
+    }
+}
+
+impl std::error::Error for SlotSetAside {}
 
 /// Bytes of HOST memory a worker is allowed to use, as the dispatcher sees it.
 ///
@@ -1716,14 +1944,22 @@ pub const SP1_NO_AUTOTUNE_ENV: &str = "ZKMINER_SP1_NO_AUTOTUNE";
 /// watchdog SIGKILL (which group-kills the worker) can never tear down a proving worker's warm server.
 pub const SP1_MEASURE_ONLY_ENV: &str = "ZKMINER_SP1_MEASURE_ONLY";
 
-/// For a risc0 worker: the retention store's directory, which its witness proofs read their input
-/// from (`WitnessProve::input_path` is below it). A worker confines itself before its first guest
-/// (Landlock), and reads nothing of the home directory afterwards that it was not told of before.
+/// For a worker that proves jobs: the retention store's directory, which its witness proofs read
+/// their input from (`WitnessProve::input_path` is below it). A worker confines itself before its
+/// first guest (Landlock), and reads nothing of the home directory afterwards that it was not told
+/// of before.
 pub const WITNESS_READ_DIR_ENV: &str = "ZKMINER_WITNESS_READ_DIR";
 
-/// For a risc0 worker: the root of the witness proofs' segment directories
-/// (`WitnessProve::segment_dir` is below it), which its confinement lets it write.
+/// For a risc0 worker that proves jobs: the miner's segment directory (`WitnessProve::segment_dir`
+/// is below it). The worker makes a directory of its own below it at its start, for its inline and
+/// its witness proofs' segments alike, and its confinement lets it write that one alone: not the
+/// whole of this, which every such worker's directory is below.
 pub const WITNESS_SEGMENT_DIR_ENV: &str = "ZKMINER_WITNESS_SEGMENT_DIR";
+
+/// What a risc0 worker told [`WITNESS_SEGMENT_DIR_ENV`] says, when it cannot make its own directory
+/// there, in the error it answers `Hello` with (it would refuse every witness proof after its
+/// claim, so it takes no job): the miner's page for it points at the directory, not at the GPU.
+pub const SEGMENT_DIR_DECLINE: &str = "could not make its own segment directory";
 
 /// Where SP1's servers take turns for their final wraps (`SP1_GROTH16_QUEUE_DIR`, lock files, one
 /// per slot) unless the operator says otherwise: `<home>/.zkminer/locks`. On disk, owned by the
@@ -2232,6 +2468,13 @@ pub fn sp1_min_available_vram_bytes(gpu: Sp1Gpu, total: Option<u64>, lean: Optio
 /// Absent means "let the SDK choose", which is device 0.
 pub const CUDA_DEVICE_ID_ENV: &str = "ZKMINER_CUDA_DEVICE_ID";
 
+/// The PCI address (`0000:01:00.0`) of the card a worker is pinned to, set by the dispatcher beside
+/// the pin for a worker of an NVIDIA, AMD or Intel card (`gpu_env`). The miner checks it against
+/// the worker's answer to `WorkerCommand::Devices` at every spawn: a pin is a vendor index, and the
+/// cards are renumbered when one leaves the device list, so after that a respawned worker would run
+/// on another slot's card.
+pub const GPU_PCI_BUS_ID_ENV: &str = "ZKMINER_GPU_PCI_BUS_ID";
+
 /// Marker in a spawn error meaning the worker SPOKE the protocol and deliberately
 /// DECLINED: it can run, but it cannot prove on this host (e.g. an SP1 worker whose
 /// `sp1-gpu-server` needs a CUDA runtime the host lacks).
@@ -2242,6 +2485,12 @@ pub const CUDA_DEVICE_ID_ENV: &str = "ZKMINER_CUDA_DEVICE_ID";
 /// makes the miner claim jobs it must then release at a penalty. Callers match on this
 /// to tell the two apart.
 pub const WORKER_DECLINED: &str = "worker declined: cannot prove on this host";
+/// What an SP1 worker says when its `sp1-gpu-server` cannot run here (it cannot start, or is not
+/// this worker's build): at the handshake, where it declines SP1, and in the failure of a proof that
+/// found it so before starting the server. The dispatcher then has a fresh worker's handshake, which
+/// no guest has reached, decide whether the slot is declined. A guest can write this text too; it
+/// only brings that check forward.
+pub const SP1_SERVER_CANNOT_RUN: &str = "this sp1-gpu-server cannot run here";
 /// The host has too little RAM free to start this proof right now.
 ///
 /// A TYPED error, not a string marker. It used to be a `&str` embedded in an `anyhow` message and
@@ -2355,13 +2604,23 @@ impl std::fmt::Display for HostMemoryShortage {
 
 impl std::error::Error for HostMemoryShortage {}
 
-/// Attached (as context) to a [`HostMemoryShortage`] that ran a proof (`attempted`) when the proof's
-/// own worker stayed within the memory reserved for it: the host ran short because of something
-/// else (another program, the page file not growing in time), not because of the job. Such a
-/// failure is not held against the job's program or submitter, and does not raise what its card is
-/// charged.
+/// Context on an attempted `HostMemoryShortage` (Windows): by the miner's own reading the host ran
+/// short of commit for something other than its processes, and the proof's own job stayed within
+/// what it was charged. The attempt still counts (a worker can hold commit where the miner does not
+/// see it), but it marks no one: the host's trouble is not the requester's or the program's. Only
+/// the dispatcher constructs it.
 #[derive(Debug, Clone, Copy)]
-pub struct ShortageFromOutside;
+pub struct ShortageOutsideTheJob;
+
+impl std::fmt::Display for ShortageOutsideTheJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the host ran short of commit for something other than the miner, with this proof \
+             within what it was charged"
+        )
+    }
+}
 
 /// Context on a `HostMemoryShortage` refused only to keep memory for a job that has waited longer
 /// for it (the dispatcher's memory line): the memory is there, but taking it would hold that job up.
@@ -2373,15 +2632,6 @@ impl std::fmt::Display for MemoryKeptForWaiter {
         write!(
             f,
             "the memory is kept for a job that has waited longer for it, and is due first"
-        )
-    }
-}
-
-impl std::fmt::Display for ShortageFromOutside {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the host ran short of memory while the proof stayed within what was reserved for it"
         )
     }
 }
@@ -2921,6 +3171,48 @@ pub struct BenchPowerState {
     pub on_battery: Option<bool>,
     /// `NSProcessInfo.thermalState`: 0 nominal, 1 fair, 2 serious, 3 critical.
     pub thermal: Option<u8>,
+}
+
+/// Windows: the power source and energy saver (`GetSystemPowerStatus`), as a benchmark row and the
+/// host read them: `on_battery` when the AC line is off and a battery is present, `low_power_mode`
+/// for energy saver (battery saver). `None` where the reading fails.
+#[cfg(windows)]
+pub fn windows_power_state() -> Option<BenchPowerState> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+    let mut status = SystemPowerStatus::default();
+    // SAFETY: `status` is valid for writes of its size and outlives the call.
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return None;
+    }
+    Some(windows_power_state_from(
+        status.ac_line_status,
+        status.battery_flag,
+        status.system_status_flag,
+    ))
+}
+
+/// [`windows_power_state`] from `SYSTEM_POWER_STATUS`'s `ACLineStatus` (0 offline, 1 online, 255
+/// unknown), `BatteryFlag` (128: no system battery) and `SystemStatusFlag` (1: energy saver on).
+pub fn windows_power_state_from(ac_line: u8, battery_flag: u8, status_flag: u8) -> BenchPowerState {
+    const NO_SYSTEM_BATTERY: u8 = 128;
+    BenchPowerState {
+        low_power_mode: Some(status_flag == 1),
+        on_battery: Some(ac_line == 0 && battery_flag & NO_SYSTEM_BATTERY == 0),
+        thermal: None,
+    }
 }
 
 /// `NSProcessInfo.thermalState` from which proving is throttled (serious). Fair is normal under
@@ -4241,6 +4533,20 @@ mod tests {
 
     use super::*;
 
+    /// Windows' power reading: on battery only with the AC line off and a battery present; energy
+    /// saver is the reduced-power mode. Read once here (it answers on any PC).
+    #[test]
+    fn the_windows_power_source_is_read_as_a_benchmark_row_carries_it() {
+        let on = |ac, flag, saver| windows_power_state_from(ac, flag, saver).reduced();
+        assert_eq!(on(1, 0, 0), None);
+        assert_eq!(on(0, 0, 0).as_deref(), Some("on battery"));
+        assert_eq!(on(0, 128, 0), None, "no battery");
+        assert_eq!(on(255, 0, 0), None, "unknown");
+        assert_eq!(on(1, 0, 1).as_deref(), Some("Low Power Mode"));
+        #[cfg(windows)]
+        assert!(windows_power_state().is_some());
+    }
+
     #[test]
     fn gpu_oom_classification() {
         // Real strings observed from the risc0/sp1 CUDA+HIP stacks.
@@ -4427,5 +4733,121 @@ mod tests {
         assert!(boxed.downcast_ref::<MeasureSetupFailed>().is_some());
         assert!(boxed.downcast_ref::<MeasurePreempted>().is_none());
         assert!(boxed.downcast_ref::<MeasureWallClockTimeout>().is_none());
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::WorkerResponse;
+
+    /// A frame the miner did not expect is described by kind and size: a megabyte of a worker's
+    /// text is not copied into a log line or an error.
+    #[test]
+    fn an_unexpected_frame_is_described_by_kind_and_size_only() {
+        let frame = WorkerResponse::WarmupDone {
+            request_id: 7,
+            summary: "x\n".repeat(1 << 19),
+            groth16_helper: false,
+        };
+        let said = frame.describe();
+        assert!(said.starts_with("WarmupDone ("), "{said}");
+        assert!(said.ends_with(" bytes)"), "{said}");
+        assert!(said.len() < 40 && !said.contains('x') && !said.contains('\n'));
+        let bytes: u64 = said["WarmupDone (".len()..said.len() - " bytes)".len()]
+            .parse()
+            .unwrap();
+        assert_eq!(bytes, bincode::serialize(&frame).unwrap().len() as u64);
+        assert_eq!(
+            WorkerResponse::Cancelled { request_id: 1 }.variant_name(),
+            "Cancelled"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bounded_message_tests {
+    use super::*;
+
+    /// A message that fits is kept whole; one that does not keeps both ends, cut on character
+    /// boundaries, and says how much it left out: never more than the bound, whether it came in
+    /// one piece or in many.
+    #[test]
+    fn an_error_message_is_kept_whole_or_cut_to_its_ends() {
+        let fits = "x".repeat(MAX_ERROR_MESSAGE_BYTES);
+        assert_eq!(cut_error_message(&fits), (fits.clone(), false));
+        assert!(cut_error_message(format!("{fits}y")).1);
+        assert_eq!(bounded_error_message("execute: no"), "execute: no");
+
+        let long = format!(
+            "execute: Session limit exceeded {} root cause",
+            "é".repeat(1 << 20)
+        );
+        let cut = bounded_error_message(&long);
+        assert!(cut.len() <= MAX_ERROR_MESSAGE_BYTES, "{}", cut.len());
+        assert!(cut.starts_with("execute: Session limit exceeded"));
+        assert!(cut.ends_with(" root cause"));
+        assert!(cut.contains(" bytes cut]… "));
+
+        // A `Display` that writes a byte at a time is held to the bound as it writes.
+        struct Drip(usize);
+        impl std::fmt::Display for Drip {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("start")?;
+                for _ in 0..self.0 {
+                    f.write_str("\u{7f}")?;
+                }
+                f.write_str("end")
+            }
+        }
+        let dripped = bounded_error_message(Drip(1 << 20));
+        assert!(dripped.len() <= MAX_ERROR_MESSAGE_BYTES);
+        assert!(dripped.starts_with("start") && dripped.ends_with("end"));
+        let just_over = bounded_error_message(Drip(MAX_ERROR_MESSAGE_BYTES));
+        assert!(just_over.len() <= MAX_ERROR_MESSAGE_BYTES && just_over.ends_with("end"));
+        assert_eq!(
+            bounded_error_message(Drip(10)),
+            format!("start{}end", "\u{7f}".repeat(10))
+        );
+    }
+
+    /// An `Error` frame carries at most the bound, whatever message it was given, and a frame that
+    /// carries more (a worker of another build, or one a guest took over) is cut as it is read.
+    #[test]
+    fn an_error_frame_is_bounded_when_written_and_when_read() {
+        let huge = "\u{7f}".repeat(8 << 20);
+        let response = WorkerResponse::Error {
+            request_id: 7,
+            kind: ErrorKind::ProofFailed,
+            message: format!("execute: Unknown syscall: {huge}"),
+        };
+        let mut frame = Vec::new();
+        crate::codec::write_message(&mut frame, &response).unwrap();
+        assert!(frame.len() < 2 * MAX_ERROR_MESSAGE_BYTES, "{}", frame.len());
+        let read: WorkerResponse = crate::codec::read_message(&mut frame.as_slice()).unwrap();
+        let WorkerResponse::Error { message, .. } = read else {
+            panic!("not an error")
+        };
+        assert!(message.starts_with("execute: Unknown syscall: "));
+
+        // The same frame written whole: the message is the last field, a length and its bytes.
+        let empty = WorkerResponse::Error {
+            request_id: 7,
+            kind: ErrorKind::ProofFailed,
+            message: String::new(),
+        };
+        let mut raw = bincode::serialize(&empty).unwrap();
+        raw.truncate(raw.len() - 8);
+        raw.extend_from_slice(&(huge.len() as u64).to_le_bytes());
+        raw.extend_from_slice(huge.as_bytes());
+        let read: WorkerResponse = bincode::deserialize(&raw).unwrap();
+        let WorkerResponse::Error { message, kind, .. } = read else {
+            panic!("not an error")
+        };
+        assert!(matches!(kind, ErrorKind::ProofFailed));
+        assert!(
+            message.len() <= MAX_ERROR_MESSAGE_BYTES,
+            "{}",
+            message.len()
+        );
     }
 }

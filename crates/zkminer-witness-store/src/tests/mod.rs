@@ -9,6 +9,7 @@ mod classify;
 mod crash;
 mod durability;
 mod races;
+mod walks;
 #[cfg(windows)]
 mod windows;
 

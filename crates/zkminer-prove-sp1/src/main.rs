@@ -194,6 +194,22 @@ impl std::fmt::Display for ServerLost {
 
 impl std::error::Error for ServerLost {}
 
+/// This worker declined the miner's handshake (and said why in its answer): it exits with
+/// [`WORKER_EXIT_DECLINED`], which is how a worker says it cannot run its backend here, never with
+/// a clean shutdown's 0.
+///
+/// [`WORKER_EXIT_DECLINED`]: zkminer_prover_protocol::types::WORKER_EXIT_DECLINED
+#[derive(Debug)]
+struct HandshakeDeclined;
+
+impl std::fmt::Display for HandshakeDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "declined the handshake")
+    }
+}
+
+impl std::error::Error for HandshakeDeclined {}
+
 /// Whether the text of a [`SdkError`] says the client can no longer be used: a read or a write on
 /// its one connection failed, which also leaves a part-read reply in the stream, or a reply was
 /// not one its request can have, so replies no longer line up with requests.
@@ -390,6 +406,8 @@ use zkminer_prover_protocol::{
 };
 
 mod bundled_server;
+/// SP1's Groth16 circuit: its pinned download and its unpack, for the warm-up's install (`warmup`).
+mod circuit_install;
 mod confinement;
 mod executor_build;
 #[cfg(test)]
@@ -426,6 +444,12 @@ mod sp1_metal_adapt;
 #[path = "../../zkminer-prover/src/sp1_metal_coexist.rs"]
 mod sp1_metal_coexist;
 
+/// The name of the server's pipe on Windows, new at every server start.
+#[cfg(any(windows, test))]
+mod server_pipe;
+/// Windows: the server's directory for its proofs' files, this worker's own.
+#[cfg(windows)]
+mod server_shm;
 /// The Macs the sizing figures were measured on (ZS12), shared with the host like the sizing
 /// table below.
 #[cfg(target_os = "macos")]
@@ -507,10 +531,84 @@ fn init_logging() {
     }
 }
 
+/// Windows: the `PATH` this worker, and so the `sp1-gpu-server` it starts, runs with: the server
+/// build's `<name>-lib/` (`lib`), the installed server's directory (`server_dir`), the system
+/// directory (`system`) and the Windows directory above it; nothing of the `PATH` the worker was
+/// started with. The server finds its DLLs beside itself, in the system directories and on `PATH`,
+/// and starts its helpers (`groth16_gpu_helper`, `r1cs_solve_plan`) from the first `PATH`
+/// directory that has one: from a directory of the operator's `PATH` that another account can
+/// write, that would be their program, run as this account. Neither helper is needed (without one
+/// the server proves the Groth16 wrap with gnark on the CPU and solves on the CPU), and the CUDA
+/// one the release ships is named by its full path (`windows_tuning::apply_cuda_groth16_helper`);
+/// the miner checks who can change those directories before it starts this worker.
+#[cfg(windows)]
+fn server_search_path(
+    lib: Option<std::path::PathBuf>,
+    server_dir: Option<std::path::PathBuf>,
+    system: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let windows = system
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_path_buf);
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for dir in lib
+        .into_iter()
+        .chain(server_dir)
+        .chain(system)
+        .chain(windows)
+    {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+#[cfg(all(test, windows))]
+mod server_search_path_tests {
+    use super::server_search_path;
+    use std::path::PathBuf;
+
+    /// The `PATH` the server inherits holds its build's libraries, its own directory and the
+    /// system's, in that order, each once, and nothing of the `PATH` the worker was started with.
+    #[test]
+    fn the_servers_path_is_its_own() {
+        let p = PathBuf::from;
+        assert_eq!(
+            server_search_path(
+                Some(p(r"C:\w\sp1-gpu-server-hip-lib")),
+                Some(p(r"C:\u\.sp1\bin")),
+                Some(p(r"C:\Windows\System32")),
+            ),
+            [
+                p(r"C:\w\sp1-gpu-server-hip-lib"),
+                p(r"C:\u\.sp1\bin"),
+                p(r"C:\Windows\System32"),
+                p(r"C:\Windows"),
+            ]
+        );
+        assert_eq!(
+            server_search_path(Some(p(r"C:\u\.sp1\bin")), Some(p(r"C:\u\.sp1\bin")), None),
+            [p(r"C:\u\.sp1\bin")]
+        );
+        assert!(server_search_path(None, None, None).is_empty());
+    }
+}
+
 /// The variable that turns the vkey-hash↔programId check off (a yes/no flag).
 const PROGRAM_ID_CHECK_ENV: &str = "ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK";
 
 fn main() {
+    // Windows, first, before any GPU runtime or library is touched: libraries loaded by name come
+    // from beside this binary or System32 only, never from its current directory or `PATH`
+    // (`zkminer_prover_protocol::trust::restrict_library_search`), as in the miner.
+    #[cfg(windows)]
+    if let Err(e) = zkminer_prover_protocol::trust::restrict_library_search() {
+        eprintln!("zkminer: the library search could not be limited to System32 ({e})");
+    }
+    // The handshake's probes count their time from here (`handshake_probe_timeout`).
+    let _ = WORKER_STARTED.set(Instant::now());
     // First, while the process has one thread: no capability on any thread it will ever have, nor
     // on anything it starts (a no-op unless the miner runs as root). The confinement checks this
     // before the first guest and refuses otherwise.
@@ -519,21 +617,25 @@ fn main() {
         eprintln!("zkminer: this worker cannot drop its capabilities ({e}): it runs no guest");
     }
     // Windows: its threads, those running and those to come, closed to every other process of the
-    // user, another worker included (`zkminer_prover_protocol::threads`).
-    // The sandboxed execute of a witness job also re-locks its threads every second, for the
-    // loader's own workers, which never run the hook (`threads::keep_threads_locked`), as the risc0
-    // CPU worker's does.
+    // user, another worker included (`zkminer_prover_protocol::threads`). Re-locked every second,
+    // for the loader's own workers, which never run the hook (`threads::keep_threads_locked`):
+    // those running before `main`, and those a GPU runtime's `LoadLibrary` starts later, as the
+    // risc0 worker's are.
     let witness_execute = std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(
             zkminer_prover_protocol::WITNESS_EXECUTE_ARG,
         ));
     #[cfg(windows)]
-    if let Err(e) = if witness_execute {
+    if let Err(e) =
         zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1))
-            .and_then(|()| zkminer_prover_protocol::logon::narrow_default_dacl().map(|_| ()))
-    } else {
-        zkminer_prover_protocol::threads::lock_threads()
-    } {
+            .and_then(|()| {
+                if witness_execute {
+                    zkminer_prover_protocol::logon::narrow_default_dacl().map(|_| ())
+                } else {
+                    Ok(())
+                }
+            })
+    {
         eprintln!("zkminer: this worker could not close its threads to other processes ({e})");
         // A sandboxed execute does not run a guest open to other processes: the miner reads it as
         // a sandbox failure.
@@ -689,8 +791,13 @@ fn main() {
 
     // Where sp1-gpu-server writes a proof's task counts, for `ProgressPoller`. Set before any server
     // is started: it inherits this process's environment. A server without the feature ignores it.
+    // On Linux once the worker's private temporary directory is made (below).
+    #[cfg(not(target_os = "linux"))]
     if std::env::var_os(SP1_PROGRESS_FILE_ENV).is_none() {
-        std::env::set_var(SP1_PROGRESS_FILE_ENV, progress_file_path());
+        std::env::set_var(
+            SP1_PROGRESS_FILE_ENV,
+            progress_file_in(&std::env::temp_dir()),
+        );
     }
 
     // Which card this worker drives, set by the dispatcher. Read here as well as in the worker loop
@@ -750,15 +857,44 @@ fn main() {
     // there for a DLL that is not beside the executable. Only the installed server's directory was
     // looked at, which nothing creates since the shipped one stopped being copied there: a fresh
     // install never loaded the shipped runtime, and an old copy left there shadowed the new one.
+    // The rest of that PATH is the server's own directory and the system's, never the operator's
+    // (`server_search_path`).
     #[cfg(windows)]
-    if let Some(lib) = bundled_server::server_lib_dir() {
-        let mut dirs = vec![lib];
-        dirs.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
+    {
+        let server_dir = warmup::server_path()
+            .ok()
+            .and_then(|server| server.parent().map(std::path::Path::to_path_buf));
+        let dirs = server_search_path(
+            bundled_server::server_lib_dir(),
+            server_dir,
+            zkminer_prover_protocol::trust::system_directory().ok(),
+        );
         if let Ok(path) = std::env::join_paths(dirs) {
             std::env::set_var("PATH", path);
         }
+    }
+    // And this worker's current directory, which the server inherits and where Windows looks for a
+    // DLL before PATH, is one of the server's own (`bundled_server::server_current_dir`), never the
+    // folder the miner was started from. Nothing here names a file relative to it: the miner passes
+    // absolute paths.
+    #[cfg(windows)]
+    match bundled_server::server_current_dir() {
+        Some(dir) => match std::env::set_current_dir(&dir) {
+            Ok(()) => tracing::debug!("current directory {}", dir.display()),
+            Err(e) => tracing::warn!(
+                "cannot make {} the current directory ({e}): the server may load a DLL from {}",
+                dir.display(),
+                std::env::current_dir()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default()
+            ),
+        },
+        None => tracing::warn!(
+            "no directory of the server's to make the current one: the server may load a DLL from {}",
+            std::env::current_dir()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default()
+        ),
     }
 
     // `--install-artifacts`: what a `Warmup` installs in the user's profile (the server above, the
@@ -777,8 +913,15 @@ fn main() {
     #[cfg(target_os = "linux")]
     {
         confinement::prepare();
+        // The progress file in that directory: the one place both this worker and its confined
+        // server may write, and no other user can. Not in the shared temporary directory, which
+        // neither reaches once confined and where another user could make the name first. An
+        // inherited value is replaced too: no other place is one both reach.
+        if let Some(dir) = confinement::private_tmp() {
+            std::env::set_var(SP1_PROGRESS_FILE_ENV, progress_file_in(dir));
+        }
         if !sp1_measure_only() {
-            if let Err(e) = confinement::route_server_through_shim() {
+            if let Err(e) = confinement::route_server_through_shim(our_cuda_device) {
                 tracing::error!(
                     "cannot start sp1-gpu-server through its confinement ({e}): this worker will \
                      start no server"
@@ -788,6 +931,17 @@ fn main() {
             }
         }
     }
+
+    // Windows: a directory of this worker's own for its server's proofs' files, and the shared one
+    // for the final wrap's caches, named before any server starts (`server_shm`). Without them the
+    // server would use a `\dev\shm` folder at the current drive's root, which any local account
+    // may create.
+    #[cfg(windows)]
+    let server_dir = if sp1_measure_only() {
+        None
+    } else {
+        server_shm::name_the_server_dirs()
+    };
 
     // Direct benchmark mode: run benchmarks and print results to stderr (stdout is redirected).
     if std::env::args().any(|a| a == "--benchmark") {
@@ -801,6 +955,12 @@ fn main() {
     // while it is still exiting gets the answer "still running". The loop keeps it in `IPC_OUT`, a
     // static, which is never dropped.
     let result = run_worker_loop(ipc_stdout);
+    // Windows: the server's directory goes with this worker (what its ending server still holds
+    // is left to the next worker's sweep).
+    #[cfg(windows)]
+    if let Some(dir) = &server_dir {
+        server_shm::remove_own_dir(dir);
+    }
     // macOS (KS1D-WRK): the loop dropped the server (`kill_on_drop`'s SIGKILL), which leaves its
     // socket in /tmp; remove it when it is ours.
     #[cfg(target_os = "macos")]
@@ -808,6 +968,10 @@ fn main() {
         tracing::info!("removed the server's socket {}", socket.display());
     }
     if let Err(e) = result {
+        // Said, and answered, when it was decided.
+        if e.is::<HandshakeDeclined>() {
+            std::process::exit(zkminer_prover_protocol::types::WORKER_EXIT_DECLINED);
+        }
         tracing::error!("Worker fatal error: {e}");
         std::process::exit(if e.is::<ServerLost>() {
             zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST
@@ -1080,7 +1244,11 @@ fn bench_power_state() -> Option<zkminer_prover_protocol::BenchPowerState> {
     {
         Some(metal_start::power_state())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        zkminer_prover_protocol::types::windows_power_state()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         None
     }
@@ -1186,6 +1354,14 @@ fn build_prover(
     })?;
     server_needs_no_download()?;
     reap_orphaned_gpu_servers(cuda_device_id, ORPHAN_EXIT_WAIT);
+    // Windows: a name for the server's pipe that nobody can have taken (`server_pipe`), new for
+    // this start: the SDK's client reads it below, and the server it starts inherits it.
+    #[cfg(windows)]
+    server_pipe::name_the_next_server().map_err(|e| {
+        format!(
+            "sp1-gpu-server's pipe has no name of its own, so this worker starts no server: {e}"
+        )
+    })?;
     // macOS (ZS3): the server's settings from the memory available now, read after the reaper has
     // returned so a dying orphan's memory is not counted as free, and passed to the server through
     // `SP1_METAL_TIER_SETTINGS`. A refusal starts no server.
@@ -1276,6 +1452,16 @@ fn sdk_build_panic_detail(payload: &(dyn std::any::Any + Send), at: Option<Strin
     match at {
         Some(at) => format!("{text} (panicked at {at})"),
         None => text,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_manifest_tests {
+    /// This test program, linked by the crate's build script as the worker is, embeds the manifest
+    /// and runs with UTF-8 as its code page.
+    #[test]
+    fn this_worker_embeds_the_windows_manifest() {
+        zkminer_prover_protocol::windows_program::this_program_runs_as_built().unwrap();
     }
 }
 
@@ -1919,10 +2105,11 @@ fn run_executor_canary<P: sp1_sdk::blocking::Prover>(prover: &P) -> Result<(), S
     }
 }
 
-/// The executor canary's verdict, once per worker: [`run_executor_canary`] the first time a guest
-/// command reaches the point where its guest would run, once the worker is confined
-/// ([`confine_worker`]), with that command's prover. A worker that cannot run it cannot run any
-/// requester's guest either, and says so ([`decline_executor`]) before it runs one.
+/// The executor canary's verdict, once per worker: [`run_executor_canary`] at the end of a
+/// measure-only worker's set-up (`Warmup`), else the first time a guest command reaches the point
+/// where its guest would run, once the worker is confined ([`confine_worker`]), with that command's
+/// prover. A worker that cannot run it cannot run any requester's guest either, and says so
+/// ([`decline_executor`]) before it runs one.
 fn executor_canary<P: sp1_sdk::blocking::Prover>(prover: &P) -> Result<(), String> {
     static VERDICT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     VERDICT
@@ -1982,6 +2169,10 @@ fn environment_fault_or_decline<P: sp1_sdk::blocking::Prover>(prover: &P, failur
 /// a worker that declines its handshake. An environment fault (the executor cannot share memory with
 /// its runner under the confinement, say), so neither the job nor its program is blamed.
 ///
+/// The dispatcher takes the code at its word only from a worker it has sent no guest (a measure
+/// worker's set-up, a benchmark): on a command that carries a requester's guest it reads this exit
+/// as a death like any other, since a guest that took the process over could exit the same way.
+///
 /// [`WORKER_EXIT_DECLINED`]: zkminer_prover_protocol::types::WORKER_EXIT_DECLINED
 fn decline_executor(reason: &str) -> ! {
     tracing::error!(
@@ -2007,22 +2198,19 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
             server.display()
         ));
     }
-    let (outcome, stdout) = proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new(&server).arg("--version"),
-        PROBE_TIMEOUT,
-        PROBE_STDERR_CAP,
-    );
-    let want = sp1_primitives::SP1_CRATE_VERSION;
+    let (outcome, stdout) = probe_server_version(&server, PROBE_TIMEOUT);
+    // One that cannot start, or of another version (which the SDK would try to replace, with a
+    // network this worker no longer has), is not started: the failure names it, and the dispatcher
+    // checks a fresh worker's handshake on it (`SP1_SERVER_CANNOT_RUN`).
+    if let Outcome::Ran { code, stderr, .. } = &outcome {
+        if let Some(refusal) = server_refusal(&server, *code, &stdout, stderr) {
+            return Err(refusal);
+        }
+    }
     match outcome {
-        Outcome::Ran { .. } if stdout.trim() != want => Err(format!(
-            "{} reports version {:?}, not {want:?}; the SDK would download another, and this \
-             worker has no network to: install the sp1-gpu-server shipped beside this worker \
-             (built from the same hemilabs/sp1 commit)",
-            server.display(),
-            stdout.trim()
-        )),
-        // And it must share memory through descriptors (`SERVER_CAPABILITY`), checked again here,
-        // with a full budget, for a handshake that could not tell: unsettled is a no here.
+        // And it must share memory through descriptors and listen where this worker says
+        // (`SERVER_NEEDS`), checked again here, with a full budget, for a handshake that could not
+        // tell: unsettled is a no here.
         #[cfg(target_os = "linux")]
         _ => match server_capability(&server, PROBE_TIMEOUT) {
             Capability::Present => Ok(()),
@@ -2035,6 +2223,26 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
                  worker starts no server",
                 server.display()
             )),
+        },
+        // On Windows, that it takes its pipe's name from this worker (`SERVER_NEEDS`). Unsettled
+        // is not a no there: a server that did not take the name would only not be reached, and
+        // the proof fail as it does without a server, while refusing to start one over a slow
+        // probe would fail a proof that a good server makes.
+        #[cfg(windows)]
+        _ => match server_capability(&server, PROBE_TIMEOUT) {
+            Capability::Present => Ok(()),
+            Capability::Absent(why) => Err(format!(
+                "{}: {why}",
+                zkminer_prover_protocol::types::WORKER_DECLINED
+            )),
+            Capability::Unknown(why) => {
+                tracing::warn!(
+                    "could not ask {} what it can do (--capabilities: {why}); starting it all the \
+                     same",
+                    server.display()
+                );
+                Ok(())
+            }
         },
         // On a Mac, that it is the Metal build, likewise (SP1 Metal port ZS1).
         #[cfg(target_os = "macos")]
@@ -2050,7 +2258,7 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
                 server.display()
             )),
         },
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         _ => Ok(()),
     }
 }
@@ -2110,7 +2318,10 @@ fn own_server_socket(device: Option<u32>) -> Option<std::path::PathBuf> {
 ///
 /// `None` for a name no socket could have: this comes from a process's environment and ends up
 /// being unlinked.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+///
+/// In `/tmp`, where the SDK puts the socket when no directory is named for it. On Linux this worker
+/// names one for its own server (`confinement`), so this is no longer where its own socket is.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn server_socket_path(server_name: &str, device: u32) -> Option<std::path::PathBuf> {
     if server_name.contains('/') {
         return None;
@@ -2128,11 +2339,27 @@ fn server_socket_path(server_name: &str, device: u32) -> Option<std::path::PathB
 /// and the child inherits `SP1_GPU_SERVER_NAME` from the worker, so this is more reliable than
 /// guessing, and right for a server of another vendor's build. An `environ` is empty once its
 /// process has started exiting, which yields `None`.
-#[cfg(target_os = "linux")]
+///
+/// `None` too for a server whose worker named a directory for its socket
+/// (`confinement::SOCKET_DIR_ENV`), as every worker of this build does: that directory was the
+/// worker's own and is removed whole once the worker is gone (`private_tmpdir`), no other worker's
+/// client looks there, and nothing in a directory is unlinked on the word of another process's
+/// environment. What is left to remove is a socket in `/tmp`: a server of an earlier build, or one
+/// started by hand.
+#[cfg(any(target_os = "linux", test))]
 fn server_socket_of_environ(environ: &[u8]) -> Option<std::path::PathBuf> {
     let mut device = None;
     let mut name = "";
+    let mut in_a_directory_of_its_own = false;
     for entry in environ.split(|b| *b == 0) {
+        // On the bytes: a directory that is not UTF-8 is a directory named all the same.
+        if let Some(dir) = entry
+            .strip_prefix(confinement::SOCKET_DIR_ENV.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b"="))
+        {
+            in_a_directory_of_its_own = !dir.is_empty();
+            continue;
+        }
         // `continue`, NOT `?`. An `environ` blob is arbitrary bytes, and one non-UTF8 entry
         // anywhere before ours — a path, LS_COLORS, anything inherited from an operator's shell —
         // must not abort the whole scan and answer "cannot tell".
@@ -2144,6 +2371,9 @@ fn server_socket_of_environ(environ: &[u8]) -> Option<std::path::PathBuf> {
         } else if let Some(v) = text.strip_prefix("SP1_GPU_SERVER_NAME=") {
             name = v;
         }
+    }
+    if in_a_directory_of_its_own {
+        return None;
     }
     server_socket_path(name, device?)
 }
@@ -2324,16 +2554,11 @@ fn reap_orphaned_gpu_servers(our_device: Option<u32>, wait: Duration) {
         if killed.is_empty() {
             return;
         }
-        // Our own as well: the orphan on our card may have been past telling us its name. A
-        // measure-only worker has none. It starts no server, and it has no device of its own: its
-        // default of 0 would name the live socket of whichever worker proves on card 0.
-        if !sp1_measure_only() {
-            if let Some(own) =
-                server_socket_path(&confinement::sdk_server_name(), our_device.unwrap_or(0))
-            {
-                let _ = std::fs::remove_file(own);
-            }
-        }
+        // Nothing of our own to remove. This worker's server listens in the worker's private
+        // directory (`confinement`), which is new with this process: no orphan was ever there, and
+        // this worker's client connects nowhere else. It used to listen at a fixed path in `/tmp`,
+        // which an orphan on our card could have left behind (and which any other user could take).
+        let _ = our_device;
         tracing::warn!(
             "reaped {} orphaned sp1-gpu-server process(es)",
             killed.len()
@@ -2700,14 +2925,10 @@ fn sp1_usability() -> Result<(), String> {
     // The SDK does `env::var("HOME").expect(...)` to locate the server (hemilabs/sp1 falls back to
     // USERPROFILE, which is all Windows sets), so an unset HOME is a panic rather than an error.
     // Systemd units routinely have no HOME.
+    // On Windows a HOME that is not the profile is refused there too (`warmup::sdk_home`).
     let server = match warmup::server_path() {
         Ok(server) => server,
-        Err(_) => {
-            return Err(
-                "$HOME is not set, and the SP1 SDK requires it to locate ~/.sp1/bin/sp1-gpu-server (it panics without it)"
-                    .to_string(),
-            )
-        }
+        Err(e) => return Err(e.to_string()),
     };
 
     // The server this release ships beside the worker could not be installed: what runs instead is
@@ -2750,13 +2971,17 @@ fn sp1_usability() -> Result<(), String> {
             return Err(why);
         }
     }
-    let (gpu_available, _) = detect_gpu();
-    if warmup::drives_cuda() && !gpu_available && !nvidia_gpu_in_proc() {
-        return Err(
-            "no NVIDIA GPU detected (neither nvidia-smi nor /proc/driver/nvidia/gpus \
-             reports one) and this SP1 worker is CUDA-only -- it has no CPU proving path"
-                .to_string(),
-        );
+    // Asked only of a CUDA server's worker, the one it matters to, and within what is left of the
+    // handshake: no time left reads as no answer, which only the second witness can make a decline.
+    if warmup::drives_cuda() {
+        let gpu_available = handshake_probe_timeout(NVIDIA_SMI_TIMEOUT, handshake_elapsed())
+            .is_some_and(|timeout| detect_gpu_within(timeout).0);
+        if !gpu_available && !nvidia_gpu_in_proc() {
+            return Err(format!(
+                "no NVIDIA GPU detected ({NO_NVIDIA_GPU_SEEN}) and this SP1 worker is CUDA-only -- \
+                 it has no CPU proving path"
+            ));
+        }
     }
 
     // If the server binary is already present it must actually EXECUTE. A prebuilt
@@ -2782,62 +3007,68 @@ fn sp1_usability() -> Result<(), String> {
     // and the one this release ships was installed above if it could be.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     executor_build::check_server(&server)?;
-    // Decline ONLY on an UNREPAIRABLE failure. Being stricter than this disables hosts
-    // the SDK can fix by itself.
-    //
-    // `maybe_download_server` ignores `--version`'s exit STATUS entirely: it reads
-    // stdout, compares it to SP1_CRATE_VERSION, and re-downloads on a mismatch. A stale,
-    // truncated, zero-byte or wrong-version server is therefore exactly the state the SDK
-    // exists to repair, and declining it here would permanently kill SP1 over something
-    // that self-heals on the next run.
-    //
-    // What does NOT self-heal is a loader failure: the asset is pinned to the SDK's own
-    // version, so a re-download reproduces the same libcudart.so.12 ABI gap. That, and a
-    // binary that cannot be exec'd at all, is the only case worth declining.
+    server_runs_here(&server)
+}
+
+/// Whether `server` runs here and is this worker's build: its `--version` must print this worker's
+/// SP1 version, whatever its exit status ([`server_refusal`]: no server of another version, and none
+/// that cannot start, is ever replaced or started), then it must list what this worker needs of it
+/// (`server_capability`). A probe that cannot tell (it timed out, the wait failed, the start failed
+/// for a moment, the handshake had no time left for it) leaves SP1 advertised: only what provably
+/// cannot work is declined. Inside the handshake: each probe has what is left of the host's
+/// budget (`handshake_probe_timeout`).
+fn server_runs_here(server: &std::path::Path) -> Result<(), String> {
+    let Some(version_timeout) = handshake_probe_timeout(PROBE_TIMEOUT, handshake_elapsed()) else {
+        // As a timeout: no verdict, and the server is checked again before it starts.
+        tracing::warn!(
+            "no time was left in the handshake to run {} --version; leaving SP1 advertised, and \
+             checking the server again before it starts",
+            server.display()
+        );
+        return Ok(());
+    };
     let probed = Instant::now();
-    match probe_server_version(&server, PROBE_TIMEOUT) {
-        // It runs. Then what it can do: see `server_capability`. Only here, where `--version` came
-        // back, so the two probes fit the handshake: the second has what is left of the first's
-        // budget, and at least a second (the binary is in the page cache by now).
-        #[cfg(target_os = "linux")]
-        Outcome::Ran { success: true, .. } => {
-            let timeout = PROBE_TIMEOUT
-                .saturating_sub(probed.elapsed())
-                .max(Duration::from_secs(1));
-            match server_capability(&server, timeout) {
-                Capability::Present => Ok(()),
-                Capability::Absent(why) => Err(why),
-                Capability::Unknown(why) => {
-                    tracing::warn!(
-                        "could not tell whether {} shares memory through descriptors ({why}); \
-                         leaving SP1 advertised, and checking again before its server starts",
-                        server.display()
-                    );
-                    Ok(())
-                }
-            }
+    let (outcome, stdout) = probe_server_version(server, version_timeout);
+    if let Outcome::Ran { code, stderr, .. } = &outcome {
+        if let Some(refusal) = server_refusal(server, *code, &stdout, stderr) {
+            return Err(refusal);
         }
+    }
+    let server = server.to_path_buf();
+    match outcome {
+        // It runs and is this worker's version. Then what it can do: see `server_capability`. Only
+        // here, where `--version` came back, so the two probes fit the handshake: the second has
+        // what is left of the first's budget, and at least a second (the binary is in the page
+        // cache by now), if the handshake still has that.
+        #[cfg(any(target_os = "linux", windows))]
+        Outcome::Ran { .. } => match capability_in_handshake(&server, probed) {
+            Capability::Present => Ok(()),
+            Capability::Absent(why) => Err(why),
+            Capability::Unknown(why) => {
+                tracing::warn!(
+                    "could not ask {} what it can do (--capabilities: {why}); leaving SP1 \
+                     advertised, and checking again before its server starts",
+                    server.display()
+                );
+                Ok(())
+            }
+        },
         // On a Mac: that it is the Metal build (SP1 Metal port V0's `--capabilities`).
         #[cfg(target_os = "macos")]
-        Outcome::Ran { success: true, .. } => {
-            let timeout = PROBE_TIMEOUT
-                .saturating_sub(probed.elapsed())
-                .max(Duration::from_secs(1));
-            match server_capability(&server, timeout) {
-                Capability::Present => Ok(()),
-                Capability::Absent(why) => Err(why),
-                Capability::Unknown(why) => {
-                    tracing::warn!(
-                        "could not tell whether {} is the Metal build of sp1-gpu-server ({why}); \
+        Outcome::Ran { .. } => match capability_in_handshake(&server, probed) {
+            Capability::Present => Ok(()),
+            Capability::Absent(why) => Err(why),
+            Capability::Unknown(why) => {
+                tracing::warn!(
+                    "could not tell whether {} is the Metal build of sp1-gpu-server ({why}); \
                          leaving SP1 advertised, and checking again before its server starts",
-                        server.display()
-                    );
-                    Ok(())
-                }
+                    server.display()
+                );
+                Ok(())
             }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        Outcome::Ran { success: true, .. } => {
+        },
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        Outcome::Ran { .. } => {
             let _ = probed;
             Ok(())
         }
@@ -2855,7 +3086,7 @@ fn sp1_usability() -> Result<(), String> {
                  timeout, so it will wedge where we gave up, and the job will be killed by \
                  the proving watchdog and released. Anything it managed to say first: {}",
                 server.display(),
-                PROBE_TIMEOUT,
+                version_timeout,
                 if stderr.trim().is_empty() {
                     "(nothing)"
                 } else {
@@ -2869,38 +3100,36 @@ fn sp1_usability() -> Result<(), String> {
         // every child and makes every waitpid return ECHILD). That says nothing about the
         // binary, so it must not reach the decline: `WORKER_DECLINED` is permanent for the
         // process, and `slot_eligible` never re-enables a declined slot.
-        Outcome::Unsettled(e) => {
+        Outcome::Unsettled { err: e, stderr } => {
             tracing::warn!(
                 "could not determine the outcome of {} --version ({e}); leaving SP1 \
-                 advertised rather than declining on a verdict we do not have",
-                server.display()
+                 advertised rather than declining on a verdict we do not have. Anything it said: \
+                 {}",
+                server.display(),
+                if stderr.trim().is_empty() {
+                    "(nothing)"
+                } else {
+                    stderr.trim()
+                },
             );
             Ok(())
         }
-        Outcome::Ran {
-            success: false,
-            stderr,
-        } => {
-            let low = stderr.to_ascii_lowercase();
-            let unrepairable = low.contains("error while loading shared libraries")
-                || low.contains("cannot open shared object file")
-                || low.contains("symbol lookup error")
-                || low.contains("glibc_");
-            if unrepairable {
-                Err(format!(
-                    "{} exists but cannot run: {}",
-                    server.display(),
+        // It exited, but its output was still open when the budget ran out (a process it started
+        // holds it, or this worker's reader did not get to run): its version cannot be read, so
+        // no verdict, as for a timeout, and the server is checked again before it starts.
+        Outcome::Incomplete { stderr, .. } => {
+            tracing::warn!(
+                "{} --version exited, but its output was still open after {:?}; leaving SP1 \
+                 advertised, and checking the server again before it starts. Anything it said: {}",
+                server.display(),
+                version_timeout,
+                if stderr.trim().is_empty() {
+                    "(nothing)"
+                } else {
                     stderr.trim()
-                ))
-            } else {
-                tracing::warn!(
-                    "{} --version exited non-zero without a loader error; leaving the \
-                     verdict to the SDK's own version check and re-download: {}",
-                    server.display(),
-                    stderr.trim()
-                );
-                Ok(())
-            }
+                },
+            );
+            Ok(())
         }
         // Could not exec at all. Decline only when that is a property of the binary; a
         // transient condition (the file being rewritten, a fork failing under memory
@@ -2916,22 +3145,72 @@ fn sp1_usability() -> Result<(), String> {
             );
             Ok(())
         }
-        Outcome::SpawnFailed { err, .. } => {
-            Err(format!("cannot execute {}: {err}", server.display()))
-        }
+        Outcome::SpawnFailed { err, .. } => Err(spawn_refusal(&server, &err)),
     }
 }
 
-/// What a worker needs of its server, which `sp1-gpu-server --capabilities` lists: its executor
-/// shares the guest's memory and trace ring with its runner process through file descriptors, never
-/// names in `/dev/shm`. The confinement gives no SP1 process `/dev/shm`, so a server without it
-/// fails every proof, after the job is claimed. A server built before the flag reports the same
-/// `--version` and refuses `--capabilities`.
-#[cfg(target_os = "linux")]
-const SERVER_CAPABILITY: &str = "fd-shared-memory";
+/// Why `server` cannot be this worker's server, from the error its start failed with: named as a
+/// refusal by Windows' application control where it is one, with what to do about it.
+fn spawn_refusal(server: &std::path::Path, err: &std::io::Error) -> String {
+    match err
+        .raw_os_error()
+        .and_then(zkminer_prover_protocol::windows_program::application_control_error)
+    {
+        Some(feature) if cfg!(windows) => format!(
+            "{}: {} cannot start: {feature} refused it ({err}). {}",
+            zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN,
+            server.display(),
+            zkminer_prover_protocol::windows_program::APPLICATION_CONTROL_REMEDY,
+        ),
+        _ => format!("cannot execute {}: {err}", server.display()),
+    }
+}
 
-/// Whether the server has [`SERVER_CAPABILITY`] (on a Mac: `metal_device::SERVER_CAPABILITIES`).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// One thing a worker needs of its server: the line `sp1-gpu-server --capabilities` lists for it,
+/// and what a server without it does, for the decline (it completes "<the server's path> ...").
+/// A server built before the flag reports the same `--version` and refuses `--capabilities`.
+#[cfg(any(target_os = "linux", windows))]
+struct ServerNeed {
+    capability: &'static str,
+    without: &'static str,
+}
+
+/// The server's executor shares the guest's memory and trace ring with its runner process through
+/// file descriptors, never names in `/dev/shm`. The confinement gives no SP1 process `/dev/shm`, so
+/// a server without it fails every proof, after the job is claimed.
+#[cfg(any(target_os = "linux", all(windows, test)))]
+const FD_SHARED_MEMORY: ServerNeed = ServerNeed {
+    capability: "fd-shared-memory",
+    without: "cannot share memory with its executor's runner except through /dev/shm, which no \
+              confined SP1 process may reach",
+};
+
+/// The server listens where this worker's environment says (`sp1_cuda::client`'s
+/// `SOCKET_FROM_ENV_CAPABILITY`): on Linux in the worker's private directory
+/// (`confinement::SOCKET_DIR_ENV`), on Windows on a pipe whose name ends with the token of this
+/// start (`server_pipe::TOKEN_ENV`). A server built before these variables listens at the place
+/// every host had, where the worker's client does not look (and where, on Linux, its confinement
+/// lets it create nothing): every proof would fail, after the job is claimed. The miner replaces
+/// such a server with the one it ships, unless `ZKMINER_SP1_SERVER_INSTALL=0` keeps it.
+#[cfg(any(target_os = "linux", windows))]
+const SOCKET_FROM_ENV: ServerNeed = ServerNeed {
+    capability: "socket-from-env",
+    without: "does not listen where this worker tells it to (the directory of its socket, or on \
+              Windows the name of its pipe, which it is given in its environment), so no proof \
+              would reach it",
+};
+
+/// What a worker needs of its server here. A server too old to list anything is declined for the
+/// first.
+#[cfg(target_os = "linux")]
+const SERVER_NEEDS: &[ServerNeed] = &[FD_SHARED_MEMORY, SOCKET_FROM_ENV];
+/// What a worker needs of its server here.
+#[cfg(windows)]
+const SERVER_NEEDS: &[ServerNeed] = &[SOCKET_FROM_ENV];
+
+/// Whether the server has every one of [`SERVER_NEEDS`] (on a Mac:
+/// `metal_device::SERVER_CAPABILITIES`).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Debug, PartialEq)]
 enum Capability {
     Present,
@@ -2941,49 +3220,66 @@ enum Capability {
     Unknown(String),
 }
 
-/// Runs `server --capabilities`, bounded by `timeout`, and looks for [`SERVER_CAPABILITY`].
-#[cfg(target_os = "linux")]
+/// Runs `server --capabilities`, bounded by `timeout`, and looks for [`SERVER_NEEDS`].
+#[cfg(any(target_os = "linux", windows))]
 fn server_capability(server: &std::path::Path, timeout: Duration) -> Capability {
     let (outcome, stdout) = proc::output_with_timeout_capturing_stdout(
         std::process::Command::new(server).arg("--capabilities"),
         timeout,
         PROBE_STDERR_CAP,
     );
-    capability_of(server, outcome, &stdout)
+    capability_of(server, outcome, &stdout, SERVER_NEEDS)
 }
 
-/// [`server_capability`]'s verdict on what the probe gave.
-#[cfg(target_os = "linux")]
-fn capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str) -> Capability {
-    let lacks = |detail: String| {
+/// [`server_capability`]'s verdict on what the probe gave, for a worker with these `needs` (at
+/// least one): absent with the first of them the server does not list, or, for a server that
+/// lists nothing at all, with the first.
+#[cfg(any(target_os = "linux", windows))]
+fn capability_of(
+    server: &std::path::Path,
+    outcome: Outcome,
+    stdout: &str,
+    needs: &[ServerNeed],
+) -> Capability {
+    let lacks = |need: &ServerNeed, detail: String| {
         Capability::Absent(format!(
-            "{} cannot share memory with its executor's runner except through /dev/shm, which no \
-             confined SP1 process may reach: {detail}. Install the sp1-gpu-server this release \
-             ships",
-            server.display()
+            "{} {}: {detail}. Install the sp1-gpu-server this release ships, or let the miner \
+             install it (do not set {}=0)",
+            server.display(),
+            need.without,
+            bundled_server::INSTALL_ENV,
         ))
     };
     match outcome {
         Outcome::Ran { success: true, .. } => {
-            if stdout.lines().any(|line| line.trim() == SERVER_CAPABILITY) {
-                Capability::Present
-            } else {
-                lacks(format!(
-                    "its --capabilities do not include {SERVER_CAPABILITY}"
-                ))
+            let listed =
+                |need: &&ServerNeed| stdout.lines().any(|line| line.trim() == need.capability);
+            match needs.iter().find(|need| !listed(need)) {
+                None => Capability::Present,
+                Some(need) => lacks(
+                    need,
+                    format!("its --capabilities do not include {}", need.capability),
+                ),
             }
         }
-        Outcome::Ran { stderr, .. } => lacks(format!(
-            "it is older than --capabilities ({})",
-            stderr.lines().next().unwrap_or("").trim()
-        )),
+        Outcome::Ran { stderr, .. } => lacks(
+            &needs[0],
+            format!(
+                "it is older than --capabilities ({})",
+                stderr.lines().next().unwrap_or("").trim()
+            ),
+        ),
         Outcome::SpawnFailed {
             err,
             transient: false,
-        } => lacks(format!("it cannot be run ({err})")),
+        } => lacks(&needs[0], format!("it cannot be run ({err})")),
         Outcome::SpawnFailed { err, .. } => Capability::Unknown(err.to_string()),
         Outcome::TimedOut { .. } => Capability::Unknown("--capabilities timed out".to_string()),
-        Outcome::Unsettled(e) => Capability::Unknown(e.to_string()),
+        // What it listed may be cut short: no verdict either way.
+        Outcome::Incomplete { .. } => {
+            Capability::Unknown("the --capabilities output did not all arrive".to_string())
+        }
+        Outcome::Unsettled { err, .. } => Capability::Unknown(err.to_string()),
     }
 }
 
@@ -3032,7 +3328,10 @@ fn metal_capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str)
         } => lacks(format!("it cannot be run ({err})")),
         Outcome::SpawnFailed { err, .. } => Capability::Unknown(err.to_string()),
         Outcome::TimedOut { .. } => Capability::Unknown("--capabilities timed out".to_string()),
-        Outcome::Unsettled(e) => Capability::Unknown(e.to_string()),
+        Outcome::Incomplete { .. } => {
+            Capability::Unknown("the --capabilities output did not all arrive".to_string())
+        }
+        Outcome::Unsettled { err, .. } => Capability::Unknown(err.to_string()),
     }
 }
 
@@ -3043,14 +3342,68 @@ fn metal_capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str)
 /// floor is set by what an HONEST `--version` costs — the server here is 236 MB, and on a
 /// cold page cache under the memory pressure this project documents (provers measured at
 /// ~25 GB RSS) the loader alone can take seconds, so too tight a budget would SIGKILL a
-/// healthy check. 5s, with `nvidia-smi` separately bounded, keeps the handshake's worst case
-/// near 7.5s; `the_handshake_budget_is_not_oversubscribed` asserts the sum.
+/// healthy check. 5s is what it gets when the handshake has that much left
+/// (`handshake_probe_timeout`); `the_handshake_budget_is_not_oversubscribed` checks that the
+/// probes answer inside the host's cap however long each takes.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long `nvidia-smi` may take. It is the other fork in the handshake, and the one most
 /// likely to hang: after an Xid, a bus fall-off or an ECC remap it blocks in the driver, in
 /// uninterruptible sleep, on exactly the sick host this check exists to characterise.
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// When this worker's `main` began. The host starts its clock (`HANDSHAKE_TIMEOUT`) as it sends the
+/// Hello, once it has started the worker, so the handshake's probes count their time from here
+/// ([`handshake_probe_timeout`]), what `main` does before it reads the Hello included.
+static WORKER_STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Kept from the handshake's budget for what this worker's clock does not see: writing the answer
+/// and the host reading it, and the time the host's clock ran before `main` began (the loader's,
+/// after the host started the worker and sent the Hello).
+const HANDSHAKE_ANSWER_RESERVE: Duration = Duration::from_millis(500);
+
+/// Kept from the handshake's budget for each probe's own spawn, which the runner does not bound
+/// or count (`proc::max_overhead`): starting a large image the system has not seen yet waits for an
+/// anti-virus scan. A spawn that takes longer is seen by the next probe, in what is then left.
+const SPAWN_ALLOWANCE: Duration = Duration::from_secs(1);
+
+/// The shortest timeout a handshake probe is run with; with less left it is not run.
+const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long this worker has run (`WORKER_STARTED`), which is what the handshake has spent.
+fn handshake_elapsed() -> Duration {
+    WORKER_STARTED
+        .get()
+        .map_or(Duration::ZERO, Instant::elapsed)
+}
+
+/// The timeout of one more probe that wants `want`, when the handshake has spent `elapsed`: what
+/// is left of the host's `HANDSHAKE_TIMEOUT` once this probe's runner tail (`proc::max_overhead`),
+/// its spawn (`SPAWN_ALLOWANCE`) and the answer (`HANDSHAKE_ANSWER_RESERVE`) are set aside, at
+/// most `want`. `None` when that is under `MIN_PROBE_TIMEOUT`: the probe is not run, and its
+/// question stays open, which declines nothing. A worker the host ends for an unanswered
+/// handshake is a failed slot; one that answers in time with a question open is checked again
+/// before its server starts.
+fn handshake_probe_timeout(want: Duration, elapsed: Duration) -> Option<Duration> {
+    let left = proc::HANDSHAKE_TIMEOUT
+        .saturating_sub(elapsed)
+        .saturating_sub(HANDSHAKE_ANSWER_RESERVE + SPAWN_ALLOWANCE + proc::max_overhead());
+    let timeout = want.min(left);
+    (timeout >= MIN_PROBE_TIMEOUT).then_some(timeout)
+}
+
+/// [`server_capability`] inside the handshake: with what `--version` (started at `probed`) left
+/// of `PROBE_TIMEOUT`, at least a second, if the handshake still has that.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn capability_in_handshake(server: &std::path::Path, probed: Instant) -> Capability {
+    let want = PROBE_TIMEOUT
+        .saturating_sub(probed.elapsed())
+        .max(Duration::from_secs(1));
+    match handshake_probe_timeout(want, handshake_elapsed()) {
+        Some(timeout) => server_capability(server, timeout),
+        None => Capability::Unknown("no time was left in the handshake to ask".to_string()),
+    }
+}
 
 /// Upper bound on captured probe stderr. A loader error is one line; anything willing to
 /// write more than this is not telling us something we will read.
@@ -3062,18 +3415,147 @@ const PROBE_STDERR_CAP: u64 = 64 * 1024;
 /// WHERE it runs: inside the Hello handshake, on the one thread that forks every worker in
 /// the process. See `zkminer_prover_protocol::proc` for the rest of the reasoning and for
 /// the capture/cap/kill details, all of which are shared with the other bounded probes.
-fn probe_server_version(server: &std::path::Path, timeout: Duration) -> Outcome {
-    proc::output_with_timeout(
+fn probe_server_version(server: &std::path::Path, timeout: Duration) -> (Outcome, String) {
+    proc::output_with_timeout_capturing_stdout(
         std::process::Command::new(server).arg("--version"),
         timeout,
         PROBE_STDERR_CAP,
     )
 }
 
+/// Why `server` cannot be this worker's server, from a `--version` that ran (exit status `code`,
+/// and what it printed), or `None` when it reported this worker's SP1 version. Nothing replaces such
+/// a server: this worker starts its server only after it has denied itself the network
+/// ([`build_prover`]), and refuses one of another version before every start
+/// ([`server_needs_no_download`]). So every proof it was offered for would fail, after its job was
+/// claimed. The reason names what was seen: on Windows a loader status (a server that imports a DLL
+/// that is not there exits 0xC0000135 and prints nothing), on Linux the loader's own words.
+fn version_refusal(
+    server: &std::path::Path,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    let want = sp1_primitives::SP1_CRATE_VERSION;
+    let printed = stdout.trim();
+    if printed == want {
+        return None;
+    }
+    let low = stderr.to_ascii_lowercase();
+    // Windows' application control refused it (or a DLL it loads): no other build of it helps.
+    if let Some(feature) = code.and_then(|code| {
+        zkminer_prover_protocol::windows_program::application_control_status(code as u32)
+    }) {
+        return Some(format!(
+            "{}: {} cannot start: {feature} refused it, or a DLL it loads (it exits {:#x}). {}",
+            zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN,
+            server.display(),
+            code.unwrap_or_default() as u32,
+            zkminer_prover_protocol::windows_program::APPLICATION_CONTROL_REMEDY,
+        ));
+    }
+    let seen = if let Some(status) = code.and_then(loader_status) {
+        format!("cannot start: Windows ends it with {status}")
+    } else if low.contains("error while loading shared libraries")
+        || low.contains("cannot open shared object file")
+        || low.contains("symbol lookup error")
+        || low.contains("glibc_")
+    {
+        format!("cannot start: {}", stderr.trim())
+    } else if printed.is_empty() {
+        match code {
+            Some(0) => "prints no version".to_string(),
+            Some(code) => format!(
+                "exits with {code} ({:#x}) and prints no version",
+                code as u32
+            ),
+            None => "is ended by a signal and prints no version".to_string(),
+        }
+    } else {
+        format!("reports version {printed:?}")
+    };
+    Some(format!(
+        "{}: {} {seen}, not version {want:?}, the one this worker was built with. Install the \
+         sp1-gpu-server shipped beside this worker (built from the same hemilabs/sp1 commit)",
+        zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN,
+        server.display()
+    ))
+}
+
+/// The status Windows' loader ends a program with when it cannot start it (an NTSTATUS, as the
+/// program's exit code), by name and meaning; `None` for any other code.
+fn loader_status(code: i32) -> Option<&'static str> {
+    Some(match code as u32 {
+        0xC000_0135 => "STATUS_DLL_NOT_FOUND (0xC0000135): a DLL it needs was not found",
+        0xC000_0139 => {
+            "STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139): a DLL it loads lacks a function it needs"
+        }
+        0xC000_0138 => {
+            "STATUS_ORDINAL_NOT_FOUND (0xC0000138): a DLL it loads lacks a function it needs"
+        }
+        0xC000_007B => {
+            "STATUS_INVALID_IMAGE_FORMAT (0xC000007B): it, or a DLL it loads, is not a 64-bit \
+             Windows program"
+        }
+        0xC000_0142 => "STATUS_DLL_INIT_FAILED (0xC0000142): a DLL it loads failed to start",
+        0xC000_012F => "STATUS_INVALID_IMAGE_NOT_MZ (0xC000012F): it is not a Windows program",
+        0xC000_0428 => {
+            "STATUS_INVALID_IMAGE_HASH (0xC0000428): Windows' code integrity refused it or a DLL \
+             it loads"
+        }
+        0xC000_0145 => "STATUS_APP_INIT_FAILURE (0xC0000145): it failed to initialize",
+        _ => return None,
+    })
+}
+
+/// [`version_refusal`] for a `--version` run, with on Windows the DLL that `server` imports and
+/// that is in none of the places Windows looks (its own directory, its `<name>-lib` directory, which
+/// the worker puts first on the server's `PATH`, the system directory, `PATH`), when it exited
+/// STATUS_DLL_NOT_FOUND and one can be named.
+fn server_refusal(
+    server: &std::path::Path,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    let refusal = version_refusal(server, code, stdout, stderr)?;
+    #[cfg(windows)]
+    if code.map(|code| code as u32) == Some(0xC000_0135) {
+        if let Some(dll) = missing_dll(server) {
+            return Some(format!("{refusal} ({dll} is the DLL it cannot find)"));
+        }
+    }
+    Some(refusal)
+}
+
+/// The first DLL `server` imports by name that is in none of the places Windows looks for it when
+/// the worker starts `server`, if one can be told (API sets and the system's known DLLs are always
+/// found).
+#[cfg(windows)]
+fn missing_dll(server: &std::path::Path) -> Option<String> {
+    use std::path::{Path, PathBuf};
+    let image = std::fs::read(server).ok()?;
+    let imports = zkminer_prover_protocol::windows_program::imported_dlls(&image)?;
+    let mut places: Vec<PathBuf> = server.parent().map(Path::to_path_buf).into_iter().collect();
+    if let Some(lib) = bundled_server::server_lib_dir() {
+        places.push(lib);
+    }
+    places.push(PathBuf::from(std::env::var_os("SystemRoot")?).join("System32"));
+    places.extend(std::env::var_os("PATH").map_or_else(Vec::new, |path| {
+        std::env::split_paths(&path).collect::<Vec<_>>()
+    }));
+    imports.into_iter().find(|dll| {
+        let api_set = dll.to_ascii_lowercase();
+        !(api_set.starts_with("api-ms-") || api_set.starts_with("ext-ms-"))
+            && !places.iter().any(|place| place.join(dll).is_file())
+    })
+}
+
 /// True if the kernel driver reports at least one NVIDIA GPU, independent of nvidia-smi.
 ///
 /// The same fallback the host-side detector uses. Present even in a container granted
 /// compute capability but no CUDA user-space utilities.
+#[cfg(not(windows))]
 fn nvidia_gpu_in_proc() -> bool {
     match std::fs::read_dir("/proc/driver/nvidia/gpus") {
         Ok(mut d) => d.any(|e| e.is_ok()),
@@ -3090,6 +3572,91 @@ fn nvidia_gpu_in_proc() -> bool {
             );
             true
         }
+    }
+}
+
+/// Windows has no `/proc` (a path rooted at `/` there is relative to the current drive, whose
+/// root any local account may create folders in), so the second witness is the miner's own
+/// discovery: it gives a worker a CUDA device id ([`CUDA_DEVICE_ID_ENV`]) only for a card
+/// `nvidia-smi` listed. For such a worker an unanswered `nvidia-smi` here cannot tell that the card
+/// is gone, and like the unreadable `/proc` above that is not evidence of absence: `true`, no
+/// decline (a card really gone fails its first proof). A worker given none was started with no
+/// NVIDIA card seen: `false`, and it declines as it did.
+#[cfg(windows)]
+fn nvidia_gpu_in_proc() -> bool {
+    started_for_a_card(std::env::var(CUDA_DEVICE_ID_ENV).ok().as_deref())
+}
+
+/// What a decline for "no NVIDIA GPU" rests on, as it says: nvidia-smi and the second witness
+/// [`nvidia_gpu_in_proc`] asks.
+#[cfg(not(windows))]
+const NO_NVIDIA_GPU_SEEN: &str = "neither nvidia-smi nor /proc/driver/nvidia/gpus reports one";
+#[cfg(windows)]
+const NO_NVIDIA_GPU_SEEN: &str =
+    "nvidia-smi named none, and the miner gave this worker no card its discovery found";
+
+/// Whether the miner gave this worker a CUDA device id (`value`, [`CUDA_DEVICE_ID_ENV`]).
+#[cfg(any(windows, test))]
+fn started_for_a_card(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().parse::<u32>().is_ok())
+}
+
+#[cfg(test)]
+mod second_witness_tests {
+    /// Windows' stand-in for `/proc/driver/nvidia/gpus`: a card id the miner gave this worker,
+    /// which it gives only for a card its discovery listed.
+    #[test]
+    fn only_a_card_id_from_the_miner_witnesses_a_card() {
+        assert!(super::started_for_a_card(Some("0")));
+        assert!(super::started_for_a_card(Some(" 3 ")));
+        assert!(!super::started_for_a_card(None));
+        assert!(!super::started_for_a_card(Some("")));
+        assert!(!super::started_for_a_card(Some("cpu")));
+    }
+}
+
+#[cfg(test)]
+mod handshake_budget_tests {
+    use super::*;
+
+    /// The handshake's probes (nvidia-smi, `--version`, `--capabilities`) answer inside the host's
+    /// cap however long each takes: each is taken to use its whole timeout, the runner's whole tail
+    /// and a spawn of the whole allowance, from any start-up time that leaves room for the answer.
+    /// A worker that starts quickly gives the first two probes all they ask for.
+    #[test]
+    fn the_handshake_budget_is_not_oversubscribed() {
+        let answered_at = |startup: Duration| {
+            let mut elapsed = startup;
+            for want in [NVIDIA_SMI_TIMEOUT, PROBE_TIMEOUT, PROBE_TIMEOUT] {
+                if let Some(timeout) = handshake_probe_timeout(want, elapsed) {
+                    assert!(timeout <= want);
+                    elapsed += SPAWN_ALLOWANCE + timeout + proc::max_overhead();
+                }
+            }
+            elapsed + HANDSHAKE_ANSWER_RESERVE
+        };
+        for ms in (0..=proc::HANDSHAKE_TIMEOUT.as_millis() as u64).step_by(100) {
+            let startup = Duration::from_millis(ms);
+            if startup + HANDSHAKE_ANSWER_RESERVE <= proc::HANDSHAKE_TIMEOUT {
+                let at = answered_at(startup);
+                assert!(
+                    at <= proc::HANDSHAKE_TIMEOUT,
+                    "{startup:?}: answered at {at:?}"
+                );
+            }
+        }
+        assert_eq!(
+            handshake_probe_timeout(NVIDIA_SMI_TIMEOUT, Duration::from_millis(300)),
+            Some(NVIDIA_SMI_TIMEOUT)
+        );
+        assert_eq!(
+            handshake_probe_timeout(PROBE_TIMEOUT, Duration::from_millis(800)),
+            Some(PROBE_TIMEOUT)
+        );
+        assert_eq!(
+            handshake_probe_timeout(PROBE_TIMEOUT, proc::HANDSHAKE_TIMEOUT),
+            None
+        );
     }
 }
 
@@ -3247,7 +3814,6 @@ fn apply_sp1_element_threshold(scale: f64, available_vram: Option<u64>, total_vr
 /// have it, and then nothing is written.
 const SP1_PROGRESS_FILE_ENV: &str = "SP1_PROGRESS_FILE";
 
-/// This worker's progress file: one per worker process, so two cards' servers never share one.
 /// `--install-artifacts` (`zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG`): the warm-up's
 /// installs (`warmup::warm_up`, which uses no GPU), its progress and outcome written to `out` as a
 /// `Warmup`'s are. The exit status: 0 once installed.
@@ -3285,8 +3851,30 @@ fn install_artifacts(mut out: impl io::Write) -> i32 {
     }
 }
 
-fn progress_file_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("zkminer-sp1-progress-{}.txt", std::process::id()))
+/// This worker's progress file in `dir`: one per worker process, so two cards' servers never share
+/// one (the miner's Windows sweep of dead workers' files knows the name).
+fn progress_file_in(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join(format!("zkminer-sp1-progress-{}.txt", std::process::id()))
+}
+
+/// The most of the progress file that is read: the server writes one line of a few hundred bytes.
+/// A longer file is not the server's (on Windows another Low-integrity worker can write in the
+/// directory it is in) and is skipped, never read whole.
+const MAX_PROGRESS_FILE: u64 = 4096;
+
+/// The server's counts in the progress file at `path`, if it holds a line that reads as such.
+fn read_progress_file(path: &std::path::Path) -> Option<KindCounts> {
+    use std::io::Read;
+    let mut line = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_PROGRESS_FILE + 1)
+        .read_to_string(&mut line)
+        .ok()?;
+    if line.len() as u64 > MAX_PROGRESS_FILE {
+        return None;
+    }
+    parse_progress_line(&line)
 }
 
 /// The IPC writer, shared between the worker loop and the progress poller.
@@ -3390,10 +3978,7 @@ impl ProgressPoller {
                 send(last);
                 while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(500));
-                    let Some(counts) = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|line| parse_progress_line(&line))
-                    else {
+                    let Some(counts) = read_progress_file(&path) else {
                         continue;
                     };
                     let report = stage_report(&counts);
@@ -3713,10 +4298,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 tracing::info!("Host closed stdin, shutting down");
                 break;
             }
-            Err(e) => {
-                tracing::error!("Failed to read command: {e}");
-                break;
-            }
+            // Not a shutdown: the exit code says so (0 is what a worker asked to stop returns).
+            Err(e) => anyhow::bail!("cannot read the miner's command: {e}"),
         };
         // macOS (ZS3): a CPU prover the previous command flagged is built by now, or not coming.
         #[cfg(target_os = "macos")]
@@ -3756,7 +4339,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         message: format!("sp1 unavailable on this host: {reason}"),
                     };
                     write_message(&mut stdout, &resp)?;
-                    return Ok(());
+                    return Err(HandshakeDeclined.into());
                 }
                 let resp = WorkerResponse::HelloAck {
                     protocol_version: PROTOCOL_VERSION,
@@ -3784,6 +4367,15 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     "after the handshake",
                     true,
                 );
+            }
+
+            // Which card this worker's server will open (protocol 24), asked right after the
+            // handshake: the miner refuses a worker that is not on its slot's card alone.
+            WorkerCommand::Devices => {
+                let resp = WorkerResponse::Devices {
+                    seen: server_devices_seen(cuda_device_id),
+                };
+                write_message(&mut stdout, &resp)?;
             }
 
             WorkerCommand::Capabilities => {
@@ -4130,7 +4722,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         break;
                     }
                     Ok(Err(e)) => {
-                        let msg = format!("{e:#}");
+                        // Bounded as it is formatted (`bounded_error_message`).
+                        let msg =
+                            zkminer_prover_protocol::bounded_error_message(format_args!("{e:#}"));
                         // The vkey-binding bails are THIS binary's own host-authored strings, not
                         // guest text (the executor's errors are a typed enum with no free-form guest
                         // field), so matching them is safe — unlike matching the guest-controlled
@@ -4292,7 +4886,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         write_message(&mut stdout, &resp)?;
                     }
                     Ok(Err(e)) => {
-                        let msg = format!("{e:#}");
+                        // Bounded as it is formatted (`bounded_error_message`).
+                        let msg =
+                            zkminer_prover_protocol::bounded_error_message(format_args!("{e:#}"));
                         // Execution failure is NOT proof failure: the guest may trip the cycle cap
                         // (canonicalized to "exceeded cycle limit …", which the host classifies as
                         // too-heavy), fail the vkey bind, or simply error on this input. All are
@@ -4428,7 +5024,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     Ok(Err(e)) => WorkerResponse::Error {
                         request_id,
                         kind: ErrorKind::InvalidInput,
-                        message: format!("{e:#}"),
+                        message: zkminer_prover_protocol::bounded_error_message(format_args!(
+                            "{e:#}"
+                        )),
                     },
                     Err(_) => WorkerResponse::Error {
                         request_id,
@@ -4460,8 +5058,19 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 // three minutes with one), built here, outside any request's watchdog. The miner
                 // asks before the first sizing request of each spawn (`set_up_measure_slot`);
                 // `zkminer simulate` before READY and before a request whose worker was respawned.
+                //
+                // Then what its first sizing request would do before it ran a guest: the worker
+                // confines itself and runs its executor's canary. Done here, while nothing of a
+                // requester's has reached this process, because the miner believes an exit with
+                // `WORKER_EXIT_DECLINED` only from a worker it has sent no guest: one that ran a
+                // guest may have been taken over by it, and exits as that guest likes.
                 let started = Instant::now();
-                let resp = if cpu_prover(&mut cpu_executor).is_some() {
+                let resp = if let Some(cpu) = cpu_prover(&mut cpu_executor) {
+                    if let Err(refused) = guest_may_run(request_id, false) {
+                        write_message(&mut stdout, &refused)?;
+                        continue;
+                    }
+                    canary_or_decline(cpu);
                     WorkerResponse::WarmupDone {
                         request_id,
                         summary: format!(
@@ -4562,6 +5171,31 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
 }
 
 fn detect_gpu() -> (bool, Option<String>) {
+    detect_gpu_within(NVIDIA_SMI_TIMEOUT)
+}
+
+/// The PCI address of the card this worker's server will open (`WorkerCommand::Devices`), by the
+/// server it runs (`warmup::server_name`). The CUDA server is given CUDA device `cuda_device_id`
+/// by the SDK (`CUDA_VISIBLE_DEVICES` on the server, under the `CUDA_DEVICE_ORDER` it inherits), so
+/// that device is asked of the CUDA driver; the HIP and SYCL servers pin themselves with the
+/// `HIP_VISIBLE_DEVICES` / `ZE_AFFINITY_MASK` this worker has too, so its own HIP runtime or Level
+/// Zero loader shows what they will. No answer for the Metal server (not on PCI), or a worker the
+/// miner gave no card.
+fn server_devices_seen(cuda_device_id: Option<u32>) -> Result<Vec<String>, String> {
+    use zkminer_prover_protocol::gpu_devices as gpu;
+    match warmup::server_name().as_str() {
+        "sp1-gpu-server" => {
+            let id = cuda_device_id.ok_or("this worker was given no CUDA device")?;
+            gpu::cuda::pci_bus_id(id).map(|pci| pci.into_iter().collect())
+        }
+        "sp1-gpu-server-hip" => gpu::hip::pci_bus_ids(),
+        "sp1-gpu-server-sycl" => gpu::ze::pci_bus_ids(),
+        other => Err(format!("{other} does not open a PCI device")),
+    }
+}
+
+/// [`detect_gpu`], giving `nvidia-smi` `timeout`.
+fn detect_gpu_within(timeout: Duration) -> (bool, Option<String>) {
     // A Mac has no nvidia-smi to ask: its one GPU is the Apple GPU, which the Metal build of the
     // server drives (SP1 Metal port ZS1). An unsupported Mac reports none; `metal_device` says why.
     #[cfg(target_os = "macos")]
@@ -4573,9 +5207,9 @@ fn detect_gpu() -> (bool, Option<String>) {
     // ECC remap. Bounding the `sp1-gpu-server` probe while leaving this unbounded would have
     // left the handshake — and with it the process-wide spawner thread — wedgeable anyway.
     let (outcome, stdout) = proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("nvidia-smi")
+        zkminer_prover_protocol::trust::nvidia_smi()
             .args(["--query-gpu=name", "--format=csv,noheader,nounits"]),
-        NVIDIA_SMI_TIMEOUT,
+        timeout,
         16 * 1024,
     );
     if let Outcome::Ran { success: true, .. } = outcome {
@@ -4755,8 +5389,8 @@ fn release_free_heap() {
 /// Run `f` while a background thread samples the peak resident footprint of the guest, and return
 /// `(f's result, peak_host_bytes)`. The host reserves this peak PLUS the warm `sp1-gpu-server`'s
 /// resident before claiming, so a guest whose execute is too heavy to prove beside the server is
-/// declined at claim time rather than OOM-ing the box at prove time (finding H1). Off-Linux: returns 0
-/// = "unknown, do not gate".
+/// declined at claim time rather than OOM-ing the box at prove time (finding H1). macOS and Windows
+/// have their own readings (below); elsewhere 0 = "unknown".
 ///
 /// Where the guest runs depends on SP1's executor: the portable one (what zk-miner builds:
 /// `executor_build`) runs it in this process, and the native one in a runner child
@@ -4825,7 +5459,72 @@ fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     macos_procs::with_peak_footprint_sampling(f)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Windows: how far this worker's private commit rose while `f` ran: its peak (`PeakPagefileUsage`,
+/// the system's own high-water mark, so nothing between two samples is missed) over what it held
+/// when `f` started, and never 0, which the miner reads as "not measured". A measure worker answers
+/// one guest, its CPU prover built before, so the rise is the guest's: its pages, the host buffers
+/// its `write`s built, its public values. Commit counts an allocation whole when it is made, touched
+/// or not, so a buffer the run had no time to fill counts too. The peak is the process's whole
+/// life's: a set-up that once peaked higher than the run adds that difference, never less than the
+/// run took. Not the pagefile-backed sections SP1's executor maps its gas trace chunks in, which are
+/// the measurement's own, not the guest's at prove time. 0 only when the figures cannot be read.
+#[cfg(windows)]
+fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    let before = private_commit();
+    let out = f();
+    let peak = before
+        .zip(private_commit())
+        .map_or(0, |((held, _), (_, peak))| windows_commit_rise(held, peak));
+    (out, peak)
+}
+
+/// What [`with_peak_rss_sampling`] reports on Windows: the rise of the peak over what was `held`
+/// when the run started, at least 1 byte.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_commit_rise(held: u64, peak: u64) -> u64 {
+    peak.saturating_sub(held).max(1)
+}
+
+/// Windows: this process's private commit now and at its peak (`PagefileUsage`,
+/// `PeakPagefileUsage`), in bytes.
+#[cfg(windows)]
+fn private_commit() -> Option<(u64, u64)> {
+    /// `PROCESS_MEMORY_COUNTERS`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut c = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle of this process needs no closing; `c` is sized by `cb`.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+        return None;
+    }
+    Some((c.pagefile_usage as u64, c.peak_pagefile_usage as u64))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (f(), 0)
 }
@@ -4861,7 +5560,11 @@ const SP1_MAX_LOADABLE_BYTES: u64 = 1 << 30;
 
 /// Refuse an ELF whose loadable segments would decode past [`SP1_MAX_LOADABLE_BYTES`], from its
 /// program headers alone, before the SDK sees it. An ELF whose headers cannot be read here is refused
-/// too: the decoder parses the same fields, so one it accepts is one this reads.
+/// too: the decoder parses the same fields, so one it accepts is one this reads. Then what the
+/// decoder would spend on the rest of the file before it decodes any of it, which is outside the
+/// verifying key (`zkminer_prover_protocol::elf_intake::sp1_refusal`): a symbol lookup that reads
+/// more than 256 MiB (a padded symbol table makes it last minutes, on every decode), or segments
+/// that overlap. The miner refuses such an ELF before it sends it; this is the worker's own check.
 fn refuse_oversized_elf(elf: &[u8]) -> anyhow::Result<()> {
     let total = elf_loadable_bytes(elf)
         .ok_or_else(|| anyhow::anyhow!("invalid ELF: its program headers cannot be read"))?;
@@ -4870,6 +5573,9 @@ fn refuse_oversized_elf(elf: &[u8]) -> anyhow::Result<()> {
             "invalid ELF: its loadable segments span {total} bytes in memory, over the {} byte limit",
             SP1_MAX_LOADABLE_BYTES
         );
+    }
+    if let Some(why) = zkminer_prover_protocol::elf_intake::sp1_refusal(elf) {
+        anyhow::bail!("{why}");
     }
     Ok(())
 }
@@ -4969,6 +5675,7 @@ fn run_execute_sp1(
     refuse_unprovable_exit(report.exit_code)?;
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
+    refuse_unprovable(&report)?;
     // The public values the guest commits here are byte-identical to the journal the
     // later Groth16 proof carries (both are a deterministic function of (ELF, input), and the host's
     // elf_hash gate makes measure-ELF == prove-ELF). The host checks the job's journal binding
@@ -5057,6 +5764,22 @@ fn refuse_deferred_proofs(report: &sp1_sdk::ExecutionReport) -> anyhow::Result<(
     Ok(())
 }
 
+/// The start of [`refuse_unprovable`]'s refusal.
+const UNPROVABLE: &str = "the guest does something no proof can carry";
+
+/// Refuses an execution the executor found no proof can carry, though it ran to a clean halt: a
+/// raw ecall or access the AIR rejects (a commit past the digest or repeated, an address below
+/// 2^16, a jump between instructions, a hint over memory in use, a precompile input out of its
+/// field, an untrusted-program ELF, ...; `sp1_core_executor::unprovable` names them). Its proof
+/// would fail after the job was locked. `NotTracked` (an executor that does not check: the native
+/// one) says nothing.
+fn refuse_unprovable(report: &sp1_sdk::ExecutionReport) -> anyhow::Result<()> {
+    if let Some(reason) = report.provability.unprovable_reason() {
+        anyhow::bail!("{UNPROVABLE}: {reason}");
+    }
+    Ok(())
+}
+
 /// How the prove path reports a failure of `run_proof` (its message, `msg`), from this binary's own
 /// phrases, never a guest's (the executor's errors are a typed enum with no free-form guest field):
 /// - this worker's executor could not be set up: [`ErrorKind::Internal`];
@@ -5078,6 +5801,10 @@ fn prove_error_kind(msg: &str) -> ErrorKind {
         || msg.starts_with(UNPROVABLE_EXIT)
         || msg.starts_with(NOT_SHA256_DIGEST)
         || msg.starts_with(DEFERRED_PROOFS)
+        || msg.starts_with(UNPROVABLE)
+        // `refuse_oversized_elf`'s refusals, before the SDK has read the ELF: the bytes' fault,
+        // and every card would refuse them alike.
+        || msg.starts_with("invalid ELF: ")
     {
         ErrorKind::InvalidInput
     } else if is_gpu_oom(msg) || msg.contains("allocation failed") {
@@ -5151,6 +5878,7 @@ fn execute_before_proof<P: sp1_sdk::blocking::Prover>(
     refuse_unprovable_exit(report.exit_code)?;
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
+    refuse_unprovable(&report)?;
     Ok((public_values, report))
 }
 
@@ -5232,6 +5960,11 @@ fn run_proof(
     measured: Option<zkminer_prover_protocol::MeasuredRun>,
 ) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
     use sp1_sdk::blocking::{ProveRequest, Prover, SP1Stdin};
+
+    // Checked as on every other path before the SDK decodes the ELF, which a proof does at least
+    // twice (its key's set-up, then the prover's own). The miner checked these bytes when it
+    // fetched them; this is the worker's own check.
+    refuse_oversized_elf(elf)?;
 
     let mut stdin = SP1Stdin::new();
     // NOTE: this pushes the ENTIRE input as ONE SP1 input element (SP1Stdin.buffer
@@ -5381,6 +6114,7 @@ fn run_witness_proof(
     }
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
+    refuse_unprovable(&report)?;
     let public_values = public_values.to_vec();
 
     let pk = bound_proving_key(prover, pk_cache, elf, program_id)?;
@@ -5699,6 +6433,34 @@ fn benchmark_program(
     })
 }
 
+#[cfg(test)]
+mod windows_peak_tests {
+    /// The rise a Windows measure worker reports: its private commit's peak over what it held when
+    /// the run started, and never 0 (which the miner reads as "not measured").
+    #[test]
+    fn the_rise_is_the_peak_over_the_start_and_never_zero() {
+        assert_eq!(super::windows_commit_rise(8 << 30, 9 << 30), 1 << 30);
+        assert_eq!(super::windows_commit_rise(8 << 30, 8 << 30), 1);
+        assert_eq!(super::windows_commit_rise(8 << 30, 7 << 30), 1);
+    }
+
+    /// On Windows a run that commits 256 MiB reports at least that, from the system's own peak:
+    /// an allocation counts when it is made, so this holds even for memory never touched.
+    #[cfg(windows)]
+    #[test]
+    fn a_run_that_commits_memory_reports_it() {
+        const SIZE: usize = 256 << 20;
+        let (len, peak) = super::with_peak_rss_sampling(|| {
+            let buffer: Vec<u8> = Vec::with_capacity(SIZE);
+            std::hint::black_box(buffer).capacity()
+        });
+        assert_eq!(len, SIZE);
+        assert!(peak >= SIZE as u64, "{peak}");
+        let (_, idle) = super::with_peak_rss_sampling(|| ());
+        assert!(idle >= 1);
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod orphan_reap_tests {
     use super::ppid_from_proc_stat;
@@ -5746,6 +6508,51 @@ mod orphan_reap_tests {
         let parsed = ppid_from_proc_stat(&stat).expect("parse");
         let expected = unsafe { libc::getppid() };
         assert_eq!(parsed, expected, "parsed ppid must match getppid()");
+    }
+}
+
+/// What the orphan reaper unlinks, which is decided the same on every host.
+#[cfg(test)]
+mod orphan_socket_tests {
+    use super::server_socket_of_environ;
+
+    /// A server whose worker kept its socket in a directory of its own leaves nothing for another
+    /// worker to remove: that directory goes with its worker, and no path in a directory is unlinked
+    /// on the word of a process's environment. One with no directory named listened in `/tmp`, and
+    /// its socket there is removed as before.
+    #[test]
+    fn only_an_orphans_socket_in_tmp_is_removed() {
+        let path = |env: &[u8]| server_socket_of_environ(env).map(|p| p.display().to_string());
+        assert_eq!(
+            path(b"SP1_GPU_SERVER_NAME=sp1-gpu-server-hip\0CUDA_VISIBLE_DEVICES=2\0").as_deref(),
+            Some("/tmp/sp1-gpu-server-hip-2.sock")
+        );
+        for dir in ["/tmp/zkminer-sp1-4242-AbCdEf", "/", "/etc", "relative"] {
+            let env = format!(
+                "CUDA_VISIBLE_DEVICES=2\0SP1_GPU_SERVER_SOCKET_DIR={dir}\0\
+                 SP1_GPU_SERVER_NAME=zkminer-confined-sp1-gpu-server-hip\0"
+            );
+            assert_eq!(path(env.as_bytes()), None, "{dir}");
+        }
+        // Not UTF-8: a directory named all the same.
+        assert_eq!(
+            path(b"CUDA_VISIBLE_DEVICES=2\0SP1_GPU_SERVER_SOCKET_DIR=/tmp/\xff\0"),
+            None
+        );
+        // An empty value names none, as the SDK reads it.
+        assert_eq!(
+            path(b"CUDA_VISIBLE_DEVICES=1\0SP1_GPU_SERVER_SOCKET_DIR=\0").as_deref(),
+            Some("/tmp/sp1-cuda-1.sock")
+        );
+        // A variable that only begins the same is another variable.
+        assert_eq!(
+            path(b"CUDA_VISIBLE_DEVICES=1\0SP1_GPU_SERVER_SOCKET_DIRECTORY=/x\0").as_deref(),
+            Some("/tmp/sp1-cuda-1.sock")
+        );
+        assert_eq!(
+            format!("{}=", crate::confinement::SOCKET_DIR_ENV),
+            "SP1_GPU_SERVER_SOCKET_DIR="
+        );
     }
 }
 
@@ -6027,7 +6834,11 @@ mod macos_zs9_tests {
     fn the_handshake_starts_the_prewarm_only_after_it_passed() {
         let hello = arm_of(worker_loop(), "WorkerCommand::Hello {");
         assert!(before(hello, "sp1_usability()", "WorkerResponse::HelloAck"));
-        assert!(before(hello, "return Ok(());", "WorkerResponse::HelloAck"));
+        assert!(before(
+            hello,
+            "return Err(HandshakeDeclined.into());",
+            "WorkerResponse::HelloAck"
+        ));
         assert!(before(hello, "WorkerResponse::HelloAck", "start_prewarm("));
         // Only as the lifecycle and the knob allow, never in a measuring worker, and only into
         // the memory available then.
@@ -6430,6 +7241,97 @@ mod oversized_elf_tests {
         let total = elf_loadable_bytes(super::FIBONACCI_SP1_GUEST_ELF).unwrap();
         assert!(total > 0 && total < 64 << 20, "{total}");
         refuse_oversized_elf(super::FIBONACCI_SP1_GUEST_ELF).unwrap();
+    }
+
+    /// `elf` with a symbol table of `count` symbols that all name one `name_len`-byte string, and
+    /// the three section headers that point at it (null, `.symtab`, `.strtab`), as a requester
+    /// would pad a guest: the program headers, and so the verifying key, are untouched.
+    fn with_padded_symbols(mut elf: Vec<u8>, count: usize, name_len: usize) -> Vec<u8> {
+        let symoff = elf.len() as u64;
+        elf.extend(std::iter::repeat_n(0u8, count * 24));
+        let stroff = elf.len() as u64;
+        elf.extend(std::iter::repeat_n(b'A', name_len));
+        elf.push(0);
+        while !elf.len().is_multiple_of(8) {
+            elf.push(0);
+        }
+        let shoff = elf.len() as u64;
+        let section = |kind: u32, offset: u64, size: u64, link: u32, entsize: u64| {
+            let mut s = [0u8; 64];
+            s[4..8].copy_from_slice(&kind.to_le_bytes());
+            s[24..32].copy_from_slice(&offset.to_le_bytes());
+            s[32..40].copy_from_slice(&size.to_le_bytes());
+            s[40..44].copy_from_slice(&link.to_le_bytes());
+            s[56..64].copy_from_slice(&entsize.to_le_bytes());
+            s
+        };
+        elf.extend_from_slice(&[0u8; 64]);
+        elf.extend_from_slice(&section(2, symoff, count as u64 * 24, 2, 24));
+        elf.extend_from_slice(&section(3, stroff, name_len as u64 + 1, 0, 0));
+        elf[0x28..0x30].copy_from_slice(&shoff.to_le_bytes()); // e_shoff
+        elf[0x3A..0x3C].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[0x3C..0x3E].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        elf
+    }
+
+    /// A padded symbol table, which the decoder reads N x S bytes of looking one name up (here
+    /// 300 MB, from a 7 MB file; a 17 MB one takes about 15 minutes), is refused before the SDK
+    /// sees it, as the job's fault on a proof too; a modest one is not.
+    #[test]
+    fn a_padded_symbol_table_is_refused_before_the_sdk_sees_it() {
+        let padded = with_padded_symbols(elf64(1, 16), 300_000, 999);
+        let e = refuse_oversized_elf(&padded).unwrap_err().to_string();
+        assert!(e.starts_with("invalid ELF: looking up its symbols"), "{e}");
+        assert!(matches!(
+            super::prove_error_kind(&e),
+            zkminer_prover_protocol::ErrorKind::InvalidInput
+        ));
+        refuse_oversized_elf(&with_padded_symbols(elf64(1, 16), 1_000, 999)).unwrap();
+        // The header refusals are the job's on a proof too.
+        let headers = refuse_oversized_elf(b"").unwrap_err().to_string();
+        assert!(matches!(
+            super::prove_error_kind(&headers),
+            zkminer_prover_protocol::ErrorKind::InvalidInput
+        ));
+    }
+
+    /// Every guest this worker embeds passes, its symbol lookup reading under a thousandth of the
+    /// bound.
+    #[test]
+    fn every_embedded_guest_passes_with_a_wide_margin() {
+        use zkminer_prover_protocol::elf_intake::{
+            sp1_symbol_lookup_bytes, SP1_MAX_SYMBOL_LOOKUP_BYTES,
+        };
+        for (name, elf) in [
+            ("fibonacci", super::FIBONACCI_SP1_GUEST_ELF),
+            ("sha256-chain", super::SHA256_CHAIN_SP1_GUEST_ELF),
+            ("ecdsa-verify", super::ECDSA_VERIFY_SP1_GUEST_ELF),
+            ("bigint-mul", super::BIGINT_MUL_SP1_GUEST_ELF),
+            ("memory-merkle", super::MEMORY_MERKLE_SP1_GUEST_ELF),
+            ("chacha-mix", super::CHACHA_MIX_SP1_GUEST_ELF),
+            ("zkop-mix", super::ZKOP_MIX_SP1_GUEST_ELF),
+        ] {
+            if elf.is_empty() {
+                eprintln!("skipping {name}: its ELF is stubbed (SP1_SKIP_PROGRAM_BUILD)");
+                continue;
+            }
+            refuse_oversized_elf(elf).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let read = sp1_symbol_lookup_bytes(elf, u64::MAX).unwrap();
+            assert!(read < SP1_MAX_SYMBOL_LOOKUP_BYTES / 1_000, "{name}: {read}");
+        }
+    }
+
+    /// A proof checks the ELF before the SDK decodes it: before the execute of a recovered lock
+    /// and before the proving key's set-up.
+    #[test]
+    fn a_proof_checks_the_elf_before_the_sdk_reads_it() {
+        let source = include_str!("main.rs");
+        let body = source.split_once("\nfn run_proof(").unwrap().1;
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let check = body.find("refuse_oversized_elf(elf)?;").expect("checked");
+        for later in ["execute_before_proof(", "bound_proving_key("] {
+            assert!(check < body.find(later).expect(later), "{later}");
+        }
     }
 
     #[test]
@@ -6838,11 +7740,12 @@ mod usability_tests {
         }
     }
 
-    /// A non-zero `--version` that is NOT a loader failure must NOT be declined:
-    /// that is the stale/wrong-version state `maybe_download_server` exists to repair,
-    /// and the SDK ignores the exit status entirely.
+    /// A `--version` that does not print this worker's version is declined whatever its exit
+    /// status: nothing replaces such a server (the worker starts its server only once it has no
+    /// network, and refuses one of another version before every start), so every proof it was
+    /// offered for would fail after its job was claimed.
     #[test]
-    fn a_non_loader_failure_is_left_to_the_sdk() {
+    fn a_server_that_reports_no_version_is_declined() {
         let _g = super::usability_tests::env_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -6872,12 +7775,13 @@ mod usability_tests {
             None => unsafe { std::env::remove_var("HOME") },
         }
         let _ = std::fs::remove_dir_all(&tmp);
-        if let Err(e) = r {
-            assert!(
-                e.contains("GPU"),
-                "a plain non-zero exit must be left to the SDK, not declined: {e}"
-            );
-        }
+        let e = r.expect_err("a server that reports no version must be declined");
+        assert!(
+            e.contains(zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN)
+                && e.contains("prints no version")
+                || e.contains("GPU"),
+            "unexpected reason: {e}"
+        );
     }
 
     /// The converse: a LOADER failure is unrepairable (the asset is version-pinned, so a
@@ -6987,6 +7891,7 @@ mod metal_capability_tests {
     fn ran(success: bool, stderr: &str) -> Outcome {
         Outcome::Ran {
             success,
+            code: Some(if success { 0 } else { 1 }),
             stderr: stderr.to_string(),
         }
     }
@@ -7162,87 +8067,199 @@ mod metal_capability_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod capability_tests {
-    use super::{capability_of, Capability, Outcome};
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod server_need_tests {
+    use super::{
+        capability_of, Capability, Outcome, ServerNeed, FD_SHARED_MEMORY, SOCKET_FROM_ENV,
+    };
     use std::path::Path;
 
     fn ran(success: bool, stderr: &str) -> Outcome {
         Outcome::Ran {
             success,
+            code: Some(if success { 0 } else { 1 }),
             stderr: stderr.to_string(),
         }
     }
 
-    /// Only a server that lists `fd-shared-memory` has it; one older than `--capabilities`
-    /// refuses the flag (clap's exit 2), which is a no, as is one that cannot run at all. A probe
-    /// that did not settle it is neither.
-    #[test]
-    fn only_a_server_listing_fd_shared_memory_has_it() {
-        let server = Path::new("/x/sp1-gpu-server");
-        let listed = "fd-shared-memory\ncommit=fd8ecf573474c6fc49ccb8e249f14410a163bd33\n";
-        assert_eq!(
-            capability_of(server, ran(true, ""), listed),
-            Capability::Present
-        );
-        assert_eq!(
-            capability_of(server, ran(true, ""), "  fd-shared-memory  \n"),
-            Capability::Present
-        );
-        for stdout in ["", "fd-shared-memory-v2\n", "6.8.1\n", "commit=abc\n"] {
-            assert!(matches!(
-                capability_of(server, ran(true, ""), stdout),
-                Capability::Absent(_)
-            ));
+    /// What a Linux worker needs of its server, and a Windows one.
+    const LINUX: &[ServerNeed] = &[FD_SHARED_MEMORY, SOCKET_FROM_ENV];
+    const WINDOWS: &[ServerNeed] = &[SOCKET_FROM_ENV];
+
+    fn absent(outcome: Outcome, stdout: &str, needs: &[ServerNeed]) -> String {
+        match capability_of(Path::new("/x/sp1-gpu-server"), outcome, stdout, needs) {
+            Capability::Absent(why) => why,
+            other => panic!("{stdout:?} is not refused: {other:?}"),
         }
-        let old = "error: unexpected argument '--capabilities' found\n\nUsage: sp1-gpu-server";
-        match capability_of(server, ran(false, old), "") {
-            Capability::Absent(why) => {
-                assert!(why.contains("/dev/shm") && why.contains("older"), "{why}")
-            }
-            other => panic!("an old server is not refused: {other:?}"),
-        }
-        // A server that prints the name but fails is not trusted with it either.
-        assert!(matches!(
-            capability_of(server, ran(false, ""), listed),
-            Capability::Absent(_)
-        ));
-        let not_exec = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert!(matches!(
-            capability_of(
-                server,
-                Outcome::SpawnFailed {
-                    err: not_exec,
-                    transient: false
-                },
-                ""
-            ),
-            Capability::Absent(_)
-        ));
-        let busy = std::io::Error::from(std::io::ErrorKind::WouldBlock);
-        assert!(matches!(
-            capability_of(
-                server,
-                Outcome::SpawnFailed {
-                    err: busy,
-                    transient: true
-                },
-                ""
-            ),
-            Capability::Unknown(_)
-        ));
-        assert!(matches!(
-            capability_of(
-                server,
-                Outcome::TimedOut {
-                    stderr: String::new()
-                },
-                ""
-            ),
-            Capability::Unknown(_)
-        ));
     }
 
+    /// The lines are the ones the pinned server prints.
+    #[test]
+    fn the_capabilities_are_named_as_the_server_names_them() {
+        assert_eq!(FD_SHARED_MEMORY.capability, "fd-shared-memory");
+        assert_eq!(
+            SOCKET_FROM_ENV.capability,
+            sp1_cuda::client::SOCKET_FROM_ENV_CAPABILITY
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            super::SERVER_NEEDS
+                .iter()
+                .map(|need| need.capability)
+                .collect::<Vec<_>>(),
+            ["fd-shared-memory", "socket-from-env"]
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            super::SERVER_NEEDS
+                .iter()
+                .map(|need| need.capability)
+                .collect::<Vec<_>>(),
+            ["socket-from-env"]
+        );
+    }
+
+    /// Only a server that lists everything its worker needs has it; one older than
+    /// `--capabilities` refuses the flag (clap's exit 2), which is a no, as is one that cannot run
+    /// at all. A probe that did not settle it is neither.
+    #[test]
+    fn only_a_server_listing_every_need_has_them() {
+        let server = Path::new("/x/sp1-gpu-server");
+        let listed = "fd-shared-memory\nsocket-from-env\n\
+                      commit=fd8ecf573474c6fc49ccb8e249f14410a163bd33\n";
+        for needs in [LINUX, WINDOWS] {
+            assert_eq!(
+                capability_of(server, ran(true, ""), listed, needs),
+                Capability::Present
+            );
+            assert_eq!(
+                capability_of(
+                    server,
+                    ran(true, ""),
+                    "  socket-from-env  \n  fd-shared-memory \n",
+                    needs
+                ),
+                Capability::Present
+            );
+            for stdout in [
+                "",
+                "fd-shared-memory-v2\nsocket-from-env-v2\n",
+                "6.8.1\n",
+                "commit=abc\n",
+                "fd-shared-memory socket-from-env\n",
+            ] {
+                absent(ran(true, ""), stdout, needs);
+            }
+            // A server that prints the names but fails is not trusted with them either.
+            absent(ran(false, ""), listed, needs);
+            let not_exec = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+            absent(
+                Outcome::SpawnFailed {
+                    err: not_exec,
+                    transient: false,
+                },
+                "",
+                needs,
+            );
+            let busy = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+            assert!(matches!(
+                capability_of(
+                    server,
+                    Outcome::SpawnFailed {
+                        err: busy,
+                        transient: true
+                    },
+                    "",
+                    needs
+                ),
+                Capability::Unknown(_)
+            ));
+            assert!(matches!(
+                capability_of(
+                    server,
+                    Outcome::TimedOut {
+                        stderr: String::new()
+                    },
+                    "",
+                    needs
+                ),
+                Capability::Unknown(_)
+            ));
+            // Output that did not all arrive is no verdict: a cut-short listing read as a whole
+            // one declined SP1 for good on a server that lists everything.
+            for stdout in ["", "socket-from-env\n", listed] {
+                for success in [true, false] {
+                    assert!(matches!(
+                        capability_of(
+                            server,
+                            Outcome::Incomplete {
+                                success,
+                                stderr: String::new()
+                            },
+                            stdout,
+                            needs
+                        ),
+                        Capability::Unknown(_)
+                    ));
+                }
+            }
+        }
+        // The Windows worker asks for nothing of the executor's.
+        assert_eq!(
+            capability_of(server, ran(true, ""), "socket-from-env\n", WINDOWS),
+            Capability::Present
+        );
+        let why = absent(ran(true, ""), "socket-from-env\n", LINUX);
+        assert!(
+            why.contains("/dev/shm") && why.contains("fd-shared-memory"),
+            "{why}"
+        );
+    }
+
+    /// A server built before the socket's place came from its worker, which reports the same
+    /// `--version` (one kept by hand with `ZKMINER_SP1_SERVER_INSTALL=0`), lists only what it had:
+    /// it is declined, on Linux and on Windows, and the reason says what to install.
+    #[test]
+    fn a_server_that_listens_at_the_old_place_is_declined() {
+        let before = "fd-shared-memory\ncommit=9b25a02fd0\n";
+        for needs in [LINUX, WINDOWS] {
+            let why = absent(ran(true, ""), before, needs);
+            assert!(
+                why.starts_with("/x/sp1-gpu-server does not listen where"),
+                "{why}"
+            );
+            assert!(why.contains("do not include socket-from-env"), "{why}");
+            assert!(
+                why.contains("Install the sp1-gpu-server this release ships")
+                    && why.contains("ZKMINER_SP1_SERVER_INSTALL=0"),
+                "{why}"
+            );
+            assert!(!why.contains("/dev/shm"), "{why}");
+        }
+        // The Metal build's own list is no Linux or Windows server's either.
+        let metal = "backend=metal\nexecutor=portable\nsocket-from-env\n";
+        assert!(absent(ran(true, ""), metal, LINUX).contains("/dev/shm"));
+    }
+
+    /// A server older than `--capabilities` itself has nothing a worker needs: declined for the
+    /// first of them, with the server's own word that it does not know the flag.
+    #[test]
+    fn a_server_older_than_the_flag_is_declined() {
+        let old = "error: unexpected argument '--capabilities' found\n\nUsage: sp1-gpu-server";
+        let why = absent(ran(false, old), "", LINUX);
+        assert!(why.contains("/dev/shm") && why.contains("older"), "{why}");
+        assert!(why.contains("unexpected argument"), "{why}");
+        let why = absent(ran(false, old), "", WINDOWS);
+        assert!(
+            why.contains("does not listen where") && why.contains("older"),
+            "{why}"
+        );
+        assert!(why.contains("ZKMINER_SP1_SERVER_INSTALL=0"), "{why}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod capability_tests {
     /// A server built before `--capabilities`, which answers `--version` as the right one does,
     /// is declined at the handshake (or on the no-GPU arm, on a host without one); one that lists
     /// the capability is not declined for it.
@@ -7257,11 +8274,21 @@ mod capability_tests {
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n\
              echo \"error: unexpected argument '$1' found\" >&2\nexit 2\n"
         );
-        let new = format!(
+        // One built before the socket's place came from its worker: it lists what it had.
+        let stale = format!(
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n\
              if [ \"$1\" = --capabilities ]; then echo fd-shared-memory; exit 0; fi\nexit 2\n"
         );
-        for (name, script, declined) in [("old", old, true), ("new", new, false)] {
+        let new = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n\
+             if [ \"$1\" = --capabilities ]; then echo fd-shared-memory; echo socket-from-env; \
+             exit 0; fi\nexit 2\n"
+        );
+        for (name, script, declined) in [
+            ("old", old, Some("/dev/shm")),
+            ("stale", stale, Some("does not listen where")),
+            ("new", new, None),
+        ] {
             let tmp = std::env::temp_dir().join(format!("sp1caps-{name}-{}", std::process::id()));
             let bin = tmp.join(".sp1/bin");
             std::fs::create_dir_all(&bin).unwrap();
@@ -7278,8 +8305,8 @@ mod capability_tests {
             let _ = std::fs::remove_dir_all(&tmp);
             match r {
                 Err(e) if e.contains("GPU") => {}
-                Err(e) => assert!(declined && e.contains("/dev/shm"), "{name}: {e}"),
-                Ok(()) => assert!(!declined, "{name}: an old server is offered"),
+                Err(e) => assert!(declined.is_some_and(|why| e.contains(why)), "{name}: {e}"),
+                Ok(()) => assert!(declined.is_none(), "{name}: an old server is offered"),
             }
         }
     }
@@ -7885,6 +8912,32 @@ mod pk_cache_tests {
             .unwrap();
     }
 
+    /// Every embedded guest, with the inputs the benchmarks and integration tests give it, is
+    /// measured as provable: the executor's notes of what no proof can carry (an address below
+    /// 2^16, a precompile input out of its field, a hint over memory in use, ...) never refuse an
+    /// ordinary guest, precompile-heavy ones (sha256, secp256k1, bigint, keccak) included.
+    #[test]
+    fn the_embedded_guests_are_measured_as_provable() {
+        if super::FIBONACCI_SP1_GUEST_ELF.is_empty() {
+            eprintln!("skipping: the guest ELFs are stubbed (SP1_SKIP_PROGRAM_BUILD)");
+            return;
+        }
+        let cpu = test_cpu_prover();
+        for (name, elf, input) in [
+            ("fibonacci", super::FIBONACCI_SP1_GUEST_ELF, 1000u32),
+            ("sha256-chain", super::SHA256_CHAIN_SP1_GUEST_ELF, 1000),
+            ("chacha-mix", super::CHACHA_MIX_SP1_GUEST_ELF, 1000),
+            ("bigint-mul", super::BIGINT_MUL_SP1_GUEST_ELF, 64),
+            ("ecdsa-verify", super::ECDSA_VERIFY_SP1_GUEST_ELF, 8),
+            ("memory-merkle", super::MEMORY_MERKLE_SP1_GUEST_ELF, 64),
+            ("zkop-mix", super::ZKOP_MIX_SP1_GUEST_ELF, 20),
+        ] {
+            if let Err(e) = super::run_execute_sp1(cpu, elf, &input.to_le_bytes()) {
+                panic!("{name}({input}) was refused: {e:#}");
+            }
+        }
+    }
+
     /// A job is sized by what it costs to prove: a guest that loops precompiles (a sha256, a keccak
     /// and a bigint call per round) measures well above its instruction count (1.94 times, measured),
     /// where the instruction count made it look as cheap as plain code, which measures about its
@@ -7960,6 +9013,26 @@ mod pk_cache_tests {
         assert!(!super::proof_commits_sha256(&groth16(
             "not a number".into()
         )));
+    }
+
+    /// A run the executor found no proof can carry is refused as the job's input, naming why; an
+    /// executor that does not check, or a provable run, passes.
+    #[test]
+    fn a_guest_no_proof_can_carry_is_refused() {
+        let mut report = sp1_sdk::ExecutionReport::default();
+        assert!(super::refuse_unprovable(&report).is_ok());
+        report.provability = sp1_sdk::Provability::Provable;
+        assert!(super::refuse_unprovable(&report).is_ok());
+        report.provability = sp1_sdk::Provability::Unprovable("a reason".into());
+        let e = super::refuse_unprovable(&report).unwrap_err().to_string();
+        assert!(
+            e.starts_with(super::UNPROVABLE) && e.ends_with("a reason"),
+            "{e}"
+        );
+        assert!(matches!(
+            super::prove_error_kind(&e),
+            zkminer_prover_protocol::ErrorKind::InvalidInput
+        ));
     }
 
     /// A guest that verified another SP1 proof commits a non-zero deferred-proofs digest: refused
@@ -8233,6 +9306,37 @@ mod progress_tests {
         assert!(parse_progress_line("").is_none());
     }
 
+    /// The progress file is this worker's own name in the directory it is given (on Linux the
+    /// private temporary directory, which the confined worker and its server both reach and no
+    /// other user does), and one longer than the server ever writes is skipped, not read whole.
+    #[test]
+    fn the_progress_file_is_named_for_the_worker_and_read_within_a_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = progress_file_in(dir.path());
+        assert_eq!(path.parent(), Some(dir.path()));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(format!("zkminer-sp1-progress-{}.txt", std::process::id()).as_str())
+        );
+        assert!(read_progress_file(&path).is_none(), "not written yet");
+        std::fs::write(&path, "proof=a CORE_EXECUTE=1/1 PROVE_SHARD=3/9").unwrap();
+        assert_eq!(read_progress_file(&path).unwrap()["PROVE_SHARD"], (3, 9));
+        // A line as long as one may be (a long proof id), then one byte longer.
+        let line = |len: usize| {
+            let tail = " PROVE_SHARD=3/9";
+            format!(
+                "proof={}{tail}",
+                "a".repeat(len - "proof=".len() - tail.len())
+            )
+        };
+        let longest = line(MAX_PROGRESS_FILE as usize);
+        assert_eq!(longest.len() as u64, MAX_PROGRESS_FILE);
+        std::fs::write(&path, &longest).unwrap();
+        assert!(read_progress_file(&path).is_some());
+        std::fs::write(&path, line(MAX_PROGRESS_FILE as usize + 1)).unwrap();
+        assert!(read_progress_file(&path).is_none());
+    }
+
     /// Shards while the STARK runs (the total final once execution is done), then the wrap from
     /// the shrink's submission.
     #[test]
@@ -8492,5 +9596,89 @@ mod zs4_bench_tests {
         let build = bench.find("get_prover!").expect("prover");
         assert!(refuse < build);
         assert!(arm("WorkerCommand::Warmup { request_id } => {").contains("\"warmup\""));
+    }
+}
+
+#[cfg(test)]
+mod server_refusal_tests {
+    use super::{loader_status, version_refusal};
+    use std::path::Path;
+    use zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN;
+
+    /// A `--version` run is taken only when it printed this worker's version; otherwise the reason
+    /// names what was seen: a Windows loader status, the Linux loader's words, no version at all, or
+    /// another version.
+    #[test]
+    fn a_server_that_is_not_this_workers_build_is_named() {
+        let server = Path::new("/home/miner/.sp1/bin/sp1-gpu-server");
+        let want = sp1_primitives::SP1_CRATE_VERSION;
+        assert_eq!(
+            version_refusal(server, Some(0), &format!("{want}\n"), ""),
+            None
+        );
+        let dll = version_refusal(server, Some(0xC000_0135_u32 as i32), "", "").unwrap();
+        assert!(
+            dll.contains(SP1_SERVER_CANNOT_RUN) && dll.contains("STATUS_DLL_NOT_FOUND"),
+            "{dll}"
+        );
+        // Refused by application control: named, with its remedy, not a reinstall.
+        let refused = version_refusal(server, Some(0xC0E9_0002_u32 as i32), "", "").unwrap();
+        assert!(
+            refused.contains(SP1_SERVER_CANNOT_RUN)
+                && refused.contains("App Control")
+                && refused.contains("Smart App Control off")
+                && !refused.contains("Install the"),
+            "{refused}"
+        );
+        let applocker = version_refusal(server, Some(0xC000_0363_u32 as i32), "", "").unwrap();
+        assert!(applocker.contains("AppLocker"), "{applocker}");
+        let blocked = super::spawn_refusal(server, &std::io::Error::from_raw_os_error(4551));
+        assert_eq!(
+            blocked.contains("App Control") && blocked.contains(SP1_SERVER_CANNOT_RUN),
+            cfg!(windows),
+            "{blocked}"
+        );
+        let glibc = version_refusal(
+            server,
+            Some(127),
+            "",
+            "error while loading shared libraries: libcudart.so.12: cannot open shared object file",
+        )
+        .unwrap();
+        assert!(glibc.contains("libcudart.so.12"), "{glibc}");
+        let none = version_refusal(server, Some(2), "", "bad args").unwrap();
+        assert!(
+            none.contains("exits with 2") && none.contains("prints no version"),
+            "{none}"
+        );
+        let other = version_refusal(server, Some(0), "0.0.0", "").unwrap();
+        assert!(other.contains("reports version \"0.0.0\""), "{other}");
+        assert!(loader_status(0xC000_007B_u32 as i32)
+            .unwrap()
+            .contains("STATUS_INVALID_IMAGE_FORMAT"));
+        assert_eq!(loader_status(1), None);
+    }
+
+    /// Windows: a server that dies in the loader (a DLL it imports is missing: it exits
+    /// STATUS_DLL_NOT_FOUND and prints nothing) and one that reports another version are declined
+    /// at the handshake's probe. Both were advertised before, and failed every claimed job.
+    #[cfg(windows)]
+    #[test]
+    fn a_server_that_cannot_start_is_declined_at_the_handshake() {
+        let root = crate::warmup::TestDir::new();
+        let stand_in = |name: &str, body: &str| {
+            let path = root.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let missing_dll = stand_in("missing-dll.cmd", "@exit /b -1073741515\r\n");
+        let err = super::server_runs_here(&missing_dll).unwrap_err();
+        assert!(
+            err.contains(SP1_SERVER_CANNOT_RUN) && err.contains("STATUS_DLL_NOT_FOUND"),
+            "{err}"
+        );
+        let older = stand_in("older.cmd", "@echo 0.0.0\r\n");
+        let err = super::server_runs_here(&older).unwrap_err();
+        assert!(err.contains("reports version \"0.0.0\""), "{err}");
     }
 }

@@ -36,9 +36,10 @@
 pub mod pool;
 pub mod record;
 pub mod rules;
+pub mod top_ups;
 
 pub use pool::{
-    lock_view, read_lock_view, router_lock_probe, top_up, Funding, LockProbe, LockView,
+    lock_view, read_lock_view, router_lock_probe, Funding, HeldLocks, LockProbe, LockView,
     UploadPolicy, UploadStop, UploaderPool,
 };
 
@@ -176,7 +177,8 @@ pub struct SentTx {
     pub gas_limit: u64,
     /// Signed bytes.
     pub bytes: usize,
-    /// From the first broadcast to the receipt.
+    /// From the first broadcast to the receipt, as the host counted it (a sleep or an outage in
+    /// between included): for the log. The uploader's latency figures count blocks instead.
     pub secs: f64,
     /// Replacements at its nonce and broadcasts of the same bytes.
     pub bumps: u32,
@@ -245,23 +247,25 @@ pub(crate) fn short(id: B256) -> String {
     format!("0x{}", &h[..8])
 }
 
-/// Write `body` to `path` and fsync it (and its directory).
+/// Write `body` to `path` and fsync it, replacing it whole with a durable rename
+/// ([`zkminer_config::replace::replace_file`]: the directory flushed on Unix, a write-through move
+/// on Windows, where a directory cannot be flushed; a scanner holding a file there waited out).
+/// A crash between the write and the rename leaves the whole file as `<name>.tmp`, which
+/// [`record::scan`] reads.
 pub fn write_synced(path: &Path, body: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
-    {
-        let mut f =
-            std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    zkminer_config::replace::replace_file(path, &tmp, |tmp| {
+        let mut f = std::fs::File::create(tmp)?;
         f.write_all(body)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
-    if let Some(dir) = path.parent() {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    Ok(())
+        f.sync_all()
+    })
+    .map_err(|e| {
+        e.context(
+            || format!("create {}", tmp.display()),
+            || format!("rename to {}", path.display()),
+        )
+    })
 }
 
 /// The Facts registry's level-16 code table (65,536 digests, 2 MiB), read from the chain:

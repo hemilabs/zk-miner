@@ -24,14 +24,20 @@
 //! `min(max_bytes, max_builder_bytes)`); a cached artifact with the manifest's sha256 is served from
 //! the cache; otherwise the cost is reported before any chunk is read (`length` bytes, `n` chunk
 //! reads) and the caller's charge hook (the control channel's `ArtifactCharge` → `ChargeDecision`)
-//! may refuse it (`Budget`). Chunks are read in JSON-RPC batches of at most 256, each batch's raw
-//! body capped at `k·128 + 2·min(remaining, k·24,575)` bytes (the hex doubles them; `remaining` is
-//! what the manifest's `length` leaves for this batch), so a manifest that under-declares its
-//! length makes the node send at most about twice that length before the read fails: an oversize
-//! batch is `ChunkInvalid`. The in-flight byte permit covers `length` plus the largest batch's raw
-//! cap (the batch size shrinks to fit the lane). Each chunk is checked with [`chunk_body`] and
-//! streamed into an [`Assembler`] over a memfd, which aborts as soon as the total exceeds `length`;
-//! finish (count, length and sha256), seal, cache, return.
+//! may refuse it (`Budget`). Chunks are read in JSON-RPC batches of at most 256 (fewer once the
+//! endpoint refused a larger one and served a smaller one: [`zkminer_witness::chunk_batches`], as
+//! the miner's own reader), each batch's raw body capped at `k·128 + 2·min(remaining, k·24,575)`
+//! bytes and at least 16 KiB (the hex doubles them; `remaining` is what the manifest's `length`
+//! leaves for this batch; the floor lets an endpoint's error answer be read as one). An answer over
+//! its cap was not parsed, so nothing is judged from it: the rest of the chunks are read one at a
+//! time under the cap any chunk's answer fits (`128 + 2·24,575 + 64` bytes). A manifest that
+//! under-declares its length thus makes the node send at most about twice that length and one such
+//! answer before the assembler finds the chunks longer than declared (`ChunkInvalid`); an answer
+//! longer than any chunk's, or a code longer than a contract's can be (EIP-170), is the
+//! endpoint's failure. The in-flight byte permit covers `length` plus the largest batch's raw cap,
+//! at least one lone chunk's (the batch size shrinks to fit the lane). Each chunk is checked with
+//! [`chunk_body`] and streamed into an [`Assembler`] over a memfd, which aborts as soon as the total
+//! exceeds `length`; finish (count, length and sha256), seal, cache, return.
 //!
 //! An empty manifest is transient (never remembered; the miner retries at most three times per
 //! job). Endpoint errors are retried once (a new attempt, new blocks), then `Endpoint`. The
@@ -46,11 +52,13 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{Seek, Write};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use alloy_primitives::{Address, B256};
 use sha2::{Digest, Sha256};
+use zkminer_witness::chunk_batches::{BatchLimit, MIN_BATCH_CAP};
 use zkminer_witness::ipc::{ArtifactFailure, ArtifactSource};
 use zkminer_witness::manifest::{
     chunk_body, parse_manifest, AssembleError, Assembler, ManifestError, MAX_CHUNK_BODY,
@@ -163,10 +171,11 @@ pub(crate) struct ArtifactReader {
     bad_pairs: Mutex<Lru<ManifestPairKey, ()>>,
     pending: Mutex<Lru<PendingKey, Pending>>,
     ids: AtomicU64,
-    /// The largest batch of chunk reads the endpoint has accepted, once it refused a larger one
-    /// (free plans answer an HTTP 4xx to a batch of more than a few requests): later reads start
-    /// there instead of being refused again (as the miner's own reader, `zkminer_chain::hemi_code`).
-    batch_limit: AtomicUsize,
+    /// The largest batch of chunk reads the endpoint served after it refused a larger one (free
+    /// plans answer an HTTP 4xx to a batch of more than a few requests): later reads start there
+    /// instead of being refused again, for an hour; a refusal of every size changes nothing (the
+    /// miner's own reader, `zkminer_chain::hemi_code`, follows the same rules).
+    batch_limit: BatchLimit,
     bytes: Arc<ByteLanes>,
     timeouts: TimeoutConfig,
 }
@@ -179,6 +188,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn batch_cap(k: u64, remaining: u64) -> u64 {
     k * CODE_ANSWER_OVERHEAD + 2 * remaining.min(k * MAX_CHUNK_BODY as u64) + BATCH_SLACK
 }
+
+/// The raw cap of one chunk read alone that any chunk's answer fits under, whatever the manifest
+/// declares: what an answer over its batch's cap is read again with ([`ArtifactReader::read_at`]).
+const LONE_CHUNK_CAP: u64 = CODE_ANSWER_OVERHEAD + 2 * MAX_CHUNK_BODY as u64 + BATCH_SLACK;
 
 fn key_of(mkey: ManifestKey, expected: Option<B256>, invalid: Invalid) -> Option<PendingKey> {
     match invalid {
@@ -213,7 +226,7 @@ impl ArtifactReader {
             bad_pairs: Mutex::new(Lru::new(u64::MAX, c.bad_manifest_max_entries)),
             pending: Mutex::new(Lru::new(u64::MAX, c.bad_manifest_max_entries)),
             ids: AtomicU64::new(1),
-            batch_limit: AtomicUsize::new(MAX_CODE_BATCH),
+            batch_limit: BatchLimit::new(MAX_CODE_BATCH),
             bytes,
             timeouts: cfg.timeouts,
         }
@@ -503,9 +516,10 @@ impl ArtifactReader {
     ) -> Read {
         let code = match rpc.get_code(mkey.manifest, at.hash).await {
             Ok(c) => c,
-            // Longer than any manifest can be.
-            Err(RpcError::CodeTooLarge | RpcError::Endpoint(EndpointError::TooLarge)) => {
-                return Read::Invalid(Invalid::Manifest)
+            // Longer than any code's answer can be (EIP-170): not an answer about the manifest, the
+            // endpoint's failure (as the miner's reader takes it).
+            Err(e @ (RpcError::CodeTooLarge | RpcError::Endpoint(EndpointError::TooLarge))) => {
+                return Read::Retry(e.to_string())
             }
             Err(e @ RpcError::Rpc(_)) => return Read::Unavailable(e.to_string()),
             Err(e) => return Read::Retry(e.to_string()),
@@ -541,7 +555,11 @@ impl ArtifactReader {
             .largest(req.held_lock)
             .saturating_sub(m.length + BATCH_SLACK);
         let k = ((room / per_chunk) as usize).clamp(1, MAX_CODE_BATCH);
-        let largest_batch = batch_cap(k as u64, m.length);
+        // A batch's cap has a floor (an endpoint's error answer is read, not cut off), and a chunk
+        // may be read alone under LONE_CHUNK_CAP (below): the largest raw body in flight.
+        let largest_batch = batch_cap(k as u64, m.length)
+            .max(MIN_BATCH_CAP)
+            .max(LONE_CHUNK_CAP);
         let _bytes = rpc
             .wait
             .during(self.bytes.acquire(req.held_lock, m.length + largest_batch))
@@ -552,7 +570,14 @@ impl ArtifactReader {
         };
         let mut asm = Assembler::new(&m, file);
         let mut assembled = 0u64;
-        let mut size = k.min(self.batch_limit.load(Ordering::Relaxed)).max(1);
+        let mut size = k.min(self.batch_limit.get(Instant::now())).max(1);
+        // Whether the endpoint refused a batch of this read (HTTP) and the next batch sent is that
+        // one halved: only that batch served says what the endpoint takes (not the single reads
+        // after an over-cap answer, nor a batch shrunk for an answer that did not parse).
+        let mut refused_here = false;
+        // Whether an answer came over its batch's cap: the rest of the chunks are then read one at
+        // a time under LONE_CHUNK_CAP, so that what is judged about them was parsed.
+        let mut alone = false;
         let mut next = 0usize;
         while next < m.chunks.len() {
             let end = (next + size).min(m.chunks.len());
@@ -560,17 +585,45 @@ impl ArtifactReader {
             // Every later chunk needs at least one byte of its own.
             let left = (m.chunks.len() - end) as u64;
             let remaining = m.length.saturating_sub(assembled).saturating_sub(left);
-            let cap = batch_cap(batch.len() as u64, remaining);
+            let cap = if alone {
+                LONE_CHUNK_CAP
+            } else {
+                batch_cap(batch.len() as u64, remaining).max(MIN_BATCH_CAP)
+            };
             let codes = match rpc.get_codes(batch, at.hash, cap).await {
-                Ok(c) => c,
-                // More bytes than the manifest's length leaves for this batch.
-                Err(RpcError::CodeTooLarge | RpcError::Endpoint(EndpointError::TooLarge)) => {
-                    return Read::Invalid(Invalid::Chunk)
+                Ok(c) => {
+                    // A smaller batch served after an HTTP refusal: the endpoint's limit, kept for
+                    // later reads (a refusal of every size, a refused key or quota, keeps none).
+                    if std::mem::take(&mut refused_here) {
+                        self.batch_limit.lower_to(size, Instant::now());
+                    }
+                    c
+                }
+                // Over what the manifest's length leaves for this batch. Not parsed, so it says
+                // nothing about the chunks yet (an endpoint's error page can be longer than a
+                // small batch's cap): they are read again one at a time, under a cap any chunk's
+                // answer fits, and the assembler then judges what they hold.
+                Err(RpcError::Endpoint(EndpointError::TooLarge)) if !alone => {
+                    tracing::info!(
+                        endpoint = %rpc.ep.alias(),
+                        chunks = batch.len(),
+                        "an artifact endpoint answer was over its batch's cap; reading those chunks one at a time"
+                    );
+                    alone = true;
+                    size = 1;
+                    // The manifest's doing, not the endpoint's: these single reads are no limit.
+                    refused_here = false;
+                    continue;
+                }
+                // Longer than any chunk's answer, or a code longer than any contract's (EIP-170):
+                // not an answer about the manifest, the endpoint's failure.
+                Err(e @ (RpcError::CodeTooLarge | RpcError::Endpoint(EndpointError::TooLarge))) => {
+                    return Read::Retry(e.to_string())
                 }
                 // A batch the endpoint refuses (an HTTP 4xx other than a timeout or a rate limit:
                 // free plans answer 400 to a batch of more than a few requests): the same chunks
-                // again in halves, down to single reads; the size that worked is kept for later
-                // reads.
+                // again in halves, down to single reads; the size then served is kept for later
+                // reads (`BatchLimit`).
                 Err(RpcError::Endpoint(EndpointError::Status(status)))
                     if (400..500).contains(&status)
                         && status != 408
@@ -579,7 +632,7 @@ impl ArtifactReader {
                 {
                     let refused = batch.len();
                     size = (refused / 2).max(1);
-                    self.batch_limit.fetch_min(size, Ordering::Relaxed);
+                    refused_here = true;
                     tracing::info!(
                         endpoint = %rpc.ep.alias(),
                         refused,
@@ -593,6 +646,7 @@ impl ArtifactReader {
                 // smaller batches for this read only.
                 Err(RpcError::Malformed) if size > 1 => {
                     size = (batch.len() / 2).max(1);
+                    refused_here = false;
                     continue;
                 }
                 Err(e @ RpcError::Rpc(_)) => return Read::Unavailable(e.to_string()),
@@ -712,5 +766,25 @@ mod tests {
             256 * 128 + 2 * 256 * MAX_CHUNK_BODY as u64 + BATCH_SLACK
         );
         assert!(batch_cap(256, u64::MAX) > 12_000_000);
+    }
+
+    /// One chunk read alone fits under LONE_CHUNK_CAP whatever the manifest declares: a full
+    /// chunk's answer with the longest id there is (and a code one byte longer than any contract's
+    /// still fits, so it is parsed and refused as the endpoint's, not cut off).
+    #[test]
+    fn a_lone_chunks_answer_fits_its_cap() {
+        let answer = |code_len: usize| {
+            serde_json::to_vec(&serde_json::json!([{
+                "jsonrpc": "2.0",
+                "id": u64::MAX,
+                "result": format!("0x{}", "5a".repeat(code_len)),
+            }]))
+            .unwrap()
+            .len() as u64
+        };
+        assert!(answer(MAX_CHUNK_BODY + 1) <= LONE_CHUNK_CAP);
+        assert!(answer(MAX_CHUNK_BODY + 2) <= LONE_CHUNK_CAP);
+        assert_eq!(LONE_CHUNK_CAP, batch_cap(1, MAX_CHUNK_BODY as u64));
+        const { assert!(MIN_BATCH_CAP < LONE_CHUNK_CAP) };
     }
 }

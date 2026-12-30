@@ -303,6 +303,16 @@ impl Job {
         };
         let module = match Module::from_binary(&engine, &bytes) {
             Ok(m) => m,
+            // The system refused the compiled code its memory or its execute permission (Arbitrary
+            // Code Guard on this binary, a commit or job-cap refusal): the host's, not the module's.
+            Err(e) if compile_failed_in_the_os(&e) => {
+                summary.compile_ms = millis(t0.elapsed());
+                return internal(
+                    &mut log,
+                    summary,
+                    format!("publishing the compiled code: {e:#}"),
+                );
+            }
             Err(e) => {
                 let _ = writeln!(log, "[runner] invalid module: {e:#}");
                 summary.exit_code = exit::INVALID_MODULE;
@@ -331,6 +341,7 @@ impl Job {
             limiter: Limiter {
                 memory_bytes: cfg.memory_bytes as usize,
                 memory_denied: false,
+                memory_os_refused: false,
             },
             context,
             response: Vec::new(),
@@ -393,7 +404,8 @@ impl Job {
             Ok(0) => exit::OK,
             Ok(_) => exit::NONZERO_RETURN,
             Err(e) => {
-                let (code, why) = classify(e, store.data().limiter.memory_denied);
+                let limiter = &store.data().limiter;
+                let (code, why) = classify(e, limiter.memory_denied, limiter.memory_os_refused);
                 if code == exit::INTERNAL {
                     log_for_runner = Some(why);
                 }
@@ -446,6 +458,16 @@ fn fill_counters(p: &Progress, s: &mut BuilderSummary) {
     s.witness_bytes = p.witness_bytes.load(Ordering::Relaxed);
 }
 
+/// Whether compiling a module failed in the operating system rather than on the module: wasmtime's
+/// code memory (`VirtualAlloc`, then `VirtualProtect` to executable on Windows, `mmap`/`mprotect`
+/// elsewhere) reports an `io::Error`, which validation and Cranelift never carry (the pre-pass has
+/// validated the module already). Under Arbitrary Code Guard it is ERROR_DYNAMIC_CODE_BLOCKED (1655)
+/// on every module; read as the module's, every builder was an invalid module, blamed on its caller.
+pub(crate) fn compile_failed_in_the_os(e: &wasmtime::Error) -> bool {
+    e.chain()
+        .any(|c| c.downcast_ref::<std::io::Error>().is_some())
+}
+
 fn internal(log: &mut dyn Write, mut summary: BuilderSummary, why: String) -> BuilderSummary {
     let _ = writeln!(log, "[runner] internal: {why}");
     summary.exit_code = exit::INTERNAL;
@@ -453,12 +475,15 @@ fn internal(log: &mut dyn Write, mut summary: BuilderSummary, why: String) -> Bu
 }
 
 /// Maps a failed instantiation or call to an exit code (and, for INTERNAL, a reason to log).
-fn classify(e: &wasmtime::Error, memory_denied: bool) -> (i32, String) {
-    let trap = if memory_denied {
-        exit::MEMORY
+fn classify(e: &wasmtime::Error, memory_denied: bool, os_refused: bool) -> (i32, String) {
+    // The module's own cap refused a growth (MEMORY, its doing), or the system refused one the cap
+    // allowed (HOST_MEMORY): the miner judges the second against its own reading of the host.
+    let memory = if os_refused {
+        exit::HOST_MEMORY
     } else {
-        exit::TRAP
+        exit::MEMORY
     };
+    let trap = if memory_denied { memory } else { exit::TRAP };
     if let Some(f) = e.downcast_ref::<Fault>() {
         let code = match f {
             Fault::OutOfBounds | Fault::RequestTooLarge(_) | Fault::NoMemory => trap,
@@ -479,7 +504,24 @@ fn classify(e: &wasmtime::Error, memory_denied: bool) -> (i32, String) {
     // Not a trap: an instantiation failure the pre-pass should have made impossible (a memory the
     // limiter refused counts as MEMORY; anything else is ours).
     if memory_denied {
-        return (exit::MEMORY, e.to_string());
+        return (memory, e.to_string());
     }
     (exit::INTERNAL, e.to_string())
+}
+
+#[cfg(test)]
+mod os_failure_tests {
+    use super::*;
+
+    /// A code-memory failure of the OS (ACG's 1655, wrapped as wasmtime wraps it) is the host's; a
+    /// module wasmtime refuses is the module's.
+    #[test]
+    fn a_compile_the_os_refused_is_not_the_modules() {
+        let acg = wasmtime::Error::new(std::io::Error::from_raw_os_error(1655))
+            .context("unable to make memory executable");
+        assert!(compile_failed_in_the_os(&acg));
+        let engine = crate::engine::engine().unwrap();
+        let bad = Module::from_binary(&engine, b"\0asm\x01\0\0\0\x01").unwrap_err();
+        assert!(!compile_failed_in_the_os(&bad), "{bad:#}");
+    }
 }

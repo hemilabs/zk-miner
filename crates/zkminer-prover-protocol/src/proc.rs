@@ -40,9 +40,11 @@ const SPAWN_ATTEMPTS: u32 = 3;
 /// fork failing under pressure) clear in milliseconds or not at all.
 const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
 
-/// How long to wait for the drainer threads once the child is gone. On the fast path they are
-/// already finished and this costs nothing; the budget only bites when a grandchild inherited
-/// the pipe, which no honest `--version` or `nvidia-smi` does.
+/// How long, at the least, to wait for the drainer threads once the child is gone. On the fast path
+/// they are already finished and this costs nothing. They are not when the OS has not yet run a
+/// drainer whose read completed, or when a grandchild inherited the pipe (which no honest
+/// `--version` or `nvidia-smi` does). For an answer they get up to the call's own deadline, and at
+/// least this; after a kill, which answers nothing, only this.
 const DRAIN_JOIN_BUDGET: Duration = Duration::from_millis(200);
 
 /// How long to spend reaping a child we have just SIGKILLed.
@@ -65,6 +67,9 @@ const REAP_BUDGET: Duration = Duration::from_millis(200);
 /// Exists so a caller that must fit inside someone else's deadline can assert against the real
 /// number instead of a guess. The SP1 worker's handshake budget test does exactly that: before
 /// this existed it compared two constants and could not fail when the overhead grew.
+///
+/// Not in it: the spawn itself, which nothing bounds (the child's `timeout` starts once it has
+/// started). Such a caller also counts the time its calls really took.
 pub fn max_overhead() -> Duration {
     DRAIN_JOIN_BUDGET
         + REAP_BUDGET
@@ -77,14 +82,27 @@ pub fn max_overhead() -> Duration {
 /// What became of the child.
 #[derive(Debug)]
 pub enum Outcome {
-    /// Ran to completion inside the budget.
+    /// Ran to completion inside the budget, and its output was read to the end.
     Ran {
         success: bool,
+        /// Its exit code; `None` where a signal ended it (Unix). On Windows, a program the loader
+        /// could not start exits with the loader's status (0xC0000135 for a missing DLL, as an
+        /// `i32`) and prints nothing: this is how to tell.
+        code: Option<i32>,
         /// Captured stderr. The cap bounds BYTES READ, not the resulting `String`: invalid
         /// UTF-8 is replaced lossily, and U+FFFD is three bytes per bad byte, so a 64 KiB cap
         /// can yield a larger string. Bounded either way, which is what matters.
         stderr: String,
     },
+    /// Exited inside the budget (`success` is its exit status), but its output had not all been
+    /// read when the call's deadline passed: a process it started still holds its pipes, or the
+    /// threads reading them did not get to run. `stderr`, and the stdout a caller asked for, hold
+    /// what was read: possibly cut short, possibly nothing.
+    ///
+    /// Not an answer. A caller that reads the output treats this as it treats `TimedOut`, never as
+    /// a short or empty answer: an empty `nvidia-smi` listing taken for a whole one is "no NVIDIA
+    /// GPU" for the life of the miner.
+    Incomplete { success: bool, stderr: String },
     /// Still running when the budget expired; it has been SIGKILLed (best-effort reaped).
     ///
     /// Carries whatever stderr arrived before we gave up: a child that misbehaves is exactly
@@ -103,15 +121,26 @@ pub enum Outcome {
     /// This MUST NOT be folded into `SpawnFailed`: callers decline a backend permanently on
     /// a spawn failure, and "somebody reaped my child" says nothing about whether the
     /// backend works.
-    Unsettled(io::Error),
+    ///
+    /// Carries whatever stderr the drainers had read, as `TimedOut` does: this is the outcome
+    /// nobody can explain, so its evidence is worth the most.
+    Unsettled { err: io::Error, stderr: String },
 }
 
 impl Outcome {
     /// A short phrase naming the outcome, for assertion and log messages.
     pub fn describe(&self) -> String {
         match self {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success, stderr, ..
+            } => {
                 format!("Ran{{success:{success}, stderr:{:?}}}", stderr.trim())
+            }
+            Outcome::Incomplete { success, stderr } => {
+                format!(
+                    "Incomplete{{success:{success}, output not read to its end, stderr:{:?}}}",
+                    stderr.trim()
+                )
             }
             Outcome::TimedOut { stderr } => {
                 format!("TimedOut{{stderr:{:?}}}", stderr.trim())
@@ -119,7 +148,9 @@ impl Outcome {
             Outcome::SpawnFailed { err, transient } => {
                 format!("SpawnFailed{{{err}, transient:{transient}}}")
             }
-            Outcome::Unsettled(e) => format!("Unsettled({e})"),
+            Outcome::Unsettled { err, stderr } => {
+                format!("Unsettled{{{err}, stderr:{:?}}}", stderr.trim())
+            }
         }
     }
 }
@@ -134,6 +165,13 @@ impl Outcome {
 /// * `EAGAIN` / `ENOMEM` — the fork failed, not the exec. On a box whose provers have been
 ///   measured at ~25 GB RSS, memory pressure is the normal condition.
 /// * `EINTR` — a signal arrived. Says nothing at all.
+///
+/// On Windows, where `CreateProcess` charges the new process's image and stacks to the commit
+/// limit the GPU workers bring the PC to: `ERROR_NOT_ENOUGH_MEMORY`, `ERROR_OUTOFMEMORY`,
+/// `ERROR_NO_SYSTEM_RESOURCES`, the working-set, page-file and quota errors and
+/// `ERROR_COMMITMENT_LIMIT`; and `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`, the binary held
+/// open by an installer or a scanner that has just been given it. A missing file or path, a
+/// refusal and a bad image are the binary's.
 pub fn is_transient_spawn_error(err: &io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -150,16 +188,60 @@ pub fn is_transient_spawn_error(err: &io::Error) -> bool {
             Some(EINTR) | Some(EAGAIN) | Some(ENOMEM) | Some(ENFILE) | Some(EMFILE) | Some(ETXTBSY)
         )
     }
-    // NOT shared with Windows, where `raw_os_error()` is a Win32 code and the mapping is
-    // actively wrong: 11 is ERROR_BAD_FORMAT (a permanent property of the binary, which this
-    // would call transient) and 8 is ERROR_NOT_ENOUGH_MEMORY (genuinely transient, which this
-    // would call permanent). No Windows caller exists today, but this crate is cross-compiled
-    // there, so the honest answer for an unknown platform is "not known to be transient".
-    #[cfg(not(unix))]
+    // Its own list, not the Unix one: `raw_os_error()` is a Win32 code there, and the errno
+    // numbers mean something else (11 is ERROR_BAD_FORMAT, a property of the binary). The SP1
+    // worker's server probes and the miner's `nvidia-smi` runs come through here on Windows.
+    #[cfg(windows)]
+    {
+        const ERROR_NOT_ENOUGH_MEMORY: i32 = 8;
+        const ERROR_OUTOFMEMORY: i32 = 14;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+        const ERROR_WORKING_SET_QUOTA: i32 = 1453;
+        const ERROR_PAGEFILE_QUOTA: i32 = 1454;
+        const ERROR_COMMITMENT_LIMIT: i32 = 1455;
+        const ERROR_NOT_ENOUGH_QUOTA: i32 = 1816;
+        matches!(
+            err.raw_os_error(),
+            Some(
+                ERROR_NOT_ENOUGH_MEMORY
+                    | ERROR_OUTOFMEMORY
+                    | ERROR_SHARING_VIOLATION
+                    | ERROR_LOCK_VIOLATION
+                    | ERROR_NO_SYSTEM_RESOURCES
+                    | ERROR_WORKING_SET_QUOTA
+                    | ERROR_PAGEFILE_QUOTA
+                    | ERROR_COMMITMENT_LIMIT
+                    | ERROR_NOT_ENOUGH_QUOTA
+            )
+        )
+    }
+    // Elsewhere nothing is known to be transient.
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = err;
         false
     }
+}
+
+/// Windows: held across every moment a handle of this process is inheritable for a
+/// `CreateProcess` of its own (a worker's pipe ends in `zkminer-prover`'s `windows_sandbox::spawn`,
+/// the witness sandboxes' handles), and by [`spawn`] around each child started with std. std starts
+/// a child with every handle of the process inheritable at that moment, and its own lock covers
+/// only its own spawns: a child started in such a moment held another child's pipe ends, and that
+/// child's death was then no end of its stream until this one exited.
+#[cfg(windows)]
+pub fn inherit_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// `cmd.spawn()`, under [`inherit_lock`] on Windows: how this process starts a child with std.
+pub fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
+    #[cfg(windows)]
+    let _window = inherit_lock();
+    cmd.spawn()
 }
 
 /// Owns a spawned child so that NO exit path can leave it running.
@@ -196,10 +278,11 @@ impl Drop for ChildGuard {
 
 /// Run `cmd` under a wall-clock bound, capturing at most `stderr_cap` bytes of stderr.
 ///
-/// The bound is `timeout` plus a bounded tail: up to `DRAIN_JOIN_BUDGET` waiting for the
+/// The bound is `timeout` plus a bounded tail: up to `DRAIN_JOIN_BUDGET` past it waiting for the
 /// capture threads, up to `REAP_BUDGET` reaping a killed child, and up to
 /// `(SPAWN_ATTEMPTS - 1) * SPAWN_RETRY_DELAY` of spawn retries. `max_overhead()` names the sum,
-/// and the SP1 worker's handshake-budget test asserts against it rather than guessing.
+/// and the SP1 worker's handshake-budget test asserts against it rather than guessing. `timeout`
+/// counts from when the child has started: the spawn's own time, which nothing bounds, comes on top.
 ///
 /// Deliberate details, each of which was a defect in one of the call sites this replaces:
 ///
@@ -212,6 +295,11 @@ impl Drop for ChildGuard {
 ///   instead of a partial one — and for a loader failure (`libcudart.so.12: cannot open shared
 ///   object file`) that string is the whole evidence, so losing it turns a provable decline
 ///   into "advertised, wedges later".
+/// * **an answer is whole or it is no answer.** Once the child has exited, the readers get up to
+///   the call's own deadline to reach the end of its output; a reader not done by then (or one that
+///   could not be started) makes the outcome `Incomplete`, never `Ran`. A fixed 200 ms wait handed
+///   back `Ran { success: true }` with an empty stdout whenever a reader had not yet run, and the
+///   NVIDIA discovery read that as a host with no NVIDIA GPU.
 /// * **past the cap the reader keeps draining into a sink.** Dropping the pipe instead would
 ///   SIGPIPE the child, turning what would have been a clean exit into a signal death and
 ///   changing `success` for reasons that have nothing to do with the child.
@@ -233,7 +321,7 @@ pub fn output_with_timeout_capturing_stdout(
     let outcome = run(cmd, timeout, cap, Some(sink.clone()));
     // `snapshot`, not `unwrap_or_default()`: a poisoned mutex must still yield its contents.
     // Returning an empty stdout here is how `detect_gpu` concludes "no GPU", which on the SP1
-    // path is a permanent decline.
+    // path is a permanent decline. It is the whole of stdout only when the outcome is `Ran`.
     let stdout = snapshot(&sink);
     (outcome, stdout)
 }
@@ -244,8 +332,6 @@ fn run(
     cap: u64,
     stdout_sink: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
 ) -> Outcome {
-    let deadline = Instant::now() + timeout;
-
     cmd.stdin(Stdio::null()).stderr(Stdio::piped());
     match &stdout_sink {
         Some(_) => cmd.stdout(Stdio::piped()),
@@ -253,10 +339,11 @@ fn run(
     };
 
     // Retry a transient spawn failure, inside the same budget.
+    let retry_until = Instant::now() + timeout;
     let mut child = None;
     let mut last_err = None;
     for attempt in 0..SPAWN_ATTEMPTS {
-        match cmd.spawn() {
+        match spawn(cmd) {
             Ok(c) => {
                 child = Some(c);
                 break;
@@ -266,7 +353,7 @@ fn run(
                 last_err = Some(e);
                 if !transient
                     || attempt + 1 == SPAWN_ATTEMPTS
-                    || Instant::now() + SPAWN_RETRY_DELAY >= deadline
+                    || Instant::now() + SPAWN_RETRY_DELAY >= retry_until
                 {
                     break;
                 }
@@ -282,32 +369,57 @@ fn run(
             return Outcome::SpawnFailed { err, transient };
         }
     };
+    // The child's budget starts once it has started. A spawn the system holds up (an anti-virus
+    // scan of a large image it has not seen, on its first start, takes seconds) must not use up the
+    // time the child is given to run: the child was killed at the first poll and reported
+    // `TimedOut` without having run. The spawn's own time is outside `timeout`, and outside
+    // `max_overhead`, because nothing here can bound it (neither CreateProcess nor fork/exec can be
+    // interrupted): a caller that must fit inside someone else's deadline counts the time each call
+    // really took, as the SP1 worker's handshake does.
+    let deadline = Instant::now() + timeout;
 
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut drainers = Vec::new();
+    // Whether every pipe has a drainer: one that could not be started leaves its pipe closed and
+    // its output lost, so the capture cannot be whole.
+    let mut all_drained = true;
     if let Some(pipe) = guard.get().stderr.take() {
-        drainers.extend(spawn_drainer("stderr", pipe, stderr_buf.clone(), cap));
+        match spawn_drainer("stderr", pipe, stderr_buf.clone(), cap) {
+            Some(h) => drainers.push(h),
+            None => all_drained = false,
+        }
     }
     if let (Some(sink), Some(pipe)) = (stdout_sink.as_ref(), guard.get().stdout.take()) {
-        drainers.extend(spawn_drainer("stdout", pipe, sink.clone(), cap));
+        match spawn_drainer("stdout", pipe, sink.clone(), cap) {
+            Some(h) => drainers.push(h),
+            None => all_drained = false,
+        }
     }
 
     loop {
         match guard.get().try_wait() {
             Ok(Some(status)) => {
-                // The child is gone, so its ends of the pipes are closed and the drainers see
-                // EOF immediately. WAIT FOR THEM — bounded — rather than sleeping a fixed
-                // grace: the flat sleep this replaces was both a tax on every success (200ms
-                // on every handshake probe and every power sample) and no guarantee at all,
-                // since a thread that had not been scheduled yet still handed back an EMPTY
-                // capture. Losing that string turns a provable decline into "advertised,
-                // wedges later", which is the whole reason stderr is captured.
-                await_drainers(&drainers, DRAIN_JOIN_BUDGET);
+                // The child is gone, so its ends of the pipes are closed and the drainers usually
+                // see EOF at once. WAIT FOR THEM rather than sleeping a fixed grace: the flat
+                // sleep this replaces was a tax on every success (200ms on every handshake probe
+                // and every power sample). But not for a fixed 200 ms either: a drainer the OS
+                // has not run yet, or a grandchild still holding a pipe, leaves the capture cut
+                // short or empty, and an empty `nvidia-smi` listing read as "no NVIDIA GPU" for
+                // the whole run. So they get what is left of the caller's own budget (at least
+                // DRAIN_JOIN_BUDGET), and a capture still open then is said to be one.
+                let until = deadline.max(Instant::now() + DRAIN_JOIN_BUDGET);
+                let drained = await_drainers(&drainers, until) && all_drained;
                 let stderr = snapshot(&stderr_buf);
                 guard.released();
-                return Outcome::Ran {
-                    success: status.success(),
-                    stderr,
+                let success = status.success();
+                return if drained {
+                    Outcome::Ran {
+                        success,
+                        code: status.code(),
+                        stderr,
+                    }
+                } else {
+                    Outcome::Incomplete { success, stderr }
                 };
             }
             // The child started but the wait failed; `guard` kills and reaps it on the way out
@@ -319,11 +431,15 @@ fn run(
                 // signal-a-recycled-pid hazard the rest of this change set removes. Release the
                 // guard without signalling, and still hand back what the drainers captured.
                 if e.raw_os_error() == Some(ECHILD) {
-                    await_drainers(&drainers, DRAIN_JOIN_BUDGET);
-                    let _ = snapshot(&stderr_buf);
+                    await_drainers(&drainers, Instant::now() + DRAIN_JOIN_BUDGET);
+                    let stderr = snapshot(&stderr_buf);
                     guard.released();
+                    return Outcome::Unsettled { err: e, stderr };
                 }
-                return Outcome::Unsettled(e);
+                return Outcome::Unsettled {
+                    err: e,
+                    stderr: snapshot(&stderr_buf),
+                };
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -334,7 +450,7 @@ fn run(
                     // `reap_orphaned_gpu_servers` skips any pid whose ppid is not 1, so it
                     // raises no false alarm either.
                     reap_briefly(guard.get());
-                    await_drainers(&drainers, DRAIN_JOIN_BUDGET);
+                    await_drainers(&drainers, Instant::now() + DRAIN_JOIN_BUDGET);
                     let stderr = snapshot(&stderr_buf);
                     guard.released();
                     return Outcome::TimedOut { stderr };
@@ -345,19 +461,19 @@ fn run(
     }
 }
 
-/// Wait for the drainer threads to finish, up to `budget`.
+/// Wait for the drainer threads to finish, until `until`; whether they all did.
 ///
 /// Returns as soon as they are all done, which on the fast path is immediately: the child is
-/// dead, so the pipes are at EOF. The budget only matters when a GRANDCHILD inherited the write
-/// end, in which case the thread never finishes and is abandoned.
-fn await_drainers(handles: &[std::thread::JoinHandle<()>], budget: Duration) {
-    let deadline = Instant::now() + budget;
+/// dead, so the pipes are at EOF. The wait matters when the OS has not yet run a drainer, or a
+/// GRANDCHILD inherited the write end, in which case the thread does not finish before the
+/// grandchild ends and is abandoned.
+fn await_drainers(handles: &[std::thread::JoinHandle<()>], until: Instant) -> bool {
     loop {
         if handles.iter().all(|h| h.is_finished()) {
-            return;
+            return true;
         }
-        if Instant::now() >= deadline {
-            return;
+        if Instant::now() >= until {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -427,7 +543,7 @@ fn spawn_drainer(
     }) {
         Ok(h) => Some(h),
         Err(e) => {
-            // Nothing to log to from this crate; the caller sees an empty capture.
+            // Nothing to log to from this crate; the caller sees `Incomplete`, or `TimedOut`.
             let _ = e;
             None
         }
@@ -601,7 +717,9 @@ mod tests {
             "i=0; while [ $i -lt 2048 ]; do printf '%0512d' $i >&2; i=$((i+1)); done; exit 1",
         );
         match output_with_timeout(&mut Command::new(sh.path()), Duration::from_secs(10), 4096) {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success, stderr, ..
+            } => {
                 assert!(!success);
                 assert!(
                     stderr.len() <= 4096,
@@ -630,7 +748,9 @@ mod tests {
             "i=0; while [ $i -lt 512 ]; do printf '%0512d' $i >&2; i=$((i+1)); done; exit 0",
         );
         match output_with_timeout(&mut Command::new(sh.path()), Duration::from_secs(10), 1024) {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success, stderr, ..
+            } => {
                 assert!(
                     success,
                     "the child must still exit 0: a cap is our limit, not its problem"
@@ -651,7 +771,9 @@ mod tests {
              shared object file' >&2; exit 127",
         );
         match run(&sh, Duration::from_secs(10)) {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success, stderr, ..
+            } => {
                 assert!(!success);
                 assert!(
                     stderr.contains("error while loading shared libraries")
@@ -793,9 +915,18 @@ mod tests {
         }
         .describe()
         .contains("TimedOut"));
-        assert!(Outcome::Unsettled(io::Error::from_raw_os_error(10))
-            .describe()
-            .contains("Unsettled"));
+        assert!(Outcome::Unsettled {
+            err: io::Error::from_raw_os_error(10),
+            stderr: String::new(),
+        }
+        .describe()
+        .contains("Unsettled"));
+        assert!(Outcome::Incomplete {
+            success: true,
+            stderr: String::new(),
+        }
+        .describe()
+        .contains("Incomplete"));
         let d = Outcome::SpawnFailed {
             err: io::Error::from_raw_os_error(26),
             transient: true,
@@ -816,10 +947,11 @@ mod capture_tests {
     /// Every other stderr test uses a child that exits promptly, so EOF always arrives and a
     /// channel-at-EOF design would pass them all. This one has the child fork a grandchild that
     /// inherits the stderr write end and outlive it, so the pipe NEVER reaches EOF: the drainer
-    /// blocks forever, `await_drainers` gives up on its budget, and the text has to come out of
-    /// the shared buffer anyway. With the original `recv_timeout`-at-EOF channel this returns an
-    /// empty string, and `sp1_usability` then advertises SP1 on a host it has just proved cannot
-    /// run it.
+    /// blocks forever, `await_drainers` gives up at the call's deadline, and the text has to come
+    /// out of the shared buffer anyway. With the original `recv_timeout`-at-EOF channel this
+    /// returns an empty string, and `sp1_usability` then advertises SP1 on a host it has just
+    /// proved cannot run it. The outcome says the capture is not whole (`Incomplete`): a caller
+    /// that parses output must not take it for an answer.
     #[test]
     fn a_blocked_drainer_still_surrenders_what_it_read() {
         let dir = std::env::temp_dir().join(format!(
@@ -845,29 +977,29 @@ mod capture_tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
+        let budget = Duration::from_secs(1);
         let t0 = Instant::now();
-        let got = output_with_timeout(
-            &mut Command::new(&script),
-            Duration::from_secs(5),
-            64 * 1024,
-        );
+        let got = output_with_timeout(&mut Command::new(&script), budget, 64 * 1024);
         let dt = t0.elapsed();
         let _ = std::fs::remove_dir_all(&dir);
 
         match got {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Incomplete { success, stderr } => {
                 assert!(!success, "the child exits 127");
                 assert!(
                     stderr.contains("libcudart.so.12"),
                     "the evidence must survive a drainer that never sees EOF, got {stderr:?}"
                 );
             }
-            other => panic!("expected a completed run, got {}", other.describe()),
+            other => panic!(
+                "expected an exit with its output open, got {}",
+                other.describe()
+            ),
         }
-        // And it must not wait for the grandchild: the join is bounded.
+        // And it must not wait for the grandchild past the call's own bound.
         assert!(
-            dt < Duration::from_secs(2),
-            "a grandchild holding the pipe must not extend the call: {dt:?}"
+            dt <= budget + max_overhead() + Duration::from_millis(500),
+            "a grandchild holding the pipe must not extend the call past its budget: {dt:?}"
         );
     }
 
@@ -970,9 +1102,31 @@ mod windows_tests {
             Duration::from_secs(10),
             64 * 1024,
         ) {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success,
+                code,
+                stderr,
+            } => {
                 assert!(!success);
+                assert_eq!(code, Some(3));
                 assert_eq!(stderr.trim(), "it broke");
+            }
+            other => panic!("expected a completed run, got {}", other.describe()),
+        }
+    }
+
+    /// The exit code is carried whole: a program the loader could not start exits with the
+    /// loader's NTSTATUS (here STATUS_DLL_NOT_FOUND) and prints nothing.
+    #[test]
+    fn a_loader_status_is_carried_as_the_exit_code() {
+        match output_with_timeout(
+            &mut cmd("exit -1073741515"),
+            Duration::from_secs(10),
+            64 * 1024,
+        ) {
+            Outcome::Ran { success, code, .. } => {
+                assert!(!success);
+                assert_eq!(code.map(|c| c as u32), Some(0xC000_0135));
             }
             other => panic!("expected a completed run, got {}", other.describe()),
         }
@@ -1008,6 +1162,79 @@ mod windows_tests {
         match output_with_timeout(&mut c, Duration::from_secs(5), 1024) {
             Outcome::SpawnFailed { transient, .. } => assert!(!transient),
             other => panic!("expected a spawn failure, got {}", other.describe()),
+        }
+    }
+
+    /// `cmd /C <line>`, the line passed as it is: cmd does not read the quoting `Command` adds.
+    fn cmd_line(line: &str) -> Command {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.raw_arg(format!("/C {line}"));
+        c
+    }
+
+    /// A child that has exited while its output is still on its way (here a process it started
+    /// shares its stdout and writes a second later) is waited for until its output is whole. The
+    /// runner used to give the readers 200 ms and return `Ran { success: true }` with an empty
+    /// stdout, which the NVIDIA discovery read as "no NVIDIA GPU" for the whole run.
+    #[test]
+    fn output_that_arrives_after_the_child_exits_is_waited_for() {
+        let t0 = Instant::now();
+        let (outcome, stdout) = output_with_timeout_capturing_stdout(
+            &mut cmd_line(
+                r#"start /b cmd /c "ping -n 2 127.0.0.1 >nul & echo late line" & exit 0"#,
+            ),
+            Duration::from_secs(10),
+            64 * 1024,
+        );
+        assert!(
+            matches!(outcome, Outcome::Ran { success: true, .. }),
+            "{}",
+            outcome.describe()
+        );
+        assert_eq!(stdout.trim(), "late line", "after {:?}", t0.elapsed());
+    }
+
+    /// Output still open when the call's budget runs out is no answer: `Incomplete`, with what
+    /// had arrived, on the call's own bound (the process holding the pipe is not waited for).
+    #[test]
+    fn output_still_open_at_the_deadline_is_no_answer() {
+        let budget = Duration::from_millis(1500);
+        let t0 = Instant::now();
+        let (outcome, stdout) = output_with_timeout_capturing_stdout(
+            &mut cmd_line(
+                r#"echo first line & start /b cmd /c "ping -n 6 127.0.0.1 >nul & echo too late" & exit 0"#,
+            ),
+            budget,
+            64 * 1024,
+        );
+        let took = t0.elapsed();
+        match outcome {
+            Outcome::Incomplete { success, .. } => assert!(success),
+            other => panic!("expected Incomplete, got {}", other.describe()),
+        }
+        assert_eq!(stdout.trim(), "first line");
+        assert!(
+            took >= budget && took <= budget + max_overhead() + Duration::from_millis(500),
+            "took {took:?} against a {budget:?} budget"
+        );
+    }
+
+    /// A `CreateProcess` that fails for the moment (the commit limit, a quota, a binary another
+    /// process holds open) is transient, as on Unix; a property of the binary or its path is not.
+    #[test]
+    fn windows_spawn_errors_of_the_moment_are_transient() {
+        for code in [8, 14, 32, 33, 1450, 1453, 1454, 1455, 1816] {
+            assert!(
+                is_transient_spawn_error(&io::Error::from_raw_os_error(code)),
+                "Win32 error {code} must be transient: declining on it disables the backend"
+            );
+        }
+        for code in [2, 3, 5, 87, 193, 216] {
+            assert!(
+                !is_transient_spawn_error(&io::Error::from_raw_os_error(code)),
+                "Win32 error {code} is a property of the binary"
+            );
         }
     }
 }

@@ -26,7 +26,9 @@
 //!   [`MAX_PER_ANSWER`] per answer ([`nsps_of_answer`], RFC 7050 §3);
 //! - **announced** ones (RFC 8781 PREF64): macOS from the configuration daemon's NAT64 state,
 //!   Linux from the router advertisements the kernel processes (`pref64`), from an IPv6 default
-//!   gateway alone, with their lifetimes, learned with each round.
+//!   gateway alone, with their lifetimes, learned with each round. Windows offers no way to read
+//!   them, and its own CLAT takes its prefix from them: a Windows host behind a CLAT refuses every
+//!   IPv6 destination while no prefix is known ([`refuses_ipv6_behind_unknown_clat`]).
 //!
 //! Review round 4 (bypass-1, parse-1, cross-1, parse-4): configured prefixes are always in force
 //! (the old process-wide list of 16, sorted and truncated, let 16 learned ones crowd them out).
@@ -1148,23 +1150,78 @@ fn withdraw_unasked(r: &mut Registry, uplink: u64, asked: &[IpAddr], now: Instan
 /// IPv6 destinations are judged as ordinary addresses (a host that only has IPv6 is not refused
 /// all of them for want of a translator). That is said once per uplink, not left silent: if the
 /// network does translate under a prefix of its own that its DNS servers do not reveal, every
-/// address under it carrying a private IPv4 address is admitted until it is configured.
-fn warn_nothing_found(uplink: u64) {
+/// address under it carrying a private IPv4 address is admitted until it is configured. Behind a
+/// CLAT on Windows (`refused_behind_clat`, [`refuses_ipv6_behind_unknown_clat`]) they are refused
+/// instead, and the text says so: there the CLAT itself proves a translator whose prefix the
+/// guard cannot learn. Off Linux and macOS no router is asked, and the text does not claim one.
+fn warn_nothing_found(uplink: u64, refused_behind_clat: bool) {
     static LAST: Mutex<Option<u64>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last == Some(uplink) {
         return;
     }
     *last = Some(uplink);
-    tracing::warn!(
+    tracing::warn!("{}", nothing_found_text(refused_behind_clat, READS_PREF64));
+}
+
+/// [`warn_nothing_found`]'s text: behind a CLAT whose prefix cannot be learned here
+/// (`refused_behind_clat`), that IPv6 is refused and what lifts it; else that IPv6 is judged as
+/// ordinary addresses, naming the router as asked only where router advertisements are read
+/// (`reads_pref64`).
+fn nothing_found_text(refused_behind_clat: bool, reads_pref64: bool) -> String {
+    if refused_behind_clat {
+        return format!(
+            "network guard: this host reaches IPv4 through a CLAT (464XLAT), which translates \
+             under this network's NAT64 prefix, and no NAT64 prefix is known here: its DNS \
+             servers named none ({IPV4ONLY_ARPA}, RFC 7050), and the router advertisements \
+             Windows' CLAT takes the prefix from (PREF64) are not read on this platform. An IPv6 \
+             address under that prefix can carry a private IPv4 address, so every IPv6 requester \
+             connection is refused (IPv4 ones still go out) until [egress] nat64_prefixes names \
+             the prefix: `netsh interface clat show instance` shows it. Asking the DNS servers \
+             again every {}s",
+            RETRY_UNSETTLED.as_secs()
+        );
+    }
+    let router = if reads_pref64 {
+        "nor did its router (PREF64)"
+    } else {
+        "and router advertisements (PREF64) are not read on this platform"
+    };
+    format!(
         "network guard: this host reaches IPv4 only through NAT64, if at all (IPv6 and no IPv4 \
          route, or IPv4 through a CLAT), and its DNS servers named no NAT64 prefix \
-         ({IPV4ONLY_ARPA}, RFC 7050) nor did its router (PREF64); IPv6 destinations are judged as \
-         ordinary addresses. If this network translates to IPv4 under a prefix of its own, name \
-         it in [egress] nat64_prefixes (an address under it can carry a private IPv4 address); \
-         asking again every {}s",
+         ({IPV4ONLY_ARPA}, RFC 7050) {router}; IPv6 destinations are judged as ordinary \
+         addresses. If this network translates to IPv4 under a prefix of its own, name it in \
+         [egress] nat64_prefixes (an address under it can carry a private IPv4 address); asking \
+         again every {}s",
         RETRY_UNSETTLED.as_secs()
-    );
+    )
+}
+
+/// Whether this build learns NAT64 prefixes from router advertisements (PREF64, RFC 8781):
+/// Linux from those the kernel processes, macOS from the configuration daemon's NAT64 state
+/// ([`system_prefixes`]). Windows offers no way to read them, while its own CLAT takes the
+/// network's prefix from them by default.
+pub(crate) const READS_PREF64: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos"
+));
+
+/// Whether a host on `up` refuses IPv6 destinations because it goes out through a CLAT
+/// ([`Uplink::clat`]) under a NAT64 prefix the guard does not know (`prefix_known`: none
+/// configured and none learned on this uplink, [`in_force`]) and has no way to learn as the CLAT
+/// did (`reads_pref64` false: Windows, [`READS_PREF64`]). Windows' CLAT takes the prefix from
+/// the router's PREF64 and needs no DNS64, so on such a network a round finds nothing and
+/// `<prefix>::<private IPv4>`, which the translator connects to from its IPv4 side, would look
+/// like any global address. Until `[egress] nat64_prefixes` names it (or the DNS servers reveal
+/// it), every IPv6 destination is refused; IPv4 ones still go out through the CLAT.
+pub(crate) fn refuses_ipv6_behind_unknown_clat(
+    up: Uplink,
+    prefix_known: bool,
+    reads_pref64: bool,
+) -> bool {
+    !reads_pref64 && up.clat && up.routed[1] && !prefix_known
 }
 
 fn warn_discovery(e: &str) {
@@ -1379,7 +1436,9 @@ fn next_on(d: &mut OnUplink, up: Uplink, now: Instant) -> Next {
 /// `all`; when the host routes one family only, that family's servers alone (a server of an
 /// unrouted family cannot be reached), so on a host with IPv6 and no IPv4 route a DNS64 that
 /// answers only over IPv6 is never left behind IPv4 servers that cannot answer. At most
-/// [`MAX_SERVERS`], cut after this ordering.
+/// [`MAX_SERVERS`], cut after this ordering. An active server that is not in `all`, the host's
+/// own list, is not asked at all: `active` only orders, and a server only it names (one read
+/// from a file planted for it, say) must not crowd the host's servers out of the round.
 pub(crate) fn order_servers<A: Copy + PartialEq>(
     active: &[A],
     all: &[A],
@@ -1388,7 +1447,7 @@ pub(crate) fn order_servers<A: Copy + PartialEq>(
 ) -> Vec<A> {
     let reachable = |a: &A| routed == [false, false] || routed[usize::from(is_v6(a))];
     let mut out: Vec<A> = Vec::new();
-    for a in active.iter().chain(all) {
+    for a in active.iter().filter(|a| all.contains(a)).chain(all) {
         if reachable(a) && !out.contains(a) {
             out.push(*a);
         }
@@ -1430,7 +1489,11 @@ fn round_on(up: Uplink) {
     }
     end_round(up.signature);
     if up.ipv6_only() && !found_any && configured().is_empty() {
-        warn_nothing_found(up.signature);
+        // As the facts judge it: a prefix learned earlier on this uplink may still be in force.
+        warn_nothing_found(
+            up.signature,
+            refuses_ipv6_behind_unknown_clat(up, !in_force().is_empty(), READS_PREF64),
+        );
     }
     let mut d = ON_UPLINK.lock().unwrap_or_else(|e| e.into_inner());
     finished(&mut d, up, found_any);
@@ -1497,13 +1560,25 @@ fn active_servers() -> io::Result<Vec<IpAddr>> {
 }
 
 /// See the macOS one.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn active_servers() -> io::Result<Vec<IpAddr>> {
     Ok(crate::facts::RESOLV_CONF_PATHS
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
         .flat_map(|t| crate::facts::parse_nameservers(&t))
         .collect())
+}
+
+/// Windows: none first, so a round asks the adapters' servers ([`facts::read_system_resolvers`]),
+/// as it always did there. The resolv.conf files are not read: on Windows a path rooted at `/` is
+/// relative to the current drive, whose root any local account may create folders in, and the
+/// servers such a file named would be asked first, crowding the adapters' out of the
+/// [`MAX_SERVERS`] asked.
+///
+/// [`facts::read_system_resolvers`]: crate::facts::read_system_resolvers
+#[cfg(windows)]
+fn active_servers() -> io::Result<Vec<IpAddr>> {
+    Ok(Vec::new())
 }
 
 /// Linux: the PREF64 option (RFC 8781) of router advertisements, as the kernel hands them to
@@ -2530,9 +2605,38 @@ mod tests {
         );
     }
 
-    /// Off macOS the servers asked first are every `nameserver` line of the resolv.conf files,
-    /// in file order, `/etc/resolv.conf` first.
-    #[cfg(not(target_os = "macos"))]
+    /// An active server the host itself does not report is not asked, first or at all: `active`
+    /// only orders the host's servers, so a list of servers that fills every place with others
+    /// (a file planted for it) cannot crowd them out of the round.
+    #[test]
+    fn an_active_server_the_host_does_not_report_is_not_asked() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let all = vec![ip("192.0.2.53"), ip("2001:db8::53")];
+        let planted: Vec<IpAddr> = (1..=MAX_SERVERS as u8)
+            .map(|i| IpAddr::from([203, 0, 113, i]))
+            .collect();
+        let ordered = order_servers(&planted, &all, [true, true], IpAddr::is_ipv6);
+        assert_eq!(ordered, all);
+        // One the host reports is still asked first.
+        let ordered = order_servers(&[ip("2001:db8::53")], &all, [true, true], IpAddr::is_ipv6);
+        assert_eq!(ordered, vec![ip("2001:db8::53"), ip("192.0.2.53")]);
+        // And with a planted one before it.
+        let mixed = [planted[0], ip("2001:db8::53")];
+        let ordered = order_servers(&mixed, &all, [true, true], IpAddr::is_ipv6);
+        assert_eq!(ordered, vec![ip("2001:db8::53"), ip("192.0.2.53")]);
+    }
+
+    /// Windows asks no server first: the resolv.conf paths would name files at the current
+    /// drive's root, which any local account may create.
+    #[cfg(windows)]
+    #[test]
+    fn windows_asks_no_resolv_conf_server_first() {
+        assert_eq!(active_servers().unwrap(), Vec::<IpAddr>::new());
+    }
+
+    /// Off macOS and Windows the servers asked first are every `nameserver` line of the
+    /// resolv.conf files, in file order, `/etc/resolv.conf` first.
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn the_active_servers_are_the_resolv_conf_files_in_order() {
         let want: Vec<IpAddr> = crate::facts::RESOLV_CONF_PATHS
@@ -3415,6 +3519,69 @@ mod r5_tests {
             clat: true,
         };
         assert!(up.ipv6_only() && up.refuses_ipv6(false) && !up.refuses_ipv6(true));
+    }
+
+    /// Windows' CLAT takes the network's NAT64 prefix from router advertisements (PREF64), which
+    /// the guard cannot read there (WinCLAT numbers itself 192.0.0.1/32, which `clat_in_use`
+    /// recognises): behind it, with no prefix known, IPv6 stays refused after the round, where a
+    /// round that found nothing used to settle the uplink and admit `<prefix>::<private IPv4>`.
+    /// A known prefix, a platform that reads advertisements, no CLAT or no IPv6 lift it.
+    #[test]
+    fn a_windows_clat_with_no_known_prefix_refuses_ipv6() {
+        let a = |s: &str| -> IpAddr { s.parse().unwrap() };
+        assert!(clat_in_use(
+            &[a("192.0.0.1")],
+            &["Wi-Fi (Intel(R) Wi-Fi 6E)".into()]
+        ));
+        let up = Uplink {
+            signature: 1,
+            routed: [true, true],
+            clat: true,
+        };
+        assert!(!up.refuses_ipv6(true), "the round settles it");
+        assert!(refuses_ipv6_behind_unknown_clat(up, false, false));
+        assert!(
+            !refuses_ipv6_behind_unknown_clat(up, true, false),
+            "a prefix is known"
+        );
+        assert!(
+            !refuses_ipv6_behind_unknown_clat(up, false, true),
+            "PREF64 is read"
+        );
+        let no_clat = Uplink { clat: false, ..up };
+        assert!(!refuses_ipv6_behind_unknown_clat(no_clat, false, false));
+        let no_v6 = Uplink {
+            routed: [true, false],
+            ..up
+        };
+        assert!(!refuses_ipv6_behind_unknown_clat(no_v6, false, false));
+        assert_eq!(
+            READS_PREF64,
+            cfg!(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos"
+            ))
+        );
+    }
+
+    /// The warning after a round that found nothing names a router as asked only where router
+    /// advertisements are read, and behind a CLAT whose prefix cannot be learned it says IPv6 is
+    /// refused and how to lift it.
+    #[test]
+    fn the_nothing_found_warning_says_what_was_asked() {
+        assert!(nothing_found_text(false, true).contains("nor did its router (PREF64)"));
+        let off = nothing_found_text(false, false);
+        assert!(!off.contains("nor did its router"), "{off}");
+        assert!(off.contains("are not read on this platform"), "{off}");
+        assert!(off.contains("judged as ordinary addresses"), "{off}");
+        let clat = nothing_found_text(true, false);
+        assert!(
+            clat.contains("every IPv6 requester connection is refused"),
+            "{clat}"
+        );
+        assert!(clat.contains("[egress] nat64_prefixes"), "{clat}");
+        assert!(!clat.contains("judged as ordinary"), "{clat}");
     }
 
     /// cross-1 (live: one forged advertisement, then its withdrawal): the source's next naming

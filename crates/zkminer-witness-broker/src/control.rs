@@ -2,11 +2,15 @@
 //! with [`ControlMessage`] JSON (at most `MAX_CONTROL_BYTES`), fds by `SCM_RIGHTS` (see
 //! [`crate::fdpass`]). Requests are served concurrently; one writer task sends every response, so a
 //! frame and its fd are never interleaved with another. A frame the broker cannot read in full (too
-//! large, cut short) ends the channel; a malformed one is answered `Error{Malformed}` with id 0 (or
-//! its own id when that much parsed). A request whose id belongs to a request still being served
+//! large, cut short, or refused by the reader for a descriptor where none may be: nothing is read
+//! of a frame past that) ends the channel; one it read but cannot make sense of is answered
+//! `Error{Malformed}` with id 0 (or its own id when that much parsed). A request whose id belongs to a request still being served
 //! (`EndJob`, `FetchArtifact`, `SelfTest`) is refused the same way, with id 0, so it cannot take
 //! over the pending request's answer or its `ChargeDecision`; an id may be reused once its request
 //! was answered. When the channel closes, every job is cancelled and [`run`] returns.
+//!
+//! A `RefreshPrefixes` too long for one frame arrives in parts ([`RefreshParts`]): they are held,
+//! and the floor changes only when the last one is in, to the whole list at once.
 
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
@@ -19,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use zkminer_witness::ipc::{
     decode_control, encode_control, ControlErrorCode, ControlMessage, ControlRequest,
-    ControlResponse, FrameError, KIND_CONTROL, MAX_CONTROL_BYTES,
+    ControlResponse, IpPrefix, KIND_CONTROL, MAX_CONTROL_BYTES, MAX_REFRESH_ENTRIES,
 };
 
 use crate::artifact::{ArtifactRequest, ChargeFn};
@@ -42,6 +46,62 @@ struct Answering(InFlight, u64);
 impl Drop for Answering {
     fn drop(&mut self) {
         lock(&self.0).remove(&self.1);
+    }
+}
+
+/// The parts of a `RefreshPrefixes` received so far (see `zkminer_witness::ipc`).
+#[derive(Debug, Default)]
+struct RefreshParts {
+    /// The part that continues the list held; 0 when none is held.
+    next: u32,
+    prefixes: Vec<IpPrefix>,
+    own: Vec<std::net::IpAddr>,
+}
+
+/// What became of one `RefreshPrefixes` frame.
+#[derive(Debug, PartialEq, Eq)]
+enum RefreshPart {
+    /// Held, with this many entries so far: more parts follow.
+    Held(u32),
+    /// The last part: the whole list, to apply.
+    Whole(Vec<IpPrefix>, Vec<std::net::IpAddr>),
+    /// Not the part expected, or a list above [`MAX_REFRESH_ENTRIES`]: everything held is dropped.
+    Refused,
+}
+
+impl RefreshParts {
+    fn take(
+        &mut self,
+        part: u32,
+        more: bool,
+        prefixes: Vec<IpPrefix>,
+        own: Vec<std::net::IpAddr>,
+    ) -> RefreshPart {
+        // Part 0 starts a list, whatever was held of an earlier one.
+        let held = if part == 0 {
+            RefreshParts::default()
+        } else {
+            std::mem::take(self)
+        };
+        let entries = held.prefixes.len() + held.own.len() + prefixes.len() + own.len();
+        if part != held.next || entries > MAX_REFRESH_ENTRIES {
+            return RefreshPart::Refused;
+        }
+        let (mut all, mut all_own) = (held.prefixes, held.own);
+        all.extend(prefixes);
+        all_own.extend(own);
+        if !more {
+            return RefreshPart::Whole(all, all_own);
+        }
+        let Some(next) = part.checked_add(1) else {
+            return RefreshPart::Refused;
+        };
+        *self = RefreshParts {
+            next,
+            prefixes: all,
+            own: all_own,
+        };
+        RefreshPart::Held(entries as u32)
     }
 }
 
@@ -72,14 +132,14 @@ pub(crate) async fn run(b: Arc<Broker>, sock: Sock) -> anyhow::Result<()> {
     };
     let decisions: Decisions = Arc::default();
     let in_flight: InFlight = Arc::default();
+    let mut refresh_parts = RefreshParts::default();
     let result = loop {
+        // A frame the reader refused (too large, cut short, a descriptor or handle value where
+        // none may be) is refused before it is read whole: the stream is out of frame from there,
+        // so the channel ends. (What it could read but not make sense of is answered below.)
         let frame = match recv_with_fd_async(&sock, MAX_CONTROL_BYTES).await {
             Ok(Some(f)) => f,
             Ok(None) => break Ok(()),
-            Err(FrameError::Malformed) => {
-                let _ = tx.send((0, error(ControlErrorCode::Malformed), None)).await;
-                continue;
-            }
             Err(e) => break Err(anyhow::anyhow!("control channel: {e}")),
         };
         // Owned at once, so a frame refused below closes its descriptor.
@@ -102,7 +162,7 @@ pub(crate) async fn run(b: Arc<Broker>, sock: Sock) -> anyhow::Result<()> {
                 continue;
             }
         };
-        dispatch(&b, &tx, &decisions, &in_flight, msg, fd).await;
+        dispatch(&b, &tx, &decisions, &in_flight, &mut refresh_parts, msg, fd).await;
     };
     crate::job::cancel_all(&b);
     drop(tx);
@@ -119,6 +179,7 @@ async fn dispatch(
     tx: &mpsc::Sender<Reply>,
     decisions: &Decisions,
     in_flight: &InFlight,
+    refresh_parts: &mut RefreshParts,
     msg: ControlMessage<ControlRequest>,
     fd: Option<OwnedFd>,
 ) {
@@ -271,8 +332,26 @@ async fn dispatch(
         ControlRequest::RefreshPrefixes {
             prefixes,
             own_addresses,
+            part,
+            more,
         } => {
-            let r = refresh(b, &prefixes, own_addresses);
+            let r = match refresh_parts.take(part, more, prefixes, own_addresses) {
+                RefreshPart::Held(count) => ControlResponse::PrefixesRefreshed { count },
+                RefreshPart::Whole(prefixes, own) => refresh(b, &prefixes, own),
+                RefreshPart::Refused => {
+                    tracing::warn!(
+                        part,
+                        "a prefix refresh out of sequence or too long; nothing changes"
+                    );
+                    error(ControlErrorCode::Malformed)
+                }
+            };
+            let _ = tx.send((id, r, None)).await;
+        }
+        ControlRequest::Version => {
+            let r = ControlResponse::Version {
+                control_version: zkminer_witness::ipc::CONTROL_VERSION,
+            };
             let _ = tx.send((id, r, None)).await;
         }
     }
@@ -300,17 +379,18 @@ fn refresh(
             Err(_) => return error(ControlErrorCode::Malformed),
         }
     }
+    // The union with the startup facts, each entry once (by set: the lists may be thousands long,
+    // and this runs on the control channel's own task).
     let mut own = own;
-    for ip in &b.startup.own_addresses {
-        if !own.contains(ip) {
-            own.push(*ip);
-        }
-    }
-    for p in &b.startup.connected {
-        if !parsed.contains(p) {
-            parsed.push(*p);
-        }
-    }
+    let mut seen: HashSet<std::net::IpAddr> = own.iter().copied().collect();
+    own.extend(
+        b.startup
+            .own_addresses
+            .iter()
+            .filter(|ip| seen.insert(**ip)),
+    );
+    let mut seen: HashSet<Prefix> = parsed.iter().copied().collect();
+    parsed.extend(b.startup.connected.iter().filter(|p| seen.insert(**p)));
     // No site prefix is derived here: the miner's refused prefixes already carry its IPv6 sites
     // (netguard derives one only around an interface address, or a public address both reflectors
     // agree on), and the startup prefixes carry the broker's own. Deriving one around every own
@@ -348,4 +428,105 @@ fn charge_hook(
             proceed
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::*;
+
+    fn prefixes(n: usize, seed: u8) -> Vec<IpPrefix> {
+        (0..n)
+            .map(|i| IpPrefix {
+                addr: IpAddr::from([seed, (i >> 8) as u8, i as u8, 0]),
+                len: 24,
+            })
+            .collect()
+    }
+
+    /// A refresh in parts is one list, applied when its last part is in and not before.
+    #[test]
+    fn refresh_parts_make_one_list() {
+        let own: Vec<IpAddr> = vec![IpAddr::from([192, 0, 2, 1])];
+        let mut parts = RefreshParts::default();
+        // One frame: applied as it is, nothing held.
+        assert_eq!(
+            parts.take(0, false, prefixes(3, 1), own.clone()),
+            RefreshPart::Whole(prefixes(3, 1), own.clone())
+        );
+        assert_eq!(
+            parts.take(0, true, prefixes(1_000, 1), vec![]),
+            RefreshPart::Held(1_000)
+        );
+        assert_eq!(
+            parts.take(1, true, prefixes(1_000, 2), vec![]),
+            RefreshPart::Held(2_000)
+        );
+        let mut all = prefixes(1_000, 1);
+        all.extend(prefixes(1_000, 2));
+        all.extend(prefixes(7, 3));
+        assert_eq!(
+            parts.take(2, false, prefixes(7, 3), own.clone()),
+            RefreshPart::Whole(all, own)
+        );
+        assert_eq!(
+            (parts.next, parts.prefixes.len()),
+            (0, 0),
+            "nothing is held after the last part"
+        );
+    }
+
+    /// A part that is not the next one is refused and drops what was held (the miner starts over
+    /// with part 0); part 0 always starts over; a list past the limit is refused.
+    #[test]
+    fn refresh_parts_out_of_sequence_or_too_long_are_refused() {
+        let mut parts = RefreshParts::default();
+        // A later part with nothing held.
+        assert_eq!(
+            parts.take(1, false, prefixes(1, 1), vec![]),
+            RefreshPart::Refused
+        );
+        // A part skipped: refused, and the list held with it is gone.
+        assert_eq!(
+            parts.take(0, true, prefixes(5, 1), vec![]),
+            RefreshPart::Held(5)
+        );
+        assert_eq!(
+            parts.take(2, false, prefixes(1, 1), vec![]),
+            RefreshPart::Refused
+        );
+        assert_eq!(
+            parts.take(1, false, prefixes(1, 1), vec![]),
+            RefreshPart::Refused
+        );
+        // A sequence cut short is replaced by the next one, not continued.
+        assert_eq!(
+            parts.take(0, true, prefixes(5, 1), vec![]),
+            RefreshPart::Held(5)
+        );
+        assert_eq!(
+            parts.take(0, true, prefixes(2, 2), vec![]),
+            RefreshPart::Held(2)
+        );
+        assert_eq!(
+            parts.take(1, false, prefixes(1, 3), vec![]),
+            RefreshPart::Whole([prefixes(2, 2), prefixes(1, 3)].concat(), vec![])
+        );
+        // The limit, over the parts together and counting the own addresses.
+        let full = MAX_REFRESH_ENTRIES - 1;
+        assert_eq!(
+            parts.take(0, true, prefixes(full, 1), vec![]),
+            RefreshPart::Held(full as u32)
+        );
+        assert_eq!(
+            parts.take(1, false, prefixes(1, 2), vec![IpAddr::from([192, 0, 2, 1])]),
+            RefreshPart::Refused
+        );
+        assert_eq!(parts.prefixes.len(), 0, "and nothing of it is kept");
+        assert_eq!(
+            parts.take(0, false, prefixes(MAX_REFRESH_ENTRIES + 1, 1), vec![]),
+            RefreshPart::Refused
+        );
+    }
 }

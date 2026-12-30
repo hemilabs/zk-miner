@@ -119,6 +119,13 @@ mod test_leak {
 }
 
 fn main() {
+    // Windows, first, before any GPU runtime or library is touched: libraries loaded by name come
+    // from beside this binary or System32 only, never from its current directory or `PATH`
+    // (`zkminer_prover_protocol::trust::restrict_library_search`), as in the miner.
+    #[cfg(windows)]
+    if let Err(e) = zkminer_prover_protocol::trust::restrict_library_search() {
+        eprintln!("zkminer: the library search could not be limited to System32 ({e})");
+    }
     // First, while the process has one thread: no capability on any thread it will ever have, nor
     // on anything it starts (a no-op unless the miner runs as root). The confinement checks this
     // before the first guest and refuses otherwise.
@@ -127,21 +134,25 @@ fn main() {
         eprintln!("zkminer: this worker cannot drop its capabilities ({e}): it runs no guest");
     }
     // Windows: its threads, those running and those to come, closed to every other process of the
-    // user, another worker included (`zkminer_prover_protocol::threads`).
-    // The sandboxed execute of a witness job also re-locks its threads every second, for the
-    // loader's own workers, which never run the hook (`threads::keep_threads_locked`).
+    // user, another worker included (`zkminer_prover_protocol::threads`). Re-locked every second,
+    // for the loader's own workers, which never run the hook (`threads::keep_threads_locked`):
+    // those running before `main`, and those a GPU runtime's `LoadLibrary` starts later.
     #[cfg(windows)]
     let witness_execute = std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(
             zkminer_prover_protocol::WITNESS_EXECUTE_ARG,
         ));
     #[cfg(windows)]
-    if let Err(e) = if witness_execute {
+    if let Err(e) =
         zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1))
-            .and_then(|()| zkminer_prover_protocol::logon::narrow_default_dacl().map(|_| ()))
-    } else {
-        zkminer_prover_protocol::threads::lock_threads()
-    } {
+            .and_then(|()| {
+                if witness_execute {
+                    zkminer_prover_protocol::logon::narrow_default_dacl().map(|_| ())
+                } else {
+                    Ok(())
+                }
+            })
+    {
         eprintln!("zkminer: this worker could not close its threads to other processes ({e})");
         // A sandboxed execute does not run a guest open to other processes (the broker and the
         // builder runner refuse to run likewise): the miner reads it as a sandbox failure.
@@ -200,9 +211,14 @@ fn main() {
 
     // A private temporary directory, named by TMPDIR from here on, while the process has one thread:
     // the confinement lets the worker write there and almost nowhere else (confinement.rs). And the
-    // directory its proofs write their segments to, on disk (segments.rs), which it may write too.
+    // directory its proofs write their segments to, on disk (segments.rs), which it may write too:
+    // not in the one-shot modes that prove nothing, which would otherwise make one and sweep the
+    // directories of dead workers where every worker writes (at Medium integrity, for the Windows
+    // miner's GPU listings and installs, and within their time limits).
     confinement::prepare();
-    segments::prepare();
+    if !proves_nothing() {
+        segments::prepare();
+    }
 
     // Direct benchmark mode runs the operator's own guests and prints a human table to the REAL
     // stdout, so it must come before the fd-1 redirect below. It speaks no IPC.
@@ -416,8 +432,9 @@ fn main() {
         tracing::warn!("{w}");
     }
 
-    // `--install-artifacts`: the Groth16 component only, answered as a `Warmup` is, then exit. For the
-    // Windows miner, at its own integrity, before a Low-integrity worker's warm-up. No GPU, no guest.
+    // `--install-artifacts`: the Groth16 component only, answered as a `Warmup` is, then exit. Run by
+    // the miner, at its own integrity, before a GPU worker's warm-up proof (so the card is not held
+    // through the download) and a Low-integrity worker's warm-up. No GPU, no guest.
     if std::env::args().any(|a| a == zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG) {
         std::process::exit(install_artifacts(ipc_stdout));
     }
@@ -463,6 +480,17 @@ fn main() {
     }
 }
 
+/// Whether this run is one of the one-shot modes that prove nothing: the GPU listings for the host's
+/// discovery, a guest's export, the Groth16 component's install.
+fn proves_nothing() -> bool {
+    std::env::args().skip(1).any(|a| {
+        matches!(
+            a.as_str(),
+            "--list-hip-devices" | "--list-ze-devices" | "--export-guest"
+        ) || a == zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG
+    })
+}
+
 /// `--install-artifacts` (`zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG`): what a `Warmup`
 /// installs in the user's profile, its progress and outcome written to `out` as a `Warmup`'s are.
 /// The exit status: 0 once installed.
@@ -498,7 +526,7 @@ fn install_artifacts(mut out: impl io::Write) -> i32 {
 }
 
 /// Workers that run requester guests are confined: the first command that runs a guest or uses the
-/// GPU (`Execute`, `Prove`, `ProgramId`, `Benchmark`, `CalibrateSegmentLimit`, the Intel warm-up's
+/// GPU (`Execute`, `Prove`, `ProgramId`, `Benchmark`, `CalibrateSegmentLimit`, the GPU warm-ups'
 /// proof) first confines this process, its threads and everything it starts, for the rest of its
 /// life (`confinement`: no sockets, Landlock, no reaching other processes). That setup (`Warmup`:
 /// the Groth16 component's download) runs before, as the miner warms a backend before it claims its
@@ -547,20 +575,52 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 tracing::info!("Host closed stdin, shutting down");
                 break;
             }
-            Err(e) => {
-                tracing::error!("Failed to read command: {e}");
-                break;
-            }
+            // Not a shutdown: the exit code says so (0 is what a worker asked to stop returns).
+            Err(e) => anyhow::bail!("cannot read the miner's command: {e}"),
         };
 
         match cmd {
             WorkerCommand::Hello { protocol_version } => {
                 tracing::info!("Hello from host (protocol v{protocol_version})");
-                let resp = WorkerResponse::HelloAck {
-                    protocol_version: PROTOCOL_VERSION,
-                    backend: BACKEND_RISC0.to_string(),
-                    sdk_version: format!("risc0-zkvm {}", risc0_zkvm::VERSION),
-                    worker_version: WORKER_VERSION.to_string(),
+                // Told where witness proofs' segments go but without a directory of its own there,
+                // it would refuse every witness proof after the claim: it declines (the miner pages
+                // with the reason, and tries a fresh worker later). So it does when it could not
+                // confine itself: it would run no guest (`guest_may_run`), and what refuses it (a
+                // refused default cache, no private temporary directory) lasts for its life, so a
+                // decline (the backend is not offered, held jobs wait) rather than an error on
+                // every guest.
+                let refusal = segments::refusal().or_else(|| {
+                    confinement::refusal().map(|why| {
+                        format!(
+                            "this worker could not confine itself, so it runs no requester's \
+                             guest: {why}"
+                        )
+                    })
+                });
+                let resp = match refusal {
+                    Some(why) => {
+                        tracing::error!("{why}");
+                        WorkerResponse::Error {
+                            request_id: 0,
+                            kind: ErrorKind::Internal,
+                            message: why,
+                        }
+                    }
+                    None => WorkerResponse::HelloAck {
+                        protocol_version: PROTOCOL_VERSION,
+                        backend: BACKEND_RISC0.to_string(),
+                        sdk_version: format!("risc0-zkvm {}", risc0_zkvm::VERSION),
+                        worker_version: WORKER_VERSION.to_string(),
+                    },
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
+            // Which card the miner's pin left this worker (protocol 24), asked right after the
+            // handshake: the miner refuses a worker that does not see its slot's card alone.
+            WorkerCommand::Devices => {
+                let resp = WorkerResponse::Devices {
+                    seen: devices_seen(),
                 };
                 write_message(&mut stdout, &resp)?;
             }
@@ -705,7 +765,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         Some(refusal) => WorkerResponse::Error {
                             request_id,
                             kind: refusal.kind(),
-                            message: format!("{e:#}"),
+                            message: zkminer_prover_protocol::bounded_error_message(format_args!(
+                                "{e:#}"
+                            )),
                         },
                         None => prove_error_response(request_id, e),
                     },
@@ -859,14 +921,18 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         write_message(&mut stdout, &resp)?;
                     }
                     Ok(Err(e)) => {
-                        let msg = format!("{e:#}");
+                        // Bounded as it is formatted: the executor quotes a syscall name the guest
+                        // chose whole, and the message would be several times its size.
+                        let msg =
+                            zkminer_prover_protocol::bounded_error_message(format_args!("{e:#}"));
                         // Execution failure is NOT proof failure: the guest may simply panic
                         // on this input, which is a property of the job, not of this worker.
                         // Report InvalidInput so the dispatcher does not kill and respawn a
-                        // perfectly healthy worker over a bad job.
+                        // perfectly healthy worker over a bad job. Unless the host refused the
+                        // memory guard its thread: then nothing ran, and it is the host's.
                         let resp = WorkerResponse::Error {
                             request_id,
-                            kind: ErrorKind::InvalidInput,
+                            kind: kind_unless_host(&e, ErrorKind::InvalidInput),
                             message: msg,
                         };
                         write_message(&mut stdout, &resp)?;
@@ -928,6 +994,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     with_rss_self_guard(execute_max_rss_bytes(), || {
                         pq::rewrap(&succinct, pow_start, grinder)
                     })
+                    .map_err(anyhow::Error::new)
+                    .and_then(|done| done)
                 }));
                 let resp = match outcome {
                     Ok(Ok(done)) => {
@@ -950,9 +1018,11 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         kind: if e.downcast_ref::<pq::BadSuccinct>().is_some() {
                             ErrorKind::InvalidInput
                         } else {
-                            ErrorKind::ProofFailed
+                            kind_unless_host(&e, ErrorKind::ProofFailed)
                         },
-                        message: format!("{e:#}"),
+                        message: zkminer_prover_protocol::bounded_error_message(format_args!(
+                            "{e:#}"
+                        )),
                     },
                     Err(panic) => prove_panic_response(request_id, panic),
                 };
@@ -1066,20 +1136,29 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     }))
                 });
                 let resp = match outcome {
-                    Ok(Ok(program_id)) => WorkerResponse::ProgramIdResult {
+                    Err(guard) => WorkerResponse::Error {
                         request_id,
-                        program_id,
-                        duration_secs: started.elapsed().as_secs_f64(),
+                        kind: ErrorKind::ResourceExhausted,
+                        message: guard.to_string(),
                     },
-                    Ok(Err(e)) => WorkerResponse::Error {
-                        request_id,
-                        kind: ErrorKind::InvalidInput,
-                        message: format!("{e:#}"),
-                    },
-                    Err(_) => WorkerResponse::Error {
-                        request_id,
-                        kind: ErrorKind::InvalidInput,
-                        message: "deriving the image id panicked on this ELF".to_string(),
+                    Ok(outcome) => match outcome {
+                        Ok(Ok(program_id)) => WorkerResponse::ProgramIdResult {
+                            request_id,
+                            program_id,
+                            duration_secs: started.elapsed().as_secs_f64(),
+                        },
+                        Ok(Err(e)) => WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: zkminer_prover_protocol::bounded_error_message(format_args!(
+                                "{e:#}"
+                            )),
+                        },
+                        Err(_) => WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: "deriving the image id panicked on this ELF".to_string(),
+                        },
                     },
                 };
                 write_message(&mut stdout, &resp)?;
@@ -1181,9 +1260,32 @@ fn prove_panic_response(request_id: u64, panic: Box<dyn std::any::Any + Send>) -
     }
 }
 
+/// The PCI address of each GPU this worker's runtime shows it, with the miner's pin applied
+/// (`WorkerCommand::Devices`): the CUDA driver under `CUDA_VISIBLE_DEVICES`, HIP under
+/// `HIP_VISIBLE_DEVICES` (on Windows the runtime this build links), Level Zero under
+/// `ZE_AFFINITY_MASK`. None for the CPU build; no answer for an Apple GPU, which is not on PCI.
+#[allow(unreachable_code)]
+fn devices_seen() -> Result<Vec<String>, String> {
+    #[cfg(feature = "cuda")]
+    return zkminer_prover_protocol::gpu_devices::cuda::pci_bus_ids();
+    #[cfg(all(not(feature = "cuda"), feature = "rocm", windows))]
+    return hip::pci_bus_ids();
+    #[cfg(all(not(feature = "cuda"), feature = "rocm", not(windows)))]
+    return zkminer_prover_protocol::gpu_devices::hip::pci_bus_ids();
+    #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "intel"))]
+    return zkminer_prover_protocol::gpu_devices::ze::pci_bus_ids();
+    #[cfg(all(
+        not(any(feature = "cuda", feature = "rocm", feature = "intel")),
+        feature = "metal"
+    ))]
+    return Err("an Apple GPU is not on PCI".to_string());
+    Ok(Vec::new())
+}
+
 /// The answer to a Prove that failed with an error (inline and witness proofs alike).
 fn prove_error_response(request_id: u64, e: anyhow::Error) -> WorkerResponse {
-    let msg = format!("{e:#}");
+    // Bounded as it is formatted (`cut_error_message`): a guest's text can be in the chain.
+    let (msg, cut) = zkminer_prover_protocol::cut_error_message(format_args!("{e:#}"));
     // A full segment filesystem (or quota) is this host's, not the job's: known by the error's type
     // (an ENOSPC or EDQUOT in its chain, or the room check's refusal), never by its text.
     if segments::storage_exhausted(&e) {
@@ -1203,13 +1305,20 @@ fn prove_error_response(request_id: u64, e: anyhow::Error) -> WorkerResponse {
     // worker: classify InvalidInput and never let its text reach is_gpu_oom.
     // (Session-/cycle-limit are too-heavy bad jobs; their text is host-generated.)
     // "Unknown syscall: <name>" quotes a GUEST-chosen string (and has no panic
-    // prefix), so it is matched here, before any classifier reads the text.
-    let kind = if lower.contains("guest panicked")
+    // prefix), so it is matched here, before any classifier reads the text. A message
+    // too long to send whole carries a guest's text, and the cut may have taken the
+    // words that say so: the guest's as well.
+    let kind = if cut
+        || lower.contains("guest panicked")
         || lower.starts_with("unknown syscall")
         || lower.contains(": unknown syscall")
         || lower.contains("session limit")
         || lower.contains("exceeded cycle")
         || lower.contains("non-zero exit code")
+        // `verify_program_id`'s refusals before risc0 reads the ELF (`elf_intake`): the bytes'
+        // fault, and every card would refuse them alike.
+        || msg.starts_with("invalid ELF: ")
+        || msg.starts_with("invalid program binary: ")
     {
         ErrorKind::InvalidInput
     } else if msg.contains("does not match job programId") {
@@ -1240,7 +1349,7 @@ fn prove_error_response(request_id: u64, e: anyhow::Error) -> WorkerResponse {
 fn detect_gpu() -> (bool, Option<String>) {
     #[cfg(feature = "cuda")]
     {
-        if let Ok(output) = std::process::Command::new("nvidia-smi")
+        if let Ok(output) = zkminer_prover_protocol::trust::nvidia_smi()
             .args(["--query-gpu=name", "--format=csv,noheader,nounits"])
             .output()
         {
@@ -1302,7 +1411,11 @@ fn detect_gpu() -> (bool, Option<String>) {
         }
         // The host pins this worker to one card through ZE_AFFINITY_MASK, which sysfs does not see;
         // name the card only when the box has exactly one Intel GPU, so the name is never another
-        // card's. The host names its slots from its own discovery either way.
+        // card's. The host names its slots from its own discovery either way. Not built for
+        // Windows (returned above): there a path rooted at `/` is relative to the current drive.
+        #[cfg(windows)]
+        let names: Vec<String> = Vec::new();
+        #[cfg(not(windows))]
         let names: Vec<String> = std::fs::read_dir("/sys/class/drm")
             .into_iter()
             .flatten()
@@ -1449,7 +1562,14 @@ fn program_id_check_disabled() -> bool {
 /// when the host did not supply a programId (benchmark/calibration/mock) or the check is disabled.
 /// Catches a submitter who registers programId X but serves an ELF for a different program,
 /// *before* a full Groth16 proof (or a sizing execute) is spent on a proof the chain will reject.
+/// Before risc0 decodes anything, the ELF is held to `elf_intake::risc0_refusal`: risc0 maps every
+/// word of every loadable segment, so segments that overlap multiply that work (256 of them over one
+/// range, 256 times) for an image, and an image id, no larger. The miner refuses such an ELF before
+/// it sends it; this is the worker's own check, on every path that decodes a job's ELF.
 fn verify_program_id(elf: &[u8], program_id: Option<[u8; 32]>) -> anyhow::Result<[u8; 32]> {
+    if let Some(why) = zkminer_prover_protocol::elf_intake::risc0_refusal(elf) {
+        anyhow::bail!("{why}");
+    }
     let image_id =
         risc0_zkvm::compute_image_id(elf).context("compute_image_id for programId binding")?;
     let image_bytes: [u8; 32] = image_id
@@ -1634,12 +1754,46 @@ fn self_execute_bytes(start: Option<u64>) -> Option<u64> {
     }
 }
 
+/// The memory guard's thread could not be started (`with_rss_self_guard`): the host refused a
+/// thread, as Windows does at its commit limit while small allocations still succeed. Nothing of
+/// the request ran, and it says nothing of the program: answered as the host's
+/// (`ErrorKind::ResourceExhausted`), never as a malformed or hostile ELF.
+#[derive(Debug)]
+struct GuardUnavailable(std::io::Error);
+
+impl std::fmt::Display for GuardUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this host refused the worker a thread for its memory guard ({}): out of commit or \
+             threads, not the program's fault",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for GuardUnavailable {}
+
+/// The answer's kind for a failed request `e`: the host's when its memory guard could not start
+/// (`GuardUnavailable`), else `otherwise`.
+fn kind_unless_host(e: &anyhow::Error, otherwise: ErrorKind) -> ErrorKind {
+    if e.downcast_ref::<GuardUnavailable>().is_some() {
+        ErrorKind::ResourceExhausted
+    } else {
+        otherwise
+    }
+}
+
 /// Run `f` while a background thread watches this process's resident set; if it crosses
 /// `limit_bytes`, abort the worker to contain the in-process execute balloon (finding H4). Returns
-/// `f`'s result on the normal path. `limit_bytes == None` → no guard.
-fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T {
+/// `f`'s result on the normal path. `limit_bytes == None` → no guard. A guard thread the host
+/// refuses is `GuardUnavailable`, and `f` does not run: unguarded, it could take the host down.
+fn with_rss_self_guard<T>(
+    limit_bytes: Option<u64>,
+    f: impl FnOnce() -> T,
+) -> Result<T, GuardUnavailable> {
     let Some(limit) = limit_bytes else {
-        return f();
+        return Ok(f());
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -1651,7 +1805,12 @@ fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T 
     let start = None;
     let handle = {
         let stop = stop.clone();
-        std::thread::spawn(move || {
+        let spawned = if guard_spawn_refused_for_test() {
+            Err(std::io::Error::other("refused for a test"))
+        } else {
+            std::thread::Builder::new()
+                .name("rss-guard".into())
+                .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 if let Some(rss) = self_execute_bytes(start) {
                     if rss > limit {
@@ -1668,7 +1827,9 @@ fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T 
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-        })
+                })
+        };
+        spawned.map_err(GuardUnavailable)?
     };
     // Stop + join via Drop so a PANIC out of `f` (the executor is `catch_unwind`-wrapped at the call
     // site) still tears the guard thread down, rather than leaking one looping thread per panicking
@@ -1694,7 +1855,24 @@ fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T 
     if let Some(h) = guard.handle.take() {
         let _ = h.join();
     }
-    out
+    Ok(out)
+}
+
+/// Tests: make the next guard threads on this thread fail to start (`with_rss_self_guard`).
+#[cfg(test)]
+thread_local! {
+    static REFUSE_GUARD_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn guard_spawn_refused_for_test() -> bool {
+    #[cfg(test)]
+    {
+        REFUSE_GUARD_SPAWN.with(|r| r.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// The seed for the guest's `sys_rand` on one (program, input): the public rule
@@ -1972,7 +2150,7 @@ fn run_execute(
     // the execute's own guard below would start; nothing else bounds it on Windows or macOS.
     let image_id = with_rss_self_guard(execute_max_rss_bytes(), || {
         verify_program_id(elf, program_id)
-    })?;
+    })??;
     let started = Instant::now();
 
     let mut env_builder = job_env_builder(input_data, sys_rand_seed(&image_id, input_data));
@@ -1994,8 +2172,14 @@ fn run_execute(
     let session = with_rss_self_guard(execute_max_rss_bytes(), || {
         // The in-process executor, never one chosen by RISC0_EXECUTOR (an external r0vm).
         risc0_zkvm::local_executor().execute(env, elf)
-    })
-    .map_err(|e| anyhow::anyhow!("execute: {e}"))?;
+    })?
+    // Bounded (`bounded_error_message`): the executor quotes a syscall name the guest chose whole.
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "execute: {}",
+            zkminer_prover_protocol::bounded_error_message(&e)
+        )
+    })?;
     let host_entropy_reads = sys_rand_draws::host_entropy_reads(sys_rand_draws::take());
 
     // A guest that does not halt with exit code 0 can NEVER produce a receipt that
@@ -2433,7 +2617,17 @@ fn prove_reporting_segments(
         segments: None,
     });
     report_stage(zkminer_prover_protocol::ProveStage::Execute, 0, 0);
-    let mut session = risc0_zkvm::ExecutorImpl::from_elf(env, elf)?.run()?;
+    // The guest's memory goes to this worker's segment directory masked (`segments`), never in the
+    // plain files risc0 writes; where there is no directory, to one of its own in the temp
+    // directory, kept until the session is proven.
+    let fallback = match segments::dir() {
+        Some(_) => None,
+        None => Some(segments::TempSegmentDir::new()?),
+    };
+    let dir = segments::dir()
+        .or(fallback.as_ref().map(segments::TempSegmentDir::path))
+        .expect("a segment directory or its fallback");
+    let mut session = segments::execute_masked(env, elf, dir)?;
     let total = u32::try_from(session.segments.len()).unwrap_or(u32::MAX);
     report_stage(zkminer_prover_protocol::ProveStage::Prove, 0, total);
     session.add_hook(SegmentProgress { total });
@@ -3264,7 +3458,11 @@ fn bench_power_state() -> Option<zkminer_prover_protocol::BenchPowerState> {
     {
         Some(metal_start::power_state().to_bench())
     }
-    #[cfg(not(feature = "metal"))]
+    #[cfg(all(not(feature = "metal"), windows))]
+    {
+        zkminer_prover_protocol::types::windows_power_state()
+    }
+    #[cfg(all(not(feature = "metal"), not(windows)))]
     {
         None
     }
@@ -3294,21 +3492,42 @@ fn bench_power_state() -> Option<zkminer_prover_protocol::BenchPowerState> {
 const CALIBRATION_ITERS: u32 = 6_000_000;
 
 /// The one-time setup before a first proof (`WorkerCommand::Warmup`), which the miner runs before it
-/// claims any risc0 job. Every backend: the `risc0-groth16` component every proof's Groth16 wrap
-/// needs, installed if it is missing (`groth16_component`). On Intel, also the kernels: SYCL compiles
-/// those shipped as SPIR-V (the zkp and Groth16 ones) for the device on first use, which took ~8
-/// minutes on an Arc B580, longer than a benchmark's whole budget; the driver caches the result on
-/// disk (`~/.cache/libsycl_cache`, `~/.cache/neo_compiler_cache`), so one small proof through the
-/// full Groth16 pipeline compiles everything once for every later process. It is verified, so a
-/// broken card fails here, not on a job.
-#[cfg(feature = "intel")]
+/// claims any risc0 job. Every GPU backend: the `risc0-groth16` component every proof's Groth16 wrap
+/// needs, installed if it is missing (`groth16_component`), then one small proof through the full
+/// Groth16 pipeline, verified, so that a card or a host that cannot wrap fails here and not on a
+/// claimed job. The wrap is the first step that opens the component's files, through the fork's
+/// own file calls: on Windows those read paths in the process's code page, and a profile path they
+/// cannot read failed every claimed job's wrap after its STARK while the warm-up passed.
+///
+/// The miner sends it to every card's worker (`WorkerPool::warm_up`), having installed the component
+/// first (`--install-artifacts`), so only the proof holds the card. A CUDA or ROCm card whose proof
+/// fails is declined, not given jobs.
+///
+/// On Intel the proof also compiles the kernels: SYCL compiles those shipped as SPIR-V (the zkp and
+/// Groth16 ones) for the device on first use, which took ~8 minutes on an Arc B580, longer than a
+/// benchmark's whole budget; the driver caches the result on disk (`~/.cache/libsycl_cache`,
+/// `~/.cache/neo_compiler_cache`), so the one proof compiles everything once for every later process.
+#[cfg(any(feature = "intel", feature = "cuda", feature = "rocm"))]
 fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     let component = groth16_component::ensure_installed(report)?;
+    // Where Windows did not honour the manifest's UTF-8 (before Windows 10 version 1903), a path
+    // outside ASCII is known to fail every wrap: say which, rather than prove to find out.
+    #[cfg(windows)]
+    if let Some(refusal) = narrow_path_refusal(
+        zkminer_prover_protocol::windows_program::ansi_code_page(),
+        &paths_handed_to_narrow_calls(),
+    ) {
+        anyhow::bail!("{refusal}");
+    }
     // The warm-up proof runs on the GPU and fills the kernel caches a confined worker reads, so it
     // runs confined too (confinement.rs).
     confine().map_err(|e| anyhow::anyhow!("cannot confine this worker: {e}"))?;
     report(
-        "Preparing GPU kernels for this card (a first run can take several minutes)",
+        if cfg!(feature = "intel") {
+            "Preparing GPU kernels for this card (a first run can take several minutes)"
+        } else {
+            "Checking this card's Groth16 proof (one small proof)"
+        },
         None,
         None,
     );
@@ -3321,14 +3540,67 @@ fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     let env = env.build()?;
     let proved = groth16_wrap::prove(&local_prover(), env, FIBONACCI_ELF);
     release_groth16_cache_if_tight();
-    proved?
+    proved
+        .context("the warm-up's Groth16 proof failed, so this worker claims no risc0 job")?
         .receipt
         .verify(FIBONACCI_ID)
         .context("the warm-up proof does not verify")?;
     Ok(format!(
-        "{component}; compiled and cached the Intel GPU kernels with a verified Groth16 proof in \
-         {:.0} s",
+        "{component}; {} with a verified Groth16 proof in {:.0} s",
+        if cfg!(feature = "intel") {
+            "compiled and cached the Intel GPU kernels"
+        } else {
+            "checked this card's Groth16 wrap"
+        },
         start.elapsed().as_secs_f64()
+    ))
+}
+
+/// Windows: the paths this worker hands to the fork's narrow ("A") file calls, which read them in
+/// the process's code page: the Groth16 component, whose files the CUDA, ROCm and Intel provers open
+/// with `CreateFileA` and `fopen`; the temporary directory, where they write the proof; on Intel,
+/// this worker's own directory, where its kernels find their sibling libraries
+/// (`GetModuleFileNameA`).
+#[cfg(all(windows, any(feature = "intel", feature = "cuda", feature = "rocm")))]
+fn paths_handed_to_narrow_calls() -> Vec<(&'static str, std::path::PathBuf)> {
+    let mut paths = Vec::new();
+    if let Some(dir) = groth16_component::dir() {
+        paths.push(("the risc0-groth16 component", dir));
+    }
+    paths.push(("the temporary directory", std::env::temp_dir()));
+    if cfg!(feature = "intel") {
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        {
+            paths.push(("this worker's directory", dir));
+        }
+    }
+    paths
+}
+
+/// Why the Groth16 wrap cannot work in a process whose ANSI code page is `code_page`: the first of
+/// `paths` (what it is, and where) with a letter outside ASCII, unless the code page is UTF-8. Rust
+/// hands the fork every path as UTF-8 bytes, which a narrow call under another code page reads as
+/// another path: no profile with an accented or non-Latin letter works then.
+#[cfg_attr(
+    not(all(windows, any(feature = "intel", feature = "cuda", feature = "rocm"))),
+    allow(dead_code)
+)]
+fn narrow_path_refusal(code_page: u32, paths: &[(&str, std::path::PathBuf)]) -> Option<String> {
+    if code_page == zkminer_prover_protocol::windows_program::UTF8_CODE_PAGE {
+        return None;
+    }
+    let (what, path) = paths
+        .iter()
+        .find(|(_, path)| !path.as_os_str().as_encoded_bytes().is_ascii())?;
+    Some(format!(
+        "{what} ({}) has letters outside ASCII, and Windows runs this worker with code page \
+         {code_page}, not UTF-8 (Windows 10 version 1903 and later honour the worker's request for \
+         UTF-8): the RISC Zero Groth16 prover opens its files through calls that read the path in \
+         that code page, so every wrap would fail. Update Windows, or run the miner under an \
+         account whose profile path is ASCII",
+        path.display()
     ))
 }
 
@@ -3384,7 +3656,16 @@ fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     Ok(summary)
 }
 
-#[cfg(not(any(feature = "intel", feature = "metal")))]
+/// The CPU build's setup: the component only. It is never a slot the miner claims Groth16 jobs for
+/// (it sizes jobs, runs the Keccak STARK stage and witness executes), and its wrap goes through
+/// Docker (`groth16_wrap`), which a Low-integrity Windows worker cannot reach: a warm-up proof would
+/// only fail.
+#[cfg(not(any(
+    feature = "intel",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "metal"
+)))]
 fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     groth16_component::ensure_installed(report)
 }
@@ -3446,6 +3727,52 @@ fn run_po2_calibration(request_id: u64, po2: u8) -> Result<WorkerResponse> {
 fn serial_guest_execution() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod narrow_path_tests {
+    use std::path::PathBuf;
+
+    /// Under a legacy code page the first path outside ASCII is named, with the code page; under
+    /// UTF-8, or with every path ASCII, nothing is refused.
+    #[test]
+    fn a_path_outside_ascii_is_refused_only_without_utf8() {
+        let paths = [
+            (
+                "the temporary directory",
+                PathBuf::from(r"C:\Users\miner\tmp"),
+            ),
+            (
+                "the risc0-groth16 component",
+                PathBuf::from(r"C:\Users\José\.risc0\extensions\v0.3.0-risc0-groth16"),
+            ),
+            (
+                "this worker's directory",
+                PathBuf::from(r"C:\Users\Женя\provers"),
+            ),
+        ];
+        let refusal = super::narrow_path_refusal(1252, &paths).expect("refused");
+        assert!(
+            refusal.contains("the risc0-groth16 component")
+                && refusal.contains("José")
+                && refusal.contains("1252")
+                && !refusal.contains("Женя"),
+            "{refusal}"
+        );
+        assert_eq!(super::narrow_path_refusal(65001, &paths), None);
+        assert_eq!(super::narrow_path_refusal(1252, &paths[..1]), None);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_manifest_tests {
+    /// This test program, linked by the crate's build script as the workers are, embeds the manifest
+    /// and runs with UTF-8 as its code page, so the Groth16 provers' narrow file calls take the
+    /// UTF-8 paths Rust hands them.
+    #[test]
+    fn this_worker_embeds_the_windows_manifest() {
+        zkminer_prover_protocol::windows_program::this_program_runs_as_built().unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -3525,6 +3852,104 @@ mod program_id_tests {
         // No programId supplied (benchmark/calibration/mock): nothing to match, but the image id is
         // still computed (it keys the `sys_rand` seed), so bytes that are no ELF are refused.
         assert!(verify_program_id(&[0u8; 8], None).is_err());
+    }
+
+    /// A little-endian RV32 ELF header with one `PT_LOAD` program header per `(p_vaddr, p_memsz)`,
+    /// no file bytes behind any of them.
+    fn elf32(segments: &[(u32, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8; 52];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        (b[4], b[5], b[6]) = (1, 1, 1); // ELFCLASS32, little-endian, version 1
+        b[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        b[0x12..0x14].copy_from_slice(&0xF3u16.to_le_bytes()); // EM_RISCV
+        b[0x1C..0x20].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        b[0x2A..0x2C].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        b[0x2C..0x2E].copy_from_slice(&(segments.len() as u16).to_le_bytes()); // e_phnum
+        for &(vaddr, memsz) in segments {
+            let mut p = [0u8; 32];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            p[8..12].copy_from_slice(&vaddr.to_le_bytes());
+            p[20..24].copy_from_slice(&memsz.to_le_bytes());
+            p[24..28].copy_from_slice(&6u32.to_le_bytes()); // R|W
+            b.extend_from_slice(&p);
+        }
+        b
+    }
+
+    /// `user` and `kernel` as a risc0 program binary (`R0BF`, format version 1).
+    fn program_binary(user: &[u8], kernel: &[u8]) -> Vec<u8> {
+        let header = [1u8, 0, 0, 0, 2, 0, 0, 0, 0, 1];
+        let mut b = b"R0BF".to_vec();
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        b.extend_from_slice(&header);
+        b.extend_from_slice(&(user.len() as u32).to_le_bytes());
+        b.extend_from_slice(user);
+        b.extend_from_slice(kernel);
+        b
+    }
+
+    /// A program binary whose user ELF maps one 64 MiB range 256 times (risc0 maps each segment
+    /// word by word: 256 times one segment's work, for the same image and image id) is refused
+    /// before risc0 reads it, as the job's fault on a proof too, and so is one whose kernel ELF
+    /// does. Every guest this worker embeds passes, though its user and kernel ELF each map a
+    /// segment at the same address: each ELF is decoded on its own.
+    #[test]
+    fn overlapping_segments_are_refused_before_risc0_reads_the_elf() {
+        let user = elf32(&[(0x20_0000, 64 << 20); 256]);
+        let kernel = elf32(&[(0xC000_0000, 0x1000)]);
+        let e = verify_program_id(&program_binary(&user, &kernel), None).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(
+            msg.starts_with("invalid ELF: two of its user ELF's loadable segments overlap"),
+            "{msg}"
+        );
+        assert!(matches!(
+            prove_error_response(1, e),
+            WorkerResponse::Error {
+                kind: ErrorKind::InvalidInput,
+                ..
+            }
+        ));
+        let e = verify_program_id(&program_binary(&kernel, &user), None).unwrap_err();
+        assert!(format!("{e:#}").contains("its kernel ELF's"), "{e:#}");
+        let e = verify_program_id(b"R0BF", None).unwrap_err();
+        assert!(matches!(
+            prove_error_response(1, e),
+            WorkerResponse::Error {
+                kind: ErrorKind::InvalidInput,
+                ..
+            }
+        ));
+        for (name, elf) in [
+            ("fibonacci", FIBONACCI_ELF),
+            ("sha256-chain", SHA256_CHAIN_ELF),
+            ("ecdsa-verify", ECDSA_VERIFY_ELF),
+            ("bigint-mul", BIGINT_MUL_ELF),
+            ("memory-merkle", MEMORY_MERKLE_ELF),
+            ("chacha-mix", CHACHA_MIX_ELF),
+            ("zkop-mix", ZKOP_MIX_ELF),
+            ("rv32im-torture", RV32IM_TORTURE_ELF),
+            ("edge-case-arith", EDGE_CASE_ARITH_ELF),
+            ("memory-stress", MEMORY_STRESS_ELF),
+            ("precompile-interleave", PRECOMPILE_INTERLEAVE_ELF),
+            ("segment-boundary", SEGMENT_BOUNDARY_ELF),
+            ("babybear-stress", BABYBEAR_STRESS_ELF),
+            ("minimal-proof", MINIMAL_PROOF_ELF),
+            ("sys-rand-echo", SYS_RAND_ECHO_ELF),
+            ("segment-size-steer", SEGMENT_SIZE_STEER_ELF),
+        ] {
+            if elf.is_empty() {
+                eprintln!("skipping {name}: its ELF is stubbed (RISC0_SKIP_BUILD)");
+                continue;
+            }
+            assert_eq!(
+                zkminer_prover_protocol::elf_intake::risc0_refusal(elf),
+                None,
+                "{name}"
+            );
+            verify_program_id(elf, None).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        }
     }
 
     /// W7-M11: a Metal worker reports the power state each benchmark entry was measured under
@@ -4468,6 +4893,54 @@ mod storage_tests {
             WorkerResponse::Error { kind, message, .. } => (kind, message),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A memory guard whose thread the host refuses runs nothing and is the host's failure, not
+    /// the program's (`GuardUnavailable`): an execute so refused answers `ResourceExhausted`.
+    #[test]
+    fn a_refused_guard_thread_is_the_hosts_not_the_programs() {
+        super::REFUSE_GUARD_SPAWN.with(|r| r.set(true));
+        let ran = std::cell::Cell::new(false);
+        let out = super::with_rss_self_guard(Some(1 << 40), || ran.set(true));
+        super::REFUSE_GUARD_SPAWN.with(|r| r.set(false));
+        let refused = anyhow::Error::new(out.expect_err("refused"));
+        assert!(!ran.get(), "an unguarded execute ran");
+        assert!(matches!(
+            super::kind_unless_host(&refused, ErrorKind::InvalidInput),
+            ErrorKind::ResourceExhausted
+        ));
+        assert!(matches!(
+            super::kind_unless_host(&anyhow::anyhow!("guest panicked"), ErrorKind::InvalidInput),
+            ErrorKind::InvalidInput
+        ));
+        // Guarded, it runs.
+        assert_eq!(super::with_rss_self_guard(Some(1 << 40), || 7).unwrap(), 7);
+    }
+
+    /// A failed proof's message is sent at most `MAX_ERROR_MESSAGE_BYTES` long, its start and end
+    /// kept, however long the error (a guest's text in its chain) was: the kind is unchanged.
+    #[test]
+    fn a_long_error_is_sent_bounded() {
+        let name = "\u{7f}".repeat(4 << 20);
+        let e = anyhow::anyhow!("Unknown syscall: {name:?}").context("execute");
+        let (got, message) = kind(e);
+        assert!(matches!(got, ErrorKind::InvalidInput), "{got:?}");
+        assert!(
+            message.len() <= zkminer_prover_protocol::MAX_ERROR_MESSAGE_BYTES,
+            "{}",
+            message.len()
+        );
+        assert!(
+            message.starts_with("execute: Unknown syscall: "),
+            "{message}"
+        );
+        // A long text whose guest marker the cut takes, and whose end reads like a card out of
+        // memory, is still the guest's: the cut itself says so.
+        let padding = "x".repeat(1 << 20);
+        let e = anyhow::anyhow!("CUDA_ERROR_OUT_OF_MEMORY: out of memory")
+            .context(format!("Guest panicked: {padding}"))
+            .context(padding.clone());
+        assert!(matches!(kind(e).0, ErrorKind::InvalidInput));
     }
 
     /// A proof that failed because the segment filesystem (or this user's quota) is full is this

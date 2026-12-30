@@ -1638,6 +1638,10 @@ pub async fn run(config_path: Option<&Path>, opts: SimulateOptions) -> Result<()
     );
     anyhow::ensure!(opts.max_cycles > 0, "--max-cycles must be at least 1");
     let config = ZkMinerConfig::load(config_path)?;
+    // No key is read (the client signs with a throwaway one), so none must reach a worker either,
+    // whatever the variable is named, and none is kept.
+    super::run::take_key_env(&config);
+    zkminer_config::wallet::forget_taken_key();
     // SP1 on Metal's kill switch from the config (SP1 Metal port KS1), before any worker is found.
     zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
     config.validate_for_chain()?;
@@ -1655,10 +1659,6 @@ pub async fn run(config_path: Option<&Path>, opts: SimulateOptions) -> Result<()
     {
         zkminer_prover::windows_sandbox::page_account_risk();
         zkminer_prover::windows_account::log_startup_strip();
-    }
-    // No key is read (the client signs with a throwaway one), so none must reach a worker either.
-    if config.wallet.key_source == "env" {
-        zkminer_config::wallet::scrub_env_var(&config.wallet.key_env_var);
     }
     let root = cache_root(&opts.cache_dir)?;
     // An ELF cache of its own, like watch-only's: pruning the shared one could cost a miner on this
@@ -2789,7 +2789,8 @@ mod tests {
             "at (https://host:8545/…) down"
         );
         assert_eq!(redact_urls("https://host#SECRET"), "https://host/…");
-        // A password with an unencoded `/`, `?` or `#`: nothing of the userinfo is shown.
+        // A password with an unencoded `/`, `?` or `#`: nothing of the userinfo is shown, nor a
+        // host (which of the two parts is the host is ambiguous: see redact_urls).
         for url in [
             "https://alice:pa/ss@rpc.example/v1",
             "https://alice:pa?ss@rpc.example",
@@ -2798,7 +2799,7 @@ mod tests {
             let out = redact_urls(&format!("at {url} down"));
             assert!(!out.contains("alice") && !out.contains("pa"), "{out}");
             assert!(
-                out.starts_with("at https://rpc.example") && out.ends_with("/… down"),
+                out.starts_with("at https://…") && out.ends_with("/… down"),
                 "{out}"
             );
         }

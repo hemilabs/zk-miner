@@ -12,7 +12,14 @@
 //! run it on the blocking pool (bounded by [`crate::MAX_BLOCKING_THREADS`]), never on a runtime
 //! worker.
 //!
-//! **Windows.** No `O_TMPFILE`: a spool file is created in `spool_dir` under a random name with
+//! **The broker's own directory.** Spool files are made in [`work_dir`], a directory of the
+//! broker's own inside the configured `spool_dir`, and that directory alone is what the sandbox
+//! grants the broker: on Linux the broker makes it (mode 0700) and checks it through a descriptor
+//! before its sandbox ([`open_work_dir`]); on Windows the miner makes it anew with an ACL of its
+//! account alone and grants it to the broker's AppContainer. What else `spool_dir` holds, or
+//! leads to, is out of the broker's reach.
+//!
+//! **Windows.** No `O_TMPFILE`: a spool file is created in that directory under a random name with
 //! `FILE_FLAG_DELETE_ON_CLOSE`, `FILE_ATTRIBUTE_TEMPORARY` (kept in memory where it fits) and share
 //! mode 0 (nobody else can open it while it exists), and vanishes when its last handle closes; reads
 //! and writes are positioned (`seek_read`/`seek_write`), like `pread`/`pwrite`.
@@ -26,6 +33,75 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// The name of the broker's own directory inside `spool_dir`.
+pub const WORK_DIR_NAME: &str = "zkminer-witness-broker";
+
+/// The broker's own directory inside `spool_dir`: where it spools, and all it is granted.
+pub fn work_dir(spool_dir: &Path) -> PathBuf {
+    spool_dir.join(WORK_DIR_NAME)
+}
+
+/// What keeps a directory from being the broker's own, by what a descriptor on it says: it must
+/// be a directory, this user's, and closed to everyone else (mode 0700 or less).
+pub fn work_dir_problem(is_dir: bool, owner: u32, me: u32, mode: u32) -> Option<String> {
+    if !is_dir {
+        return Some("it is not a directory".into());
+    }
+    if owner != me {
+        return Some(format!(
+            "it belongs to another user (uid {owner}, not {me}): remove it, the broker makes its own"
+        ));
+    }
+    if mode & 0o077 != 0 {
+        return Some(format!(
+            "other users can reach it (mode {:04o}): chmod 700",
+            mode & 0o7777
+        ));
+    }
+    None
+}
+
+/// Linux: makes `spool_dir` if it is missing and the broker's own directory inside it (mode 0700),
+/// and opens that directory without following a link. An existing one must be this user's; one
+/// that others can reach is closed to them first. Returns its path and the descriptor the checks
+/// were made on: the caller grants the sandbox that very directory (through
+/// `/proc/self/fd/<n>`), so nobody who can write `spool_dir` can have another directory granted
+/// by swapping the name between the check and the grant.
+#[cfg(unix)]
+pub fn open_work_dir(spool_dir: &Path) -> io::Result<(PathBuf, File)> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .create(spool_dir)?;
+    let work = work_dir(spool_dir);
+    match std::fs::DirBuilder::new().mode(0o700).create(&work) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", work.display()));
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&work)
+        .map_err(named)?;
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let meta = dir.metadata().map_err(named)?;
+    if meta.uid() == me && meta.mode() & 0o077 != 0 {
+        dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(named)?;
+    }
+    let meta = dir.metadata().map_err(named)?;
+    if let Some(why) = work_dir_problem(meta.is_dir(), meta.uid(), me, meta.mode()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: {why}", work.display()),
+        ));
+    }
+    Ok((work, dir))
+}
 
 #[derive(Debug)]
 pub struct Spool {
@@ -323,6 +399,60 @@ mod tests {
         assert_eq!(spool.used(), 0);
         // Anonymous: nothing is left in the directory.
         assert_eq!(std::fs::read_dir(dir.path().join("s")).unwrap().count(), 0);
+    }
+
+    /// The broker's own directory is inside `spool_dir`, and must be a directory of this user's
+    /// that nobody else can reach.
+    #[test]
+    fn the_work_directory_is_the_brokers_alone() {
+        assert_eq!(
+            work_dir(Path::new("/var/lib/zkminer-broker/spool")),
+            Path::new("/var/lib/zkminer-broker/spool").join("zkminer-witness-broker")
+        );
+        assert_eq!(work_dir_problem(true, 1000, 1000, 0o40700), None);
+        assert_eq!(work_dir_problem(true, 1000, 1000, 0o40500), None);
+        for (is_dir, owner, mode, why) in [
+            (false, 1000, 0o100600, "not a directory"),
+            (true, 0, 0o40700, "another user"),
+            (true, 1001, 0o40700, "another user"),
+            (true, 1000, 0o40750, "mode 0750"),
+            (true, 1000, 0o40701, "mode 0701"),
+            (true, 1000, 0o41777, "mode 1777"),
+        ] {
+            let p = work_dir_problem(is_dir, owner, 1000, mode).expect("refused");
+            assert!(p.contains(why), "{p}");
+        }
+    }
+
+    /// Linux: made 0700 inside `spool_dir`, closed to others when it was not, and never a link
+    /// (a link there could name any directory of the user's, which the sandbox would then grant).
+    #[cfg(unix)]
+    #[test]
+    fn the_work_directory_is_made_private_and_a_link_is_refused() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("deep").join("spool");
+        let (work, fd) = open_work_dir(&spool).unwrap();
+        assert_eq!(work, spool.join(WORK_DIR_NAME));
+        assert_eq!(fd.metadata().unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fd.metadata().unwrap().ino(), work.metadata().unwrap().ino());
+        // Found open to others (made by hand): closed to them.
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_, fd) = open_work_dir(&spool).unwrap();
+        assert_eq!(fd.metadata().unwrap().mode() & 0o7777, 0o700);
+        drop(fd);
+        // A link in its place, to a directory of the user's own: refused, not followed.
+        std::fs::remove_dir(&work).unwrap();
+        let elsewhere = dir.path().join("secrets");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &work).unwrap();
+        let e = open_work_dir(&spool).unwrap_err();
+        assert!(e.to_string().contains(WORK_DIR_NAME), "{e}");
+        // A file in its place is no directory.
+        std::fs::remove_file(&work).unwrap();
+        std::fs::write(&work, b"x").unwrap();
+        assert!(open_work_dir(&spool).is_err());
     }
 
     /// Review F4: a share of the quota is held-lock work's alone.

@@ -87,7 +87,7 @@ fn key_plan_on(
     if let Some((place, address)) = env_key {
         let address = address.map_or_else(
             || "its address could not be read here".to_string(),
-            |a| format!("address {a:?}"),
+            |a| format!("address {a}"),
         );
         let var_flag = req
             .key_env_var
@@ -145,6 +145,43 @@ fn read_env_key(var: &str) -> Option<(String, Zeroizing<String>)> {
     None
 }
 
+/// A key file `init` keeps but did not write (`path`, of `address`): another account may have put
+/// it there for the miner to adopt (in a folder other accounts may add files to, its ACL made to
+/// look private), and whatever the miner stakes and earns would then go to that account's key. Said
+/// plainly, with its owner and creation time, and used only when the operator types `yes` on a
+/// terminal (`terminal`, `answer`); with no terminal to ask on it is refused.
+fn confirm_kept_key(
+    path: &Path,
+    address: Address,
+    terminal: bool,
+    answer: impl FnOnce() -> Option<String>,
+) -> Result<()> {
+    println!(
+        "A key file is already at {} ({}): this init did not write it.",
+        path.display(),
+        origin(path)
+    );
+    println!("Its address is {address:?}. Whatever this miner stakes and earns goes to that key:");
+    println!("use it only if it is yours.");
+    let refused = || {
+        anyhow::anyhow!(
+            "{} is not used as the key: it was not written by this init and was not confirmed. If it \
+             is yours, run `zkminer init` again in a terminal and type yes; if not, move it away and \
+             run `zkminer init` to make a new key",
+            path.display()
+        )
+    };
+    if !terminal {
+        return Err(refused());
+    }
+    print!("Type yes to use it as this miner's key: ");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    match answer() {
+        Some(a) if a.trim().eq_ignore_ascii_case("yes") => Ok(()),
+        _ => Err(refused()),
+    }
+}
+
 /// Refuse to put a key file in a folder a sync client uploads (review 7 HT-1).
 fn refuse_cloud_folder(key_path: &Path) -> Result<()> {
     if let Some(folder) = zkminer_config::wallet::cloud_synced_folder(key_path) {
@@ -158,7 +195,108 @@ fn refuse_cloud_folder(key_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyRequest) -> Result<()> {
+/// The chain and router a config names (the router unknown when it names none yet, as a fresh
+/// mainnet config).
+fn deployment_of(config: &ZkMinerConfig) -> (u64, Option<Address>) {
+    (
+        config.chain.chain_id,
+        config.contracts.hemi_prove.trim().parse::<Address>().ok(),
+    )
+}
+
+/// Whether two deployments are one: the same chain, and the same router where both are known.
+fn same_deployment(a: (u64, Option<Address>), b: (u64, Option<Address>)) -> bool {
+    a.0 == b.0 && (a.1.is_none() || b.1.is_none() || a.1 == b.1)
+}
+
+/// Why `init` must not write `new` for this home: its job journal (`journal`) holds locks, still
+/// live at `now` (unix seconds), of another deployment, which only a miner configured for that one
+/// drives. `old`: the config being rewritten, when it could be read; an entry that records no
+/// deployment is taken as its (and as unknown without it). `None` when `init` keeps the home on its
+/// deployment, or nothing live is held by another.
+fn network_switch_refusal(
+    old: Option<&ZkMinerConfig>,
+    new: &ZkMinerConfig,
+    journal: &std::result::Result<crate::journal::JobJournal, String>,
+    now: u64,
+) -> Option<String> {
+    let new_dep = deployment_of(new);
+    let old_dep = old.map(deployment_of);
+    if old_dep.is_some_and(|d| same_deployment(d, new_dep)) {
+        return None;
+    }
+    let path = crate::journal::JobJournal::default_path();
+    let target = format!(
+        "chain {}{}",
+        new_dep.0,
+        new_dep
+            .1
+            .map(|r| format!(", router {r}"))
+            .unwrap_or_default()
+    );
+    let held = match journal {
+        Ok(j) => {
+            let elsewhere = |recorded: Option<(u64, Address)>| match recorded
+                .map(|(c, r)| (c, Some(r)))
+                .or(old_dep)
+            {
+                Some(d) => !same_deployment(d, new_dep),
+                None => true,
+            };
+            let live: Vec<u64> = j
+                .iter()
+                .filter(|e| e.live_at(now) && elsewhere(e.deployment()))
+                .map(|e| e.lock_deadline)
+                .collect();
+            let unread = if elsewhere(None) { j.unparsed.len() } else { 0 };
+            if live.is_empty() && unread == 0 {
+                return None;
+            }
+            let first = live
+                .iter()
+                .filter(|d| **d != 0)
+                .min()
+                .map(|d| format!(", the first cutoff {}", zkminer_chain::exit::fmt_unix(*d)))
+                .unwrap_or_default();
+            format!(
+                "holds {} lock(s) of another deployment than the one this config would name \
+                 ({target}){first}",
+                live.len() + unread
+            )
+        }
+        Err(why) => format!(
+            "cannot be read ({why}), so it may hold locks of a deployment other than the one this \
+             config would name ({target})"
+        ),
+    };
+    Some(format!(
+        "this home's job journal {} {held}. Only a miner with that deployment's config drives \
+         them: a config for another network now leaves each to be slashed there at its deadline. \
+         Let them settle first (`zkminer stop` and wait; `zkminer status --locks` lists them), or \
+         give the new network a home of its own (another account, or on Linux another HOME). To \
+         write it anyway, accepting that, add --leave-held-locks",
+        path.display()
+    ))
+}
+
+pub fn run(
+    config_path: Option<&Path>,
+    force: bool,
+    network: &str,
+    req: KeyRequest,
+    leave_held_locks: bool,
+) -> Result<()> {
+    // Windows: no key or config in a profile Windows deletes or resets at sign-out; a roaming one
+    // is said before a key is made in it.
+    #[cfg(windows)]
+    if let Some(flags) = zkminer_config::wallet::profile_type() {
+        let home = dirs::home_dir().unwrap_or_default();
+        match zkminer_config::wallet::profile_verdict(flags, &home) {
+            Err(why) => anyhow::bail!("{why}"),
+            Ok(Some(warning)) => eprintln!("Warning: {warning}"),
+            Ok(None) => {}
+        }
+    }
     let path = config_path
         .map(|p| p.to_path_buf())
         .unwrap_or_else(ZkMinerConfig::default_path);
@@ -211,6 +349,24 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
         apply_network(&mut config, network)?;
         config
     };
+    // Never off a deployment whose locks the journal still holds, unless told (before anything is
+    // written: a key file included).
+    if !import_only {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if let Some(why) = network_switch_refusal(
+            existing.as_ref(),
+            &config,
+            &crate::journal::JobJournal::peek_checked(),
+            now,
+        ) {
+            if !leave_held_locks {
+                anyhow::bail!("{why}");
+            }
+            println!("WARNING: {why}. --leave-held-locks was given: writing it anyway.");
+        }
+    }
     // `--force` rewrites the file for the network and keeps the tuning the old one had.
     let carried = match &existing {
         Some(old) if !import_only => config.carry_tuning_from(old),
@@ -243,6 +399,19 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
         KeyPlan::Generate => {
             refuse_cloud_folder(&key_path)?;
             let made = zkminer_config::wallet::generate_key_file(&key_path)?;
+            if let KeyFile::Kept(address) = made {
+                // Another account may have put it there for the miner to adopt (a folder others
+                // may add files to): never taken without the operator's word.
+                confirm_kept_key(
+                    &key_path,
+                    address,
+                    std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                    || {
+                        let mut line = String::new();
+                        std::io::stdin().read_line(&mut line).ok().map(|_| line)
+                    },
+                )?;
+            }
             config.wallet.key_source = "file".to_string();
             config.wallet.key_file_path = Some(key_path.to_string_lossy().into_owned());
             Some(made)
@@ -260,6 +429,8 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
             let made = zkminer_config::wallet::import_key_file(&key_path, &value)?;
             config.wallet.key_source = "file".to_string();
             config.wallet.key_file_path = Some(key_path.to_string_lossy().into_owned());
+            // Its copies outlive the import: the miner keeps looking for them by this name.
+            config.wallet.imported_key_env_var = Some(key_env_var.clone());
             imported_from = Some(place);
             Some(made)
         }
@@ -272,7 +443,7 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
         if let Some((place, address)) = &env_key {
             if *address != Some(made.address()) && plan != KeyPlan::Import {
                 left_behind.push(match address {
-                    Some(a) => format!("{place} ({a:?})"),
+                    Some(a) => format!("{place} ({a})"),
                     None => place.clone(),
                 });
             }
@@ -290,6 +461,20 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
 
     // Short: the network, the key settings and what differs from the defaults.
     config.save_template(Some(&path))?;
+    // Windows: labelled closed to Low-integrity workers now, as the miner's start labels them, so
+    // that `zkminer doctor` finds them so and a miner already running beside them never has a
+    // worker that could read them.
+    #[cfg(windows)]
+    if let Err(why) = zkminer_prover::windows_sandbox::label_written_secrets(
+        &config.wallet,
+        &crate::journal::JobJournal::default_path(),
+        &path,
+    ) {
+        eprintln!(
+            "Warning: {why}. The miner tries again when it starts, and starts no worker until it \
+             can."
+        );
+    }
 
     if import_only {
         println!("Config file at {} now uses the key file.", path.display());
@@ -313,7 +498,7 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
     match key {
         Some(KeyFile::Created(a)) => {
             println!("  1. A new key was saved to {}.", key_path.display());
-            println!("     Its address is {a:?}");
+            println!("     Its address is {a}");
             for line in zkminer_config::wallet::KEY_BACKUP_ADVICE {
                 println!("     {line}");
             }
@@ -326,15 +511,19 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
             } else {
                 println!("  1. The key was copied into {}.", key_path.display());
             }
-            println!("     It holds {a:?}, the same address as {place}.");
-            println!("     Check that `zkminer status` shows this address, the one your stake and");
-            println!("     payouts belong to. Only then delete the copy:");
-            println!(
-                "     {}.",
-                zkminer_config::wallet::key_env_delete_step(&key_env_var, place)
-            );
-            println!("     That copy was readable to more than the miner: plan to rotate the key");
-            println!("     (unstake --all, withdraw 7 days on, move the funds to a new key).");
+            println!("     It holds {a}, the same address as {place}.");
+            #[cfg(windows)]
+            let copies: Vec<(String, bool)> =
+                zkminer_config::wallet_win::persisted_key_env_copies(&key_env_var)
+                    .into_iter()
+                    .map(|c| (c.location, c.machine_wide))
+                    .collect();
+            #[cfg(not(windows))]
+            let copies: Vec<(String, bool)> = Vec::new();
+            let in_process = std::env::var_os(&key_env_var).is_some();
+            for line in import_followup(&key_env_var, &copies, in_process) {
+                println!("     {line}");
+            }
             for line in zkminer_config::wallet::KEY_BACKUP_ADVICE {
                 println!("     {line}");
             }
@@ -344,7 +533,7 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
                 "  1. Using the key already in {} (kept, never",
                 key_path.display()
             );
-            println!("     overwritten). Its address is {a:?}");
+            println!("     overwritten). Its address is {a}");
             println!(
                 "     This init did not make it ({}): make sure it is yours.",
                 origin(&key_path)
@@ -362,10 +551,16 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
                 "       zkminer init --force --generate-key --network {network}   (a new key in a"
             );
             println!("       private file; this rewrites the config)");
-            println!("     or set {key_env_var} in the miner's environment. Type the key at a");
-            println!("     prompt rather than on a command line your shell saves to its history.");
+            println!("     or set {key_env_var} in the miner's environment.");
+            #[cfg(not(windows))]
+            println!(
+                "     Type the key at a prompt rather than on a command line your shell saves to its history."
+            );
             #[cfg(windows)]
             {
+                println!("     Never type or paste it into PowerShell: with script block logging");
+                println!("     on (a common policy) it is kept in an event log every account that");
+                println!("     signs in here can read. Prefer the key file.");
                 println!("     Not with setx or in a service's environment (NSSM's");
                 println!("     AppEnvironmentExtra): other users or processes read it there,");
                 println!("     and with a setx copy no prover worker starts. A service needs");
@@ -376,9 +571,7 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
     if import_only {
         return Ok(());
     }
-    let address_hint = key
-        .map(|m| format!(" ({:?})", m.address()))
-        .unwrap_or_default();
+    let address_hint = key.map(|m| address_hint(m.address())).unwrap_or_default();
     for line in funding_steps(network, &address_hint) {
         println!("{line}");
     }
@@ -389,6 +582,59 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
     println!("                        then zkminer withdraw 7 days on");
 
     Ok(())
+}
+
+/// What `init --import-env-key` says after copying the key out of the variable `var`: check the
+/// address first, then delete every copy of the variable, each a full copy of the key (`copies`:
+/// where the registry keeps one, and whether every user of the PC reads it; `in_process`: this
+/// shell has it too), with the one command that deletes each; that the miner refuses its Low
+/// workers while a copy in the user's own environment exists; and that the key is to be rotated.
+/// Nothing is deleted here: the address must be checked against the stake first.
+fn import_followup(var: &str, copies: &[(String, bool)], in_process: bool) -> Vec<String> {
+    let mut lines = vec![
+        "Check that `zkminer status` shows this address, the one your stake and".to_string(),
+        format!("payouts belong to. Only then delete every copy of {var}: each is a full"),
+        "copy of the key:".to_string(),
+    ];
+    for (place, _) in copies {
+        lines.push(format!("  - {place}: {}", key_env_delete_step(var, place)));
+    }
+    if in_process {
+        lines.push(format!(
+            "  - this shell's environment: in PowerShell `Remove-Item Env:{var}`, in cmd `set {var}=`;"
+        ));
+        lines.push(
+            "    and remove it from what sets it (a profile script, a service's environment)"
+                .to_string(),
+        );
+    }
+    if copies.is_empty() && !in_process {
+        lines.push(format!(
+            "  - {}",
+            key_env_delete_step(var, "the place it was set")
+        ));
+    }
+    if copies.iter().any(|(_, machine_wide)| !machine_wide) {
+        lines.push(
+            "While the copy in your user environment exists, `zkminer run` starts no prover"
+                .to_string(),
+        );
+        lines.push(
+            "worker (a Low-integrity worker could read it) and `zkminer doctor` fails.".to_string(),
+        );
+    }
+    if copies.iter().any(|(_, machine_wide)| *machine_wide) {
+        lines.push(
+            "Every user of this PC can read a machine-wide or service copy until then.".into(),
+        );
+    }
+    lines.push("Those copies were readable to more than the miner: plan to rotate the key".into());
+    lines.push("(unstake --all, withdraw 7 days on, move the funds to a new key).".into());
+    lines
+}
+
+fn key_env_delete_step(var: &str, place: &str) -> String {
+    zkminer_config::wallet::key_env_delete_step(var, place)
 }
 
 /// What `init` prints after writing the config: the network it targets (on testnet the built-in
@@ -411,6 +657,12 @@ fn summary(network: &str) -> Vec<String> {
         format!("  Router:  {}", TESTNET.router),
         format!("  Token:   {} (tHEMI — owner-minted)", TESTNET.token),
     ]
+}
+
+/// The funding address as the steps show it: EIP-55 checksummed (`Address`'s `Display`), the one
+/// form a wallet can check a hand-copied address against; its `Debug` is all lowercase.
+fn address_hint(address: Address) -> String {
+    format!(" ({address})")
 }
 
 /// Next steps 2 and 3: funding the key's address and staking. Every step names the command that
@@ -511,6 +763,20 @@ fn origin(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// The address the funding steps name is the checksummed one, which a wallet can check a
+    /// copied address against, not the lowercase `Debug` form it accepts unchecked.
+    #[test]
+    fn the_funding_address_is_shown_checksummed() {
+        let a: Address = "0x52908400098527886e0f7030069857d2e4169ee7"
+            .parse()
+            .unwrap();
+        let hint = address_hint(a);
+        assert_eq!(hint, " (0x52908400098527886E0F7030069857D2E4169EE7)");
+        assert!(funding_steps("testnet", &hint)
+            .iter()
+            .any(|l| l.contains(&a.to_checksum(None))));
+    }
+
     fn req(generate_key: bool, key_source: Option<&str>) -> KeyRequest<'_> {
         KeyRequest {
             generate_key,
@@ -560,7 +826,7 @@ mod tests {
         assert!(
             refused.contains("--import-env-key")
                 && refused.contains("--generate-key")
-                && refused.contains(&format!("{a:?}")),
+                && refused.contains(&a.to_checksum(None)),
             "{refused}"
         );
         let unknown = key_plan_on(true, req(false, None), false, Some((r"HKLM\x (K)", None)))
@@ -624,6 +890,112 @@ mod tests {
                 KeyPlan::Env
             );
         }
+    }
+
+    /// W5-OP-3: `init` does not point a home at another deployment while its journal holds live
+    /// locks of the one it leaves (or of one it cannot tell, or when it cannot be read), unless
+    /// told; the same network, nothing live, or locks recorded for the new deployment go ahead.
+    #[test]
+    fn init_refuses_to_leave_a_deployment_whose_locks_the_journal_holds() {
+        use crate::journal::JobJournal;
+        use alloy::primitives::B256;
+        let config = |network| {
+            let mut c = ZkMinerConfig::default();
+            apply_network(&mut c, network).unwrap();
+            c
+        };
+        let (testnet, mainnet) = (config("testnet"), config("mainnet"));
+        let now = 1_900_000_000;
+        let mut j = JobJournal::default();
+        j.record_claim_intent(B256::repeat_byte(1), now + 3_600, None);
+        let held = Ok(j.clone());
+        let why = network_switch_refusal(Some(&testnet), &mainnet, &held, now).expect("refused");
+        assert!(
+            why.contains("1 lock(s)")
+                && why.contains("chain 43111")
+                && why.contains("--leave-held-locks"),
+            "{why}"
+        );
+        assert!(network_switch_refusal(Some(&testnet), &testnet, &held, now).is_none());
+        assert!(network_switch_refusal(Some(&mainnet), &mainnet, &held, now).is_none());
+        let empty = Ok(JobJournal::default());
+        assert!(network_switch_refusal(Some(&testnet), &mainnet, &empty, now).is_none());
+        let mut past = JobJournal::default();
+        past.record_claim_intent(B256::repeat_byte(2), now - 10, None);
+        assert!(network_switch_refusal(Some(&testnet), &mainnet, &Ok(past), now).is_none());
+        let unreadable = Err("access denied".to_string());
+        assert!(network_switch_refusal(Some(&testnet), &mainnet, &unreadable, now).is_some());
+        // No config to compare (a fresh init): an entry that records the new deployment is fine;
+        // one of another, or one that records none, is not.
+        assert!(network_switch_refusal(None, &mainnet, &held, now).is_some());
+        let e = j.entries.values_mut().next().unwrap();
+        e.chain_id = Some(43111);
+        e.router = Some(Address::repeat_byte(9));
+        assert!(network_switch_refusal(None, &mainnet, &Ok(j.clone()), now).is_none());
+        assert!(network_switch_refusal(None, &testnet, &Ok(j), now).is_some());
+        // An entry that cannot be read counts as one of the deployment left.
+        let mut unread = JobJournal::default();
+        unread.unparsed.insert("x".into(), serde_json::Value::Null);
+        assert!(network_switch_refusal(Some(&testnet), &mainnet, &Ok(unread), now).is_some());
+    }
+
+    /// A key file init did not write is used only on the operator's `yes` at a terminal; with no
+    /// terminal, or any other answer, it is refused, naming the way on.
+    #[test]
+    fn a_key_file_init_did_not_write_is_used_only_when_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        std::fs::write(&path, b"x").unwrap();
+        let a = Address::repeat_byte(0xaa);
+        assert!(confirm_kept_key(&path, a, true, || Some("yes\n".into())).is_ok());
+        assert!(confirm_kept_key(&path, a, true, || Some(" YES ".into())).is_ok());
+        for answer in [Some("y\n".to_string()), Some(String::new()), None] {
+            let e = confirm_kept_key(&path, a, true, || answer.clone()).unwrap_err();
+            assert!(e.to_string().contains("move it away"), "{e}");
+        }
+        let never = || -> Option<String> { panic!("no terminal: nothing is asked") };
+        let e = confirm_kept_key(&path, a, false, never).unwrap_err();
+        assert!(e.to_string().contains("in a terminal"), "{e}");
+    }
+
+    /// After an import: check the address first, then delete every copy of the variable, each a
+    /// full copy of the key, with the command for each place; a copy in the user's environment
+    /// keeps `run` from starting workers until it is gone; rotate.
+    #[test]
+    fn an_import_says_how_to_delete_every_copy_and_why() {
+        let copies = [
+            (r"HKCU\Environment (PK)".to_string(), false),
+            (
+                r"HKLM\SYSTEM\CurrentControlSet\Services\zk\Parameters (AppEnvironmentExtra)"
+                    .to_string(),
+                true,
+            ),
+        ];
+        let text = import_followup("PK", &copies, true).join("\n");
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("no {needle:?} in {text}"))
+        };
+        assert!(
+            at("zkminer status") < at("delete every copy of PK"),
+            "{text}"
+        );
+        assert!(text.contains("full\ncopy of the key"), "{text}");
+        assert!(
+            text.contains("SetEnvironmentVariable('PK', $null, 'User')"),
+            "{text}"
+        );
+        assert!(text.contains("nssm edit"), "{text}");
+        assert!(text.contains("Remove-Item Env:PK"), "{text}");
+        assert!(text.contains("starts no prover"), "{text}");
+        assert!(text.contains("Every user of this PC"), "{text}");
+        assert!(text.contains("rotate"), "{text}");
+        // Only in this process's environment (or nowhere this account can see): where to look.
+        let text = import_followup("PK", &[], false).join("\n");
+        assert!(
+            text.contains("wherever it is set") && !text.contains("starts no prover"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -25,19 +25,31 @@
 //!
 //! On Windows the directory is writable by every Low-integrity worker, so one of them may have put
 //! a junction or a symbolic link there, named like a dead worker's directory or inside one. Neither
-//! is ever followed: a link is not a directory to [`remove_stale`], and `remove_dir_all` removes a
-//! link inside a directory, not what it points at.
+//! is ever followed: a link is not a directory to [`remove_stale`], `remove_dir_all` removes a
+//! link inside a directory, not what it points at, and emptying a directory removes a link in it
+//! as itself ([`remove_entry`]: a junction with `remove_dir`, which `remove_file` would refuse).
 //!
 //! Without a directory (no home directory, or a directory on the way that is not this user's
 //! alone), segments go where risc0 puts them by default; [`log_fallback`] says so once logging is up.
 //!
-//! A witness proof writes its segments to its own directory below the segment directory instead
-//! (`witness.rs`).
+//! A witness proof writes its segments to a directory of its own inside this worker's
+//! (`witness.rs`): the worker's confinement lets it write this directory and no other worker's.
+//!
+//! A job's segments are kept masked ([`execute_masked`]): a segment holds the guest's memory pages
+//! and the input it read, byte for byte, so written as risc0 writes them (`FileSegmentRef`, plain
+//! bincode) a requester could put any byte pattern it likes on this host's disk, written only when
+//! the proof runs, after the claim: a pattern a real-time scanner acts on would have the file
+//! locked or removed in the middle of the proof, and the lock released at its penalty. Each file is
+//! XORed with a keystream from a key of its own drawn when it is written (in its header): no
+//! secrecy, only no byte on disk the guest chose. Versioned ([`MASKED_VERSION`]), so a file of
+//! another format is refused, never misread. The cost is one pass over each segment's bytes in
+//! memory on the way out and one on the way in (a few megabytes a segment, at memory speed:
+//! milliseconds, against the hundreds of milliseconds to seconds that proving one takes).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use zkminer_prover_protocol::types::WITNESS_SEGMENT_DIR_ENV;
+use zkminer_prover_protocol::types::{SEGMENT_DIR_DECLINE, WITNESS_SEGMENT_DIR_ENV};
 
 /// The directory under the home directory that holds each worker's segment directory.
 const BASE: &str = ".zkminer/risc0-segments";
@@ -53,17 +65,17 @@ pub const MIN_FREE_BYTES: u64 = 1 << 30;
 /// This worker's segment directory, once [`prepare`] made it.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Why there is none, for [`log_fallback`].
+/// Why there is none, for [`log_fallback`] and [`refusal`].
 static FALLBACK: OnceLock<String> = OnceLock::new();
 
 /// At startup, before the confinement (which must be told of the directory) and while the process
-/// has one thread: removes the segment directories of workers that are gone, then makes this
-/// worker's, empty. Without one, segments go where risc0 puts them by default, and this says so on
-/// stderr (logging is not set up yet; [`log_fallback`] says it again once it is).
+/// has one thread: removes the segment directories of workers that are gone (on Windows after, on a
+/// thread of its own: [`prepare_in`]), then makes this worker's, empty. Without one, segments go
+/// where risc0 puts them by default, and this says so on stderr (logging is not set up yet;
+/// [`log_fallback`] says it again once it is), unless the miner named the segment directory: such a
+/// worker declines its handshake instead ([`refusal`]).
 pub fn prepare() {
-    let root = std::env::var_os(WITNESS_SEGMENT_DIR_ENV)
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from);
+    let root = named_root();
     let me = std::process::id();
     match prepare_in(
         dirs::home_dir().as_deref(),
@@ -75,15 +87,26 @@ pub fn prepare() {
             let _ = DIR.set(dir);
         }
         Err(e) => {
-            eprintln!("risc0's segment files go to the temporary directory: {e}");
+            if root.is_some() {
+                eprintln!("no segment directory of this worker's: {e}");
+            } else {
+                eprintln!("risc0's segment files go to the temporary directory: {e}");
+            }
             let _ = FALLBACK.set(e);
         }
     }
 }
 
+/// The miner's segment directory, when it names one ([`WITNESS_SEGMENT_DIR_ENV`]).
+fn named_root() -> Option<PathBuf> {
+    std::env::var_os(WITNESS_SEGMENT_DIR_ENV)
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Says, through the log, that segments go to the temporary directory, if they do.
 pub fn log_fallback() {
-    if let Some(why) = FALLBACK.get() {
+    if let (Some(why), None) = (FALLBACK.get(), refusal()) {
         tracing::warn!(
             "risc0's segment files go to the temporary directory ({why}): on a tmpfs a long proof \
              stages gigabytes of RAM there that the miner does not count"
@@ -91,8 +114,36 @@ pub fn log_fallback() {
     }
 }
 
+/// Why this worker declines its handshake, if it does: the miner named its segment directory (it
+/// proves witness jobs) and [`prepare`] could not make this worker's own directory below it.
+/// Without it every witness proof is refused, after the job was claimed; so the worker takes no job
+/// at all, and the miner pages, with this reason, and starts a fresh worker later.
+pub fn refusal() -> Option<String> {
+    refusal_for(named_root().as_deref(), FALLBACK.get().map(String::as_str))
+}
+
+/// [`refusal`] for a worker told the segment directory `root` whose own directory could not be made
+/// for the reason `failed`.
+fn refusal_for(root: Option<&Path>, failed: Option<&str>) -> Option<String> {
+    let (root, why) = (root?, failed?);
+    Some(format!(
+        "this risc0 worker {SEGMENT_DIR_DECLINE} below the segment directory {} ({why}), and \
+         without it would refuse every witness proof after its job was claimed: it takes no job. \
+         The miner makes {}{}{INLINE} again before each worker on Windows; if this goes on, check \
+         that the segment directory ([retention] segment_dir) is a directory this account can \
+         write, on a volume with room",
+        root.display(),
+        root.display(),
+        std::path::MAIN_SEPARATOR,
+    ))
+}
+
 /// [`prepare`]'s work for a worker `pid` started at `start`: its directory under `root` (the miner's
-/// segment directory) when given, else under `home`. The stale directories go first.
+/// segment directory) when given, else under `home`. The stale directories go first on Unix, before
+/// the confinement narrows what this worker may delete. On Windows they go after, on a thread of
+/// their own ([`sweep_later`]): every Low worker may write where they are, and a Low process can
+/// hold an oplock on a file it made there that makes each delete of it wait about ten seconds; done
+/// first, that cost every worker its handshake.
 fn prepare_in(
     home: Option<&Path>,
     root: Option<&Path>,
@@ -119,12 +170,42 @@ fn prepare_in(
         }
     };
     let name = dir_name(pid, start);
+    #[cfg(not(windows))]
     remove_stale(&base, &name);
     let dir = make(&top, &base, &name, root.is_none())?;
     // Fresh by its name; emptied all the same, in case a worker of the same name left it.
     empty(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(windows)]
+    sweep_later(base, name);
     Ok(dir)
 }
+
+/// Windows: [`remove_stale`] of `base` on a thread of its own, within [`SWEEP_BUDGET`] and
+/// [`SWEEP_ENTRIES`]: what is left goes with the next worker's.
+#[cfg(windows)]
+fn sweep_later(base: PathBuf, own: String) {
+    let spawned = std::thread::Builder::new()
+        .name("segment-sweep".into())
+        .spawn(move || {
+            remove_stale_within(
+                &base,
+                &own,
+                Some(std::time::Instant::now() + SWEEP_BUDGET),
+                SWEEP_ENTRIES,
+            )
+        });
+    if let Err(e) = spawned {
+        eprintln!("the segment directories of dead workers are left for the next worker ({e})");
+    }
+}
+
+/// How long a worker's sweep of dead workers' segment directories may go on starting deletes.
+#[cfg(windows)]
+const SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How many dead workers' directories one worker's sweep removes at most.
+#[cfg(windows)]
+const SWEEP_ENTRIES: usize = 64;
 
 /// `<pid>-<start>`, or `<pid>` where the start time cannot be read.
 fn dir_name(pid: u32, start: Option<u64>) -> String {
@@ -150,6 +231,158 @@ fn spill_to(env: &mut risc0_zkvm::ExecutorEnvBuilder<'_>, dir: Option<&Path>) ->
         env.segment_path(dir);
     }
     Emptied(dir.map(Path::to_path_buf))
+}
+
+/// A masked segment file's mark, then its format ([`MASKED_VERSION`]), a zero byte and its key.
+const MASKED_MAGIC: [u8; 6] = *b"ZKMSEG";
+
+/// The masked format this worker writes and reads: 1, a SplitMix64 keystream from the header's key.
+const MASKED_VERSION: u8 = 1;
+
+/// The header's length: the mark (6), the version (1), a zero (1), the key (8, little-endian).
+const MASKED_HEADER: usize = 16;
+
+/// A masked segment file's extension: not `.bincode`, risc0's plain one.
+pub(crate) const MASKED_EXT: &str = "seg";
+
+/// A job's segment, kept in a file of a proof's segment directory, masked (see the module docs).
+struct MaskedSegmentRef {
+    path: PathBuf,
+}
+
+impl risc0_zkvm::SegmentRef for MaskedSegmentRef {
+    fn resolve(&self) -> anyhow::Result<risc0_zkvm::Segment> {
+        use anyhow::Context;
+        let mut bytes = std::fs::read(&self.path)
+            .with_context(|| format!("read segment {}", self.path.display()))?;
+        let body =
+            unmask(&mut bytes).with_context(|| format!("segment file {}", self.path.display()))?;
+        Ok(bincode::deserialize(body)?)
+    }
+}
+
+/// The executor's callback for a job's proof: `segment` kept in `dir`, masked.
+fn store_masked(
+    segment: risc0_zkvm::Segment,
+    dir: &Path,
+) -> anyhow::Result<Box<dyn risc0_zkvm::SegmentRef>> {
+    let path = dir.join(format!("{}.{MASKED_EXT}", segment.index));
+    let bytes = mask(&segment, file_key())?;
+    std::fs::write(&path, &bytes)?;
+    Ok(Box::new(MaskedSegmentRef { path }))
+}
+
+/// `segment` as a masked file's bytes under `key`.
+fn mask(segment: &risc0_zkvm::Segment, key: u64) -> anyhow::Result<Vec<u8>> {
+    let size = usize::try_from(bincode::serialized_size(segment)?)?;
+    let mut bytes = Vec::with_capacity(MASKED_HEADER.saturating_add(size));
+    bytes.extend_from_slice(&MASKED_MAGIC);
+    bytes.push(MASKED_VERSION);
+    bytes.push(0);
+    bytes.extend_from_slice(&key.to_le_bytes());
+    bincode::serialize_into(&mut bytes, segment)?;
+    keystream_xor(&mut bytes[MASKED_HEADER..], key);
+    Ok(bytes)
+}
+
+/// The plain bytes of a masked file (unmasked in place), or why it is not one this worker reads.
+fn unmask(bytes: &mut [u8]) -> anyhow::Result<&[u8]> {
+    anyhow::ensure!(
+        bytes.len() >= MASKED_HEADER && bytes[..MASKED_MAGIC.len()] == MASKED_MAGIC,
+        "not a masked segment file"
+    );
+    anyhow::ensure!(
+        bytes[6] == MASKED_VERSION,
+        "a masked segment file of format {}, and this worker reads format {MASKED_VERSION}",
+        bytes[6]
+    );
+    let key = u64::from_le_bytes(bytes[8..MASKED_HEADER].try_into()?);
+    keystream_xor(&mut bytes[MASKED_HEADER..], key);
+    Ok(&bytes[MASKED_HEADER..])
+}
+
+/// XORs `bytes` with SplitMix64's output from `key`, eight bytes a step (its own inverse).
+fn keystream_xor(bytes: &mut [u8], key: u64) {
+    let mut state = key;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut words = bytes.chunks_exact_mut(8);
+    for word in &mut words {
+        let w = u64::from_le_bytes([
+            word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+        ]) ^ next();
+        word.copy_from_slice(&w.to_le_bytes());
+    }
+    let rest = words.into_remainder();
+    if !rest.is_empty() {
+        for (b, k) in rest.iter_mut().zip(next().to_le_bytes()) {
+            *b ^= k;
+        }
+    }
+}
+
+/// A key the guest cannot foresee, for one file: a SipHash, under this process's random keys
+/// (`RandomState`, which std draws from the OS), of a counter.
+fn file_key() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FILES: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(FILES.fetch_add(1, Ordering::Relaxed));
+    h.finish()
+}
+
+/// Executes a job's guest for its proof, as `ExecutorImpl::run` does, with its segments kept in
+/// `dir` masked rather than in risc0's plain files (see the module docs).
+pub fn execute_masked(
+    env: risc0_zkvm::ExecutorEnv<'_>,
+    elf: &[u8],
+    dir: &Path,
+) -> anyhow::Result<risc0_zkvm::Session> {
+    risc0_zkvm::ExecutorImpl::from_elf(env, elf)?
+        .run_with_callback(|segment| store_masked(segment, dir))
+}
+
+/// Where this worker has no segment directory ([`dir`] is `None`: it could not be made): a fresh
+/// one under the temp directory, removed when dropped, so the segments are still written masked
+/// ([`execute_masked`]) and never in risc0's plain files. Kept until the session is proven: its
+/// segments are read from it.
+pub struct TempSegmentDir(PathBuf);
+
+impl TempSegmentDir {
+    pub fn new() -> std::io::Result<Self> {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(base: &Path) -> std::io::Result<Self> {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let dir = base.join(format!(
+            "zkminer-segments-{}-{nanos}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // Made, never taken over: a name already there is refused.
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempSegmentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Refuses to start a proof while this worker's segment filesystem has less than
@@ -227,9 +460,10 @@ fn storage_full_code(n: i32) -> bool {
     n == 28
 }
 
-/// Bytes available to this user on the filesystem holding `dir`, where they can be read.
+/// Bytes available to this user on the filesystem holding `dir`, where they can be read (also for
+/// the Groth16 component's install, `groth16_component`).
 #[cfg(unix)]
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: statvfs fills a plain struct, and `c` is a NUL-terminated path.
@@ -241,8 +475,15 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
-#[cfg(not(unix))]
-fn free_bytes(_dir: &Path) -> Option<u64> {
+/// Bytes available to this user (quotas included) on the volume holding `dir` (Windows): the room
+/// check ([`check_room`]) refuses there as it does on Unix.
+#[cfg(windows)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    zkminer_prover_protocol::windows_program::free_bytes(dir)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
@@ -265,14 +506,43 @@ impl Drop for Emptied {
 /// Removes everything in `dir`, never following a link.
 fn empty(dir: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
+        remove_entry(&entry?)?;
     }
     Ok(())
+}
+
+/// Removes `entry`, of a directory being emptied, never following a link: a directory with all it
+/// holds, a file, and a link as itself. `file_type` does not follow a link, so a link is never
+/// taken for a directory to recurse into. On Windows a junction or a symbolic link to a directory
+/// (a Low worker may plant either in a directory it can write) is a directory to the system, which
+/// `remove_file` refuses: it is removed with `remove_dir`, which takes away the link and leaves
+/// what it points at alone.
+pub(crate) fn remove_entry(entry: &std::fs::DirEntry) -> std::io::Result<()> {
+    let path = entry.path();
+    if entry.file_type()?.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else if is_directory_link(&path)? {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Whether `path` (not followed) is a link the system treats as a directory: a junction or a
+/// directory symbolic link.
+#[cfg(windows)]
+fn is_directory_link(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const BOTH: u32 = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    Ok(std::fs::symlink_metadata(path)?.file_attributes() & BOTH == BOTH)
+}
+
+/// Elsewhere a link to a directory is removed like any other link.
+#[cfg(not(windows))]
+fn is_directory_link(_path: &Path) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Makes `base/<name>`, and every directory from `top` down to it, a directory of this user's alone
@@ -345,8 +615,19 @@ fn private_dir(dir: &Path, _allow_link: bool) -> Result<(), String> {
 /// Removes every directory in `base` of a worker that is gone (and is not `own`, this worker's): one
 /// named `<pid>-<start>` whose pid is not running or runs a process started at another time (a
 /// reused pid), or one named `<pid>` (an older worker's) whose pid is not running.
+#[cfg_attr(windows, allow(dead_code))]
 fn remove_stale(base: &Path, own: &str) {
+    remove_stale_within(base, own, None, usize::MAX);
+}
+
+/// [`remove_stale`], starting no delete after `deadline` (if any) and removing at most `most`
+/// directories.
+fn remove_stale_within(base: &Path, own: &str, deadline: Option<std::time::Instant>, most: usize) {
+    let mut removed = 0;
     for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        if removed >= most || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return;
+        }
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -355,6 +636,7 @@ fn remove_stale(base: &Path, own: &str) {
         }
         // `file_type` does not follow a link: only a real directory is removed.
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            removed += 1;
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -441,12 +723,148 @@ fn start_time(_pid: u32) -> Option<u64> {
     None
 }
 
+#[cfg(test)]
+mod masked_tests {
+    use super::*;
+
+    /// With no segment directory the segments still go masked, to a directory of their own that
+    /// is removed after; the inline prove path never takes risc0's plain `run()`.
+    #[test]
+    fn without_a_segment_directory_the_segments_are_still_masked() {
+        let _serial = crate::serial_guest_execution();
+        let base = tempfile::tempdir().unwrap();
+        let temp = TempSegmentDir::new_in(base.path()).unwrap();
+        let mut env = risc0_zkvm::ExecutorEnv::builder();
+        env.write_slice(&2000u32.to_le_bytes())
+            .segment_limit_po2(16);
+        let session =
+            execute_masked(env.build().unwrap(), crate::FIBONACCI_ELF, temp.path()).unwrap();
+        assert!(!session.segments.is_empty());
+        for e in std::fs::read_dir(temp.path()).unwrap() {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            assert!(name.ends_with(&format!(".{MASKED_EXT}")), "{name}");
+        }
+        let path = temp.path().to_path_buf();
+        drop(temp);
+        assert!(!path.exists());
+        let main = include_str!("main.rs");
+        let prove = &main[main.find("let fallback = match segments::dir() {").unwrap()..];
+        let prove = &prove[..prove.find("prove_session_to(&session, output)").unwrap()];
+        assert!(!prove.contains(".run()?"), "{prove}");
+        assert!(prove.contains("TempSegmentDir::new()"), "{prove}");
+    }
+
+    fn find(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A job's segments are written masked (`.seg`, one key per file) and read back whole: no
+    /// stretch of their plain bytes (the guest's memory pages among them) is on disk, and a file of
+    /// another format, risc0's plain one included, is refused, never misread.
+    #[test]
+    fn a_segment_is_kept_masked_and_read_back_whole() {
+        let _serial = crate::serial_guest_execution();
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = risc0_zkvm::ExecutorEnv::builder();
+        env.write_slice(&2000u32.to_le_bytes())
+            .segment_limit_po2(16);
+        let session =
+            execute_masked(env.build().unwrap(), crate::FIBONACCI_ELF, dir.path()).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut want: Vec<String> = (0..session.segments.len())
+            .map(|i| format!("{i}.{MASKED_EXT}"))
+            .collect();
+        want.sort();
+        assert_eq!(names, want);
+        let mut keys = std::collections::HashSet::new();
+        for (i, s) in session.segments.iter().enumerate() {
+            let segment = s.resolve().unwrap();
+            let plain = bincode::serialize(&segment).unwrap();
+            let file = dir.path().join(format!("{i}.{MASKED_EXT}"));
+            let on_disk = std::fs::read(&file).unwrap();
+            assert_eq!(on_disk.len(), MASKED_HEADER + plain.len());
+            assert!(
+                keys.insert(on_disk[8..MASKED_HEADER].to_vec()),
+                "a key of its own"
+            );
+            for at in (0..plain.len().saturating_sub(64)).step_by(2048) {
+                assert!(
+                    !find(&on_disk, &plain[at..at + 64]),
+                    "plain bytes at {at} of segment {i} are on disk"
+                );
+            }
+            // Read back, the same segment.
+            let mut again = on_disk.clone();
+            assert_eq!(unmask(&mut again).unwrap(), plain.as_slice());
+            // Another format, or risc0's plain file, is refused.
+            let mut newer = on_disk.clone();
+            newer[6] = MASKED_VERSION + 1;
+            assert!(format!("{:#}", unmask(&mut newer).unwrap_err()).contains("format 2"));
+            let mut bare = plain.clone();
+            assert!(unmask(&mut bare).is_err());
+            assert!(unmask(&mut on_disk[..10].to_vec()).is_err());
+        }
+    }
+
+    /// A byte pattern of the guest's choosing, repeated through its pages, is not on disk masked;
+    /// unmasking gives it back. The cost: one XOR pass at memory speed.
+    #[test]
+    fn a_pattern_the_guest_chose_is_not_on_disk() {
+        let pattern = b"A-PATTERN-OF-THE-GUESTS-CHOOSING-0123456789";
+        let page: Vec<u8> = pattern.iter().copied().cycle().take(1024 * 64).collect();
+        let mut masked = page.clone();
+        keystream_xor(&mut masked, file_key());
+        assert!(!find(&masked, &pattern[..16]));
+        // Two files never share a key.
+        assert_ne!(file_key(), file_key());
+        // Undone by the same key.
+        let k = 0x1234_5678_9ABC_DEF0;
+        let mut b = page.clone();
+        keystream_xor(&mut b, k);
+        keystream_xor(&mut b, k);
+        assert_eq!(b, page);
+        // Odd lengths too.
+        let mut odd = page[..1023].to_vec();
+        keystream_xor(&mut odd, k);
+        keystream_xor(&mut odd, k);
+        assert_eq!(odd, page[..1023]);
+        let mut big = vec![0u8; 64 << 20];
+        let started = std::time::Instant::now();
+        keystream_xor(&mut big, k);
+        let secs = started.elapsed().as_secs_f64().max(1e-9);
+        eprintln!("masking: {:.0} MiB/s in this build", 64.0 / secs);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
 
     /// A pid no process has: not a multiple of 4.
     const GONE: u32 = 4_000_000_001;
+
+    /// The room check reads the free space on Windows too: a disk with room passes, and the
+    /// threshold refuses below it as on Unix.
+    #[test]
+    fn the_room_check_reads_the_free_space() {
+        let dir = std::env::temp_dir();
+        let free = free_bytes(&dir).expect("free space read");
+        assert!(free > 0);
+        if free >= MIN_FREE_BYTES {
+            check_room_in(&dir).unwrap();
+        } else {
+            let e = check_room_in(&dir).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+        }
+        assert!(free_bytes(Path::new(
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\"
+        ))
+        .is_none());
+    }
 
     /// A full disk is told by its Win32 code (an errno never reaches an `io::Error` here).
     #[test]
@@ -530,6 +948,32 @@ mod windows_tests {
         assert_eq!(std::fs::read(precious.join("key")).unwrap(), b"keep me");
     }
 
+    /// A junction a Low worker planted in a directory being emptied is removed as itself, not
+    /// followed and not left there to fail the empty (`remove_file` refuses a junction).
+    #[test]
+    fn emptying_removes_a_planted_junction_without_following_it() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("segments");
+        let precious = home.path().join("precious");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&precious).unwrap();
+        std::fs::write(precious.join("key"), b"keep me").unwrap();
+        std::fs::write(dir.join("0.bincode"), b"stale").unwrap();
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.join("link"))
+            .arg(&precious)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(is_directory_link(&dir.join("link")).unwrap());
+        assert!(!is_directory_link(&dir.join("0.bincode")).unwrap());
+        assert!(!is_directory_link(&precious).unwrap());
+        empty(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "emptied");
+        assert_eq!(std::fs::read(precious.join("key")).unwrap(), b"keep me");
+    }
+
     #[test]
     fn a_workers_directory_is_named_by_its_pid_and_start() {
         let (pid, start) = me();
@@ -537,6 +981,104 @@ mod windows_tests {
         assert!(!gone(&dir_name(pid, Some(start))));
         assert!(gone(&dir_name(pid, Some(start + 1))));
         assert!(gone(&GONE.to_string()));
+    }
+
+    /// A worker the miner gave a segment directory, whose own directory cannot be made there (a
+    /// file where `inline` goes), has none, and declines its handshake with the reason: it would
+    /// otherwise refuse every witness proof after the claim. Without a segment directory named, a
+    /// worker falls back to the temporary directory, as before.
+    #[test]
+    fn a_worker_without_its_segment_directory_declines_when_one_was_named() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(INLINE), b"planted").unwrap();
+        let (pid, start) = me();
+        let failed =
+            prepare_in(Some(home.path()), Some(root.path()), pid, Some(start)).unwrap_err();
+        let why = refusal_for(Some(root.path()), Some(&failed)).unwrap();
+        assert!(
+            why.contains(&root.path().display().to_string()) && why.contains("witness"),
+            "{why}"
+        );
+        assert_eq!(refusal_for(None, Some(&failed)), None);
+        assert_eq!(refusal_for(Some(root.path()), None), None);
+    }
+
+    /// A dead worker's directory with a file in it a Low process holds with an oplock (each delete
+    /// of it waits about ten seconds) does not hold up the next worker's start: its sweep runs on a
+    /// thread of its own, after its directory is made, and removes the dead one once it can.
+    #[test]
+    fn a_held_file_in_a_dead_workers_directory_does_not_hold_up_a_start() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                device: *mut std::ffi::c_void,
+                code: u32,
+                input: *const std::ffi::c_void,
+                input_size: u32,
+                output: *mut std::ffi::c_void,
+                output_size: u32,
+                returned: *mut u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().join(BASE);
+        let dead = base.join(format!("{GONE}-3"));
+        std::fs::create_dir_all(&dead).unwrap();
+        let held = dead.join("0.bincode");
+        std::fs::write(&held, b"segment").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x7)
+            .custom_flags(0x4000_0000)
+            .open(&held)
+            .unwrap();
+        // REQUEST_OPLOCK_INPUT_BUFFER (version 1, 12 bytes, Read-Handle, a request); the buffers
+        // live as long as the test process, the request staying pending.
+        let input: [u32; 3] = [1 | (12 << 16), 0x3, 0x1];
+        let output: &'static mut [u64; 4] = Box::leak(Box::new([0; 4]));
+        let overlapped: &'static mut [u64; 4] = Box::leak(Box::new([0; 4]));
+        // SAFETY: an open overlapped handle and buffers that outlive the request.
+        let ok = unsafe {
+            DeviceIoControl(
+                holder.as_raw_handle(),
+                0x0009_0240,
+                input.as_ptr().cast(),
+                12,
+                output.as_mut_ptr().cast(),
+                32,
+                std::ptr::null_mut(),
+                overlapped.as_mut_ptr().cast(),
+            )
+        };
+        assert!(
+            ok == 0 && std::io::Error::last_os_error().raw_os_error() == Some(997),
+            "no oplock"
+        );
+        // Let go after 8 s whatever happens (a delete on this thread would wait until then).
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            drop(holder);
+        });
+        let (pid, start) = me();
+        let begun = std::time::Instant::now();
+        let dir = prepare_in(Some(home.path()), None, pid, Some(start)).unwrap();
+        let took = begun.elapsed();
+        release.join().unwrap();
+        assert!(dir.is_dir());
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+        let mut swept = false;
+        for _ in 0..300 {
+            if !dead.exists() {
+                swept = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(swept, "the dead worker's directory was not swept");
     }
 }
 

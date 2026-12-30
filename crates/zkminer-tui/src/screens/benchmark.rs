@@ -915,12 +915,15 @@ fn render_score_and_controls(
 
     // Controls
     let dots = ".".repeat((state.tick_count as usize % 3) + 1);
-    let mut ctrl_spans: Vec<Span> = Vec::new();
-    ctrl_spans.extend(theme::keybind("[Esc]", " Cancel  "));
-    ctrl_spans.push(Span::styled(
-        format!("Benchmarking{dots}"),
-        Style::default().fg(theme::yellow()),
-    ));
+    // No key: a running benchmark cannot be cancelled (it once offered "[Esc] Cancel", which
+    // nothing handled). Said so, as new claims wait for it.
+    let ctrl_spans: Vec<Span> = vec![
+        Span::styled(
+            format!("Benchmarking{dots}"),
+            Style::default().fg(theme::yellow()),
+        ),
+        Span::styled("  no cancel: claims wait for it", theme::placeholder()),
+    ];
     let controls = Paragraph::new(vec![Line::from(ctrl_spans)]).block(
         Block::default()
             .borders(Borders::ALL)
@@ -1014,6 +1017,9 @@ mod tests {
         let screen: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
 
         assert!(screen.contains("Did not start"), "{screen}");
+        // No key is offered that nothing handles.
+        assert!(!screen.contains("[Esc]"), "{screen}");
+        assert!(screen.contains("no cancel: claims wait for it"), "{screen}");
         assert!(screen.contains(&problem), "{screen}");
         assert_eq!(state.activity_log.back().unwrap().message, problem);
     }

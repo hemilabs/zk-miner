@@ -19,6 +19,11 @@
 //!
 //! TLS is rustls (ring) with the compiled-in webpki roots, over the received socket, verifying the
 //! certificate against the URL's host name (or IP literal) as before.
+//!
+//! **Windows.** The broker is handed no socket: the miner relays each connection over a pipe
+//! (`connector::relay`), and HTTP and TLS run over the pipe end the broker receives. The second
+//! layer checks the peer the connector reported (the socket, and with it its own peer, stays in
+//! the miner); the miner sets the socket's options.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -42,6 +47,13 @@ use crate::lanes::{LanePermit, Lanes, Pacer, TokenBucket, WaitFlag};
 
 /// The shared, refreshable policy (with the host's connected prefixes and own addresses).
 pub type PolicyHandle = Arc<RwLock<EgressPolicy>>;
+
+/// What one of the broker's HTTP connections runs on: the socket the connector handed over
+/// (Linux); the pipe the miner relays the connection over (Windows).
+#[cfg(unix)]
+type Conn = tokio::net::TcpStream;
+#[cfg(windows)]
+type Conn = crate::connector::RelayedStream;
 
 const USER_AGENT: &str = "zkminer-witness-broker";
 /// How long an idle connection stays pooled.
@@ -183,10 +195,7 @@ impl Target {
         host_ok && uri.port_u16().unwrap_or(default) == self.port
     }
 
-    async fn connect(
-        &self,
-        uri: http::Uri,
-    ) -> Result<TokioIo<tokio::net::TcpStream>, ConnectFailed> {
+    async fn connect(&self, uri: http::Uri) -> Result<TokioIo<Conn>, ConnectFailed> {
         if !self.is_ours(&uri) {
             return Err(ConnectFailed::WrongDestination);
         }
@@ -200,18 +209,27 @@ impl Target {
             Err(_) => return Err(ConnectFailed::Connector(ConnectError::Timeout)),
         };
         // The socket's own peer, not the connector's word for it (they must agree).
+        #[cfg(unix)]
         let peer = stream.peer_addr()?;
+        #[cfg(unix)]
         if peer != reported {
             tracing::warn!(endpoint = %self.alias, "the connector's socket is not connected where it said");
             return Err(ConnectFailed::Floor(DenyReason::NoRoleEntry));
         }
+        // Windows: the socket stays in the miner, which relays it; its word is all there is.
+        #[cfg(windows)]
+        let peer = reported;
         if let Err(r) = self.check_peer(peer) {
             tracing::error!(endpoint = %self.alias, reason = ?r, "PAGE: the broker's floor refused a socket from the miner's connector");
             return Err(ConnectFailed::Floor(r));
         }
-        stream.set_nodelay(true)?;
-        stream.set_nonblocking(true)?;
-        Ok(TokioIo::new(tokio::net::TcpStream::from_std(stream)?))
+        #[cfg(unix)]
+        let stream = {
+            stream.set_nodelay(true)?;
+            stream.set_nonblocking(true)?;
+            tokio::net::TcpStream::from_std(stream)?
+        };
+        Ok(TokioIo::new(stream))
     }
 }
 
@@ -220,7 +238,7 @@ impl Target {
 struct ViaConnector(Arc<Target>);
 
 impl tower_service::Service<http::Uri> for ViaConnector {
-    type Response = TokioIo<tokio::net::TcpStream>;
+    type Response = TokioIo<Conn>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 

@@ -3,12 +3,12 @@
 //! its control and connector pipe ends inherited (`--handles`), the real connector served here
 //! with the broker's process as the peer. It passes its own self-test — in an AppContainer, a
 //! `connect` to a public address and to loopback refused, the endpoints' chain ids read over
-//! sockets the connector handed it with `WSADuplicateSocketW` — serves a job whose pipe the client
-//! duplicated into it (a blob spooled in the spool directory granted to it), and exits 0 when the
-//! control pipe closes.
+//! connections the connector made and relays over pipes whose ends it duplicated into the broker —
+//! serves a job whose pipe the client duplicated into it (a blob spooled in the spool directory
+//! granted to it), and exits 0 when the control pipe closes.
 //!
-//! The public-endpoint test reads Hemi testnet's chain id over HTTPS through a handed socket; it is
-//! skipped when this host cannot reach it directly.
+//! The public-endpoint test reads Hemi testnet's chain id over HTTPS through a relayed connection;
+//! it is skipped when this host cannot reach it directly.
 #![cfg(windows)]
 
 mod common;
@@ -54,12 +54,13 @@ async fn start_sandboxed(
     let config = dir.join("broker.toml");
     std::fs::write(&config, text).unwrap();
     grant(&config, &sid, Access::Read).unwrap();
-    let spool = dir.join("spool");
-    std::fs::create_dir_all(&spool).unwrap();
-    grant(&spool, &sid, Access::ReadWriteTree).unwrap();
+    // As the miner does: the broker's own directory inside `spool_dir`, and that alone, granted.
+    let work = zkminer_witness_broker::spool::work_dir(&dir.join("spool"));
+    std::fs::create_dir_all(&work).unwrap();
+    grant(&work, &sid, Access::ReadWriteTree).unwrap();
 
     let (control_miner, control_broker) = winpipe::pair().unwrap();
-    let (connector_miner, connector_broker) = winpipe::pair().unwrap();
+    let (connector_miner, connector_broker) = winpipe::connector_pair().unwrap();
     let child = spawn(
         Path::new(BROKER),
         Role::Broker,
@@ -119,6 +120,54 @@ async fn stop(s: Sandboxed) {
     );
 }
 
+/// In its AppContainer, but in a job with no memory cap (not as the miner starts it): the broker
+/// refuses to serve, before it reads its configuration, as it does outside an AppContainer.
+#[test]
+fn the_broker_refuses_to_serve_outside_a_confining_job() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sid = container_sid(Role::Broker).unwrap();
+    grant_program(Path::new(BROKER), &sid).unwrap();
+    let config = dir.path().join("broker.toml");
+    let (control_miner, control_broker) = winpipe::pair().unwrap();
+    let (connector_miner, connector_broker) = winpipe::connector_pair().unwrap();
+    let (mut said_read, said_write) = std::io::pipe().unwrap();
+    let child = zkminer_witness_winsandbox::spawn_with_stderr(
+        Path::new(BROKER),
+        Role::Broker,
+        Limits {
+            memory_bytes: None,
+            active_processes: 1,
+            cpu_weight: None,
+        },
+        &[
+            control_broker.as_raw_handle(),
+            connector_broker.as_raw_handle(),
+        ],
+        Some(said_write.as_raw_handle()),
+        |h| {
+            vec![
+                "--handles".into(),
+                format!("{},{}", h[0], h[1]).into(),
+                "--config".into(),
+                config.clone().into_os_string(),
+            ]
+        },
+    )
+    .unwrap();
+    drop((control_broker, connector_broker, said_write));
+    let code = wait_or_kill(&child, Duration::from_secs(20)).unwrap();
+    let mut said = String::new();
+    let _ = said_read.read_to_string(&mut said);
+    assert_eq!(code, Some(3), "{said}");
+    assert!(
+        said.contains("not confined by the broker's job") && said.contains("no memory limit"),
+        "{said}"
+    );
+    drop((control_miner, connector_miner));
+}
+
 fn sandbox_checks_pass(r: &zkminer_witness_broker::client::SelfTestResult) {
     for c in [
         SelfTestCheck::LandlockActive,
@@ -142,7 +191,7 @@ fn serving(content: Vec<u8>) -> impl Fn(TestRequest) -> TestResponse + Send + Sy
 }
 
 /// Developer mode, endpoints on loopback: the miner connects them, the AppContainer broker (which
-/// cannot reach loopback itself) uses the sockets it is handed.
+/// cannot reach loopback itself) uses the connections the miner relays for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_broker_binary_serves_in_its_app_container() {
     let dir = tempfile::tempdir().unwrap();
@@ -170,13 +219,13 @@ async fn the_broker_binary_serves_in_its_app_container() {
     assert!(
         r.checks
             .contains(&(SelfTestCheck::EndpointsReachable, true)),
-        "chain id over a handed socket: {r:?}"
+        "chain id over a relayed connection: {r:?}"
     );
     assert!(r.ok, "{r:?}");
     assert!(node.hits() >= 1);
 
-    // A job: its pipe duplicated into the broker; a blob fetched over a handed socket, spooled in
-    // the granted spool directory, and returned whole.
+    // A job: its pipe duplicated into the broker; a blob fetched over a relayed connection,
+    // spooled in the granted spool directory, and returned whole.
     let mut b = register(
         &s.client,
         1,
@@ -195,16 +244,21 @@ async fn the_broker_binary_serves_in_its_app_container() {
         b.recv().await.is_none(),
         "the broker closed its end of the job pipe"
     );
-    // Nothing is left in the spool directory (delete-on-close).
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("spool")).unwrap().count(),
-        0
-    );
+    // Nothing is left in the broker's directory (delete-on-close), and nothing was made beside it:
+    // the rest of `spool_dir` is not the broker's.
+    let spool = dir.path().join("spool");
+    let work = zkminer_witness_broker::spool::work_dir(&spool);
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+    let beside: Vec<_> = std::fs::read_dir(&spool)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(beside, vec![work]);
     stop(s).await;
 }
 
-/// Public mode against Hemi testnet over HTTPS: the TLS connection runs over a socket the miner
-/// connected and handed to the AppContainer broker.
+/// Public mode against Hemi testnet over HTTPS: the TLS connection runs, end to end in the
+/// AppContainer broker, over a socket the miner connected and relays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handed_socket_reaches_a_public_https_endpoint() {
     const HOST: &str = "testnet.rpc.hemi.network:443";
@@ -247,7 +301,7 @@ async fn a_handed_socket_reaches_a_public_https_endpoint() {
     assert!(
         r.checks
             .contains(&(SelfTestCheck::EndpointsReachable, true)),
-        "chain id over TLS on a handed socket: {r:?}"
+        "chain id over TLS on a relayed connection: {r:?}"
     );
     stop(s).await;
 }

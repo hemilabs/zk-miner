@@ -5,8 +5,12 @@
 //!   creates the version directory first, then downloads and extracts into it, and treats any
 //!   directory it finds as installed. A download cut short, as a first proof's watchdog cuts one
 //!   on a fresh host, therefore leaves a torn directory that every later Groth16 proof fails on
-//!   until someone deletes it. Here the artifacts are installed into a staging directory under a
-//!   lock and renamed into place once complete, and a torn directory is replaced.
+//!   until someone deletes it. Here the artifacts are installed (`circuit_install`: a pinned,
+//!   verified download kept until the install is in place) into a staging directory under a lock
+//!   and renamed into place once complete, and a torn directory is replaced. On Windows the lock,
+//!   the download and the staging directory are in a directory no Low process can open
+//!   (`zkminer_prover_protocol::windows_labels`), so none can stall the install or hold a file that
+//!   keeps its rename from going through.
 //! - **The stripped circuit**, where this host's `sp1-gpu-server` runs Groth16 in a helper process
 //!   (hemilabs `sp1` from v6.8.1, `--sp1-groth16-cpu-helper`). Building it reads the full circuit:
 //!   ~26 s and ~14 GiB at peak, once per host. The server takes its own host-wide final-wrap slot
@@ -72,25 +76,13 @@ pub(crate) fn warm_up(report: &mut Progress<'_>) -> Result<WarmupReport> {
         );
     }
     let started = Instant::now();
-    let installed = ensure_installed(&dir, |staging| {
-        // A worker that has run a requester's guest (or started its server) has no network: say so
-        // rather than fail inside the download.
-        if crate::network_denied() {
-            bail!(
-                "the Groth16 circuit artifacts are not installed in {}, and this worker cannot \
-                 download them: it has run a requester's guest, after which a worker has no \
-                 network. A fresh worker installs them in its warm-up",
-                dir.display()
-            );
-        }
-        let archive_bytes = archive_size();
-        report(DOWNLOADING, Some(0), archive_bytes);
-        with_progress(
-            report,
-            || sdk_progress(staging, archive_bytes),
-            || download(staging),
-        )
-    })?;
+    let layout = Layout::of(&dir)?;
+    let installed = ensure_installed(&dir, |staging| install_circuit(staging, &layout, report))?;
+    // In place: the download it was unpacked from is no longer needed. (A Low worker's warm-up
+    // cannot remove it, nor needs to: the install before it did.)
+    let downloaded = layout.archive_paths();
+    let _ = fs::remove_file(&downloaded.archive);
+    let _ = fs::remove_file(&downloaded.part);
     let mut summary = format!(
         "Groth16 circuit artifacts {} ({}, {:.0?})",
         installed.describe(),
@@ -122,17 +114,56 @@ pub(crate) fn warm_up(report: &mut Progress<'_>) -> Result<WarmupReport> {
 }
 
 /// `~/.sp1/bin/sp1-gpu-server` (`.exe` on Windows), where the SDK runs it from. The home directory
-/// is found as the SDK finds it: `HOME`, or on Windows, which does not set it, `USERPROFILE`.
+/// is found as the SDK finds it ([`sdk_home`]).
 pub(crate) fn server_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()))
-        .ok_or_else(|| anyhow!("$HOME is not set"))?;
-    Ok(PathBuf::from(home).join(".sp1/bin").join(format!(
-        "{}{}",
-        server_name(),
-        std::env::consts::EXE_SUFFIX
-    )))
+    let home = sdk_home(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        cfg!(windows),
+    )?;
+    Ok(home
+        .join(".sp1/bin")
+        .join(format!("{}{}", server_name(), std::env::consts::EXE_SUFFIX)))
+}
+
+/// The home directory the SDK runs the server from, given `HOME` and `USERPROFILE`: `HOME`, or on
+/// Windows, which does not set it, `USERPROFILE`. On Windows (`windows`) a `HOME` that is not
+/// `USERPROFILE` (compared as Windows does, ignoring case) is refused: the miner's home is the
+/// profile, and `%USERPROFILE%\.sp1\bin` is what it installs the server into and `zkminer doctor`
+/// checks (and what it sets every worker's `HOME` to). A `HOME` set elsewhere would have the SDK
+/// run a server from a directory nothing checks.
+fn sdk_home(
+    home: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+    windows: bool,
+) -> Result<PathBuf> {
+    let home = home.filter(|home| !home.is_empty());
+    let profile = profile.filter(|profile| !profile.is_empty());
+    if windows {
+        if let (Some(home), Some(profile)) = (&home, &profile) {
+            let key = |p: &std::ffi::OsString| {
+                p.to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .replace('/', "\\")
+                    .to_lowercase()
+            };
+            if key(home) != key(profile) {
+                return Err(anyhow!(
+                    "HOME ({}) is not this user's profile ({}): the SP1 SDK would run \
+                     sp1-gpu-server from below HOME, where the miner neither installs nor checks \
+                     it. Unset HOME",
+                    PathBuf::from(home).display(),
+                    PathBuf::from(profile).display()
+                ));
+            }
+        }
+    }
+    home.or(profile).map(PathBuf::from).ok_or_else(|| {
+        anyhow!(
+            "$HOME is not set, and the SP1 SDK requires it to locate ~/.sp1/bin/sp1-gpu-server \
+             (it panics without it)"
+        )
+    })
 }
 
 /// The build of `sp1-gpu-server` this worker's SDK runs: `SP1_GPU_SERVER_NAME` (set by the dispatcher
@@ -182,6 +213,8 @@ pub(crate) enum Installed {
     /// Another worker on this host installed them while this one waited for the lock.
     ByAnother,
     Downloaded,
+    /// An earlier attempt finished the install but could not move it into place; this one did.
+    Resumed,
 }
 
 impl Installed {
@@ -190,8 +223,155 @@ impl Installed {
             Installed::AlreadyPresent => "already installed",
             Installed::ByAnother => "installed by another worker",
             Installed::Downloaded => "downloaded",
+            Installed::Resumed => "moved into place from an earlier attempt",
         }
     }
+}
+
+/// Where an install of a circuit directory keeps its lock, its download and its staging
+/// directories: on Windows in [`WORK_DIR`] beside the circuit, which no Low process can open
+/// (`zkminer_prover_protocol::windows_labels`); elsewhere beside the circuit, as before (the lock
+/// is the one the macOS kit's installer takes too).
+pub(crate) struct Layout {
+    /// The directory holding the circuit directory, `~/.sp1/circuits/groth16`.
+    parent: PathBuf,
+    /// The circuit directory's name, the version.
+    name: String,
+    work: PathBuf,
+}
+
+/// The work directory's name, in the circuit directory's parent (Windows).
+#[cfg(windows)]
+const WORK_DIR: &str = ".zkminer-install";
+
+impl Layout {
+    pub(crate) fn of(dir: &Path) -> Result<Layout> {
+        let parent = dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| anyhow!("{} has no parent directory", dir.display()))?
+            .to_path_buf();
+        let name = dir
+            .file_name()
+            .ok_or_else(|| anyhow!("{} has no name", dir.display()))?
+            .to_string_lossy()
+            .into_owned();
+        #[cfg(windows)]
+        let work = parent.join(WORK_DIR);
+        #[cfg(not(windows))]
+        let work = parent.clone();
+        Ok(Layout { parent, name, work })
+    }
+
+    fn lock(&self) -> PathBuf {
+        self.work
+            .join(format!(".{}.zkminer-install.lock", self.name))
+    }
+
+    /// The download: verified, and while it streams (the macOS kit's `.part` name).
+    pub(crate) fn archive_paths(&self) -> crate::circuit_install::ArchivePaths {
+        let archive = self.work.join(format!(".{}-groth16.tar.gz", self.name));
+        let part = self
+            .work
+            .join(format!(".{}-groth16.tar.gz.part", self.name));
+        crate::circuit_install::ArchivePaths { archive, part }
+    }
+
+    fn staging_prefix(&self) -> String {
+        format!(".{}.staging.", self.name)
+    }
+
+    /// Where staging directories may be: the work directory, and on Windows also the circuit's
+    /// parent, where an older worker staged.
+    fn staging_dirs(&self) -> Vec<&Path> {
+        let mut dirs = vec![self.work.as_path()];
+        if self.parent != self.work {
+            dirs.push(&self.parent);
+        }
+        dirs
+    }
+}
+
+/// How long an install waits for another to finish before giving up: below the miner's one-hour
+/// bound on a warm-up, so the reason is this and not the bound. Another install of the same host
+/// holds the lock for its whole download and unpack.
+const LOCK_WAIT: Duration = Duration::from_secs(50 * 60);
+
+/// The waits between attempts to rename a finished install into place. On Windows a directory
+/// cannot be renamed while any file in it is open, and something may open the new files just
+/// then (an antivirus scan, an indexer): about a minute in all. Elsewhere a rename that fails does
+/// not succeed on retry.
+#[cfg(windows)]
+const MOVE_RETRIES: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(8),
+    Duration::from_secs(8),
+    Duration::from_secs(8),
+    Duration::from_secs(8),
+    Duration::from_secs(8),
+];
+#[cfg(not(windows))]
+const MOVE_RETRIES: &[Duration] = &[];
+
+/// Installs the circuit into the empty directory `staging`: the verified download an earlier
+/// attempt kept, else a new one, unpacked once there is room for it (`circuit_install`).
+fn install_circuit(staging: &Path, layout: &Layout, report: &mut Progress<'_>) -> Result<()> {
+    use crate::circuit_install::{
+        check_room, download_archive, fetch_archive, unpack, ARCHIVE, ARCHIVE_BYTES, CHECKING,
+        DOWNLOADING, UNPACKED_BYTES, UNPACKING,
+    };
+    let paths = layout.archive_paths();
+    let hashed = std::sync::atomic::AtomicU64::new(0);
+    report(
+        if paths.archive.exists() {
+            CHECKING
+        } else {
+            DOWNLOADING
+        },
+        Some(0),
+        Some(ARCHIVE_BYTES),
+    );
+    with_progress(
+        report,
+        || {
+            if paths.part.exists() {
+                (
+                    DOWNLOADING,
+                    Some(size_on_disk(&paths.part)),
+                    Some(ARCHIVE_BYTES),
+                )
+            } else {
+                let done = hashed.load(std::sync::atomic::Ordering::Relaxed);
+                (CHECKING, Some(done), Some(ARCHIVE_BYTES))
+            }
+        },
+        || {
+            fetch_archive(&paths, ARCHIVE, &hashed, |part| {
+                // A worker that has run a requester's guest (or started its server) has no
+                // network: say so rather than fail inside the download.
+                if crate::network_denied() {
+                    bail!(
+                        "the Groth16 circuit artifacts are not installed, and this worker cannot \
+                         download them: it has run a requester's guest, after which a worker has \
+                         no network. A fresh worker installs them in its warm-up"
+                    );
+                }
+                download_archive(part)
+            })
+        },
+    )?;
+    check_room(staging, UNPACKED_BYTES, &paths.archive)?;
+    report(UNPACKING, Some(0), Some(UNPACKED_BYTES));
+    with_progress(
+        report,
+        || (UNPACKING, Some(size_on_disk(staging)), Some(UNPACKED_BYTES)),
+        || unpack(&paths.archive, staging),
+    )
 }
 
 /// Whether `dir` holds a complete set of Groth16 circuit artifacts: one the SDK too takes as
@@ -205,36 +385,54 @@ pub(crate) fn is_complete(dir: &Path) -> bool {
 const SDK_DOWNLOAD_STALE: Duration = Duration::from_secs(60 * 60);
 
 /// Makes `dir` a complete artifact directory, running `install` (which fills the empty directory
-/// it is given) if it is not one. One installer at a time per host; see the module docs.
+/// it is given) if it is not one. One installer at a time per host; see the module docs. A finished
+/// install that cannot be moved into place is kept, never removed, and the next call moves it.
 pub(crate) fn ensure_installed(
     dir: &Path,
     install: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Installed> {
+    ensure_installed_with(dir, install, MOVE_RETRIES, LOCK_WAIT)
+}
+
+/// [`ensure_installed`] with its waits given: between attempts to move the install into place
+/// (`move_retries`), and for another install's lock (`lock_wait`).
+fn ensure_installed_with(
+    dir: &Path,
+    install: impl FnOnce(&Path) -> Result<()>,
+    move_retries: &[Duration],
+    lock_wait: Duration,
+) -> Result<Installed> {
     if is_complete(dir) {
+        open_to_low_workers(dir)?;
         return Ok(Installed::AlreadyPresent);
     }
-    let parent = dir
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| anyhow!("{} has no parent directory", dir.display()))?;
-    let name = dir
-        .file_name()
-        .ok_or_else(|| anyhow!("{} has no name", dir.display()))?
-        .to_string_lossy()
-        .into_owned();
-    fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
-    let _lock = lock(&parent.join(format!(".{name}.zkminer-install.lock")))?;
+    let layout = Layout::of(dir)?;
+    fs::create_dir_all(&layout.parent)
+        .with_context(|| format!("cannot create {}", layout.parent.display()))?;
+    #[cfg(windows)]
+    zkminer_prover_protocol::windows_labels::make_closed_to_low(&layout.work).with_context(
+        || {
+            format!(
+                "cannot make {} a directory no Low process can open, for the install",
+                layout.work.display()
+            )
+        },
+    )?;
+    let _lock = lock(&layout.lock(), lock_wait)?;
     if is_complete(dir) {
+        open_to_low_workers(dir)?;
         return Ok(Installed::ByAnother);
     }
 
     // With the lock held nothing else is installing, so whatever is here is debris: a torn
     // install at `dir`, and staging directories of an installer that died, with their SDK locks.
+    // But never a staging directory that holds a finished install, which a move into place that
+    // failed left: that one is moved into place instead.
     if dir.exists() {
         tracing::warn!("{} is an incomplete install; replacing it", dir.display());
         fs::remove_dir_all(dir).with_context(|| format!("cannot remove {}", dir.display()))?;
     }
-    let staging_prefix = format!(".{name}.staging.");
+    let staging_prefix = layout.staging_prefix();
     // The SDK's installer locks `.<name of the directory it installs>.lock` beside that directory
     // and keeps the file, so every installer locks one inode. Here that directory is a staging
     // directory named for one process: its lock file is never taken again.
@@ -242,60 +440,136 @@ pub(crate) fn ensure_installed(
     // And the SDK's own download directories, which a server killed mid-download (inside a proof)
     // leaves beside the install, up to 6-14 GB each (review I-1): once nothing has written to one
     // for an hour.
-    let sdk_download_prefix = zkminer_prover_protocol::sp1_circuit::sdk_download_prefix(&name);
-    for entry in fs::read_dir(parent)?.flatten() {
-        let entry_name = entry.file_name();
-        let entry_name = entry_name.to_string_lossy();
-        if entry_name.starts_with(&staging_prefix) {
-            let _ = fs::remove_dir_all(entry.path());
-        } else if entry_name.starts_with(&sdk_lock_prefix) {
-            let _ = fs::remove_file(entry.path());
-        } else if entry_name.starts_with(&sdk_download_prefix)
-            && is_stale(&entry.path(), SDK_DOWNLOAD_STALE)
-        {
-            tracing::info!(
-                "removing {}, a download a killed proof left",
-                entry.path().display()
-            );
-            let _ = fs::remove_dir_all(entry.path());
+    let sdk_download_prefix =
+        zkminer_prover_protocol::sp1_circuit::sdk_download_prefix(&layout.name);
+    let mut finished = None;
+    for staging_dir in layout.staging_dirs() {
+        for entry in fs::read_dir(staging_dir)?.flatten() {
+            let entry_name = entry.file_name();
+            let entry_name = entry_name.to_string_lossy();
+            if entry_name.starts_with(&staging_prefix) {
+                if finished.is_none() && is_complete(&entry.path()) {
+                    finished = Some(entry.path());
+                } else {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            } else if entry_name.starts_with(&sdk_lock_prefix) {
+                let _ = fs::remove_file(entry.path());
+            } else if entry_name.starts_with(&sdk_download_prefix)
+                && is_stale(&entry.path(), SDK_DOWNLOAD_STALE)
+            {
+                tracing::info!(
+                    "removing {}, a download a killed proof left",
+                    entry.path().display()
+                );
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
 
-    let staging_name = format!("{staging_prefix}{}", std::process::id());
-    let staging = parent.join(&staging_name);
-    let sdk_lock = parent.join(format!(".{staging_name}.lock"));
-    fs::create_dir(&staging).with_context(|| format!("cannot create {}", staging.display()))?;
-    let installed = install(&staging).and_then(|()| {
-        if is_complete(&staging) {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "the download into {} is incomplete",
+    let (staging, installed) = match finished {
+        Some(staging) => {
+            tracing::info!(
+                "{} holds the Groth16 circuit an earlier attempt installed but could not move \
+                 into place; moving it now",
                 staging.display()
-            ))
+            );
+            (staging, Installed::Resumed)
         }
-    });
-    if let Err(e) = installed {
-        let _ = fs::remove_dir_all(&staging);
-        let _ = fs::remove_file(&sdk_lock);
-        return Err(e);
-    }
-    let renamed = fs::rename(&staging, dir);
-    let _ = fs::remove_file(&sdk_lock);
-    if let Err(e) = renamed {
-        let _ = fs::remove_dir_all(&staging);
+        None => {
+            let staging = layout
+                .work
+                .join(format!("{staging_prefix}{}", std::process::id()));
+            fs::create_dir(&staging)
+                .with_context(|| format!("cannot create {}", staging.display()))?;
+            let filled = install(&staging).and_then(|()| {
+                if is_complete(&staging) {
+                    Ok(())
+                } else {
+                    Err(anyhow!(
+                        "the install into {} is incomplete",
+                        staging.display()
+                    ))
+                }
+            });
+            if let Err(e) = filled {
+                // Not a finished install: the verified download, if there was one, is kept apart.
+                let _ = fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+            (staging, Installed::Downloaded)
+        }
+    };
+    if let Err(e) = move_into_place(&staging, dir, move_retries) {
         // Something that does not take this lock (an SDK installing during a proof) got there
         // first. Fine if what it left is complete.
         if is_complete(dir) {
+            let _ = fs::remove_dir_all(&staging);
+            open_to_low_workers(dir)?;
             return Ok(Installed::ByAnother);
         }
-        return Err(e).with_context(|| format!("cannot move the artifacts to {}", dir.display()));
+        return Err(e.context(format!(
+            "the finished install is kept in {}, and the next attempt moves it into place",
+            staging.display()
+        )));
     }
-    Ok(Installed::Downloaded)
+    open_to_low_workers(dir)?;
+    Ok(installed)
 }
 
-const DOWNLOADING: &str = "Downloading the Groth16 circuit (first run)";
-const UNPACKING: &str = "Unpacking the Groth16 circuit (first run)";
+/// Renames the finished install `staging` to `dir`, trying again after each of `retries` while the
+/// rename is refused (see [`MOVE_RETRIES`]).
+fn move_into_place(staging: &Path, dir: &Path, retries: &[Duration]) -> Result<()> {
+    let mut waits = retries.iter();
+    loop {
+        let refused = match fs::rename(staging, dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        match waits.next() {
+            Some(wait) if !dir.exists() => {
+                tracing::debug!(
+                    "cannot move {} to {} yet ({refused}); trying again in {wait:?}",
+                    staging.display(),
+                    dir.display()
+                );
+                std::thread::sleep(*wait);
+            }
+            _ => {
+                return Err(anyhow::Error::new(refused).context(format!(
+                    "the Groth16 circuit {} at {}",
+                    zkminer_prover_protocol::setup_failure::MOVE,
+                    dir.display()
+                )))
+            }
+        }
+    }
+}
+
+/// On Windows, makes the installed circuit at `dir` readable by Low workers again: what was moved
+/// out of the work directory took its label along (`windows_labels::open_to_low`). A Low worker
+/// cannot change it, and needs not: the install before its warm-up did. Elsewhere nothing to do.
+fn open_to_low_workers(dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use zkminer_prover_protocol::windows_labels;
+        if windows_labels::closed_to_low(dir)
+            .with_context(|| format!("cannot read the label of {}", dir.display()))?
+        {
+            windows_labels::open_to_low(dir).with_context(|| {
+                format!(
+                    "the Groth16 circuit is installed in {}, but cannot be opened to the Low \
+                     workers that prove with it",
+                    dir.display()
+                )
+            })?;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = dir;
+    Ok(())
+}
+
 /// How often a long step's progress is reported.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
@@ -323,79 +597,6 @@ fn with_progress<T: Send>(
     })
 }
 
-/// Where the SDK's install into `staging` is. It downloads `artifacts.tar.gz` into a sibling
-/// `<staging>.incomplete.*` folder, unpacks it there, then renames that folder to `staging`.
-fn sdk_progress(
-    staging: &Path,
-    archive_bytes: Option<u64>,
-) -> (&'static str, Option<u64>, Option<u64>) {
-    let prefix = format!(
-        "{}.incomplete.",
-        staging
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    );
-    let work = staging
-        .parent()
-        .and_then(|parent| fs::read_dir(parent).ok())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .map(|entry| entry.path());
-    let Some(work) = work else {
-        return (DOWNLOADING, Some(0), archive_bytes);
-    };
-    let archive = work.join("artifacts.tar.gz");
-    let archive_done = size_on_disk(&archive);
-    let unpacking = fs::read_dir(&work)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| entry.file_name() != "artifacts.tar.gz");
-    if unpacking {
-        let unpacked = size_on_disk(&work).saturating_sub(archive_done);
-        (UNPACKING, Some(unpacked), None)
-    } else {
-        (DOWNLOADING, Some(archive_done), archive_bytes)
-    }
-}
-
-/// The size of the archive the SDK downloads, asked of the server, for a progress bar.
-fn archive_size() -> Option<u64> {
-    let url = format!(
-        "{}/{}-groth16.tar.gz",
-        sp1_prover::build::CIRCUIT_ARTIFACTS_URL_BASE,
-        sp1_prover::SP1_CIRCUIT_VERSION.trim()
-    );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    runtime.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .ok()?;
-        let response = client
-            .head(&url)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?;
-        // The header, not `content_length()`: for a HEAD reply that is the empty body's size, 0.
-        response
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)?
-            .to_str()
-            .ok()?
-            .parse()
-            .ok()
-    })
-}
-
 /// Bytes in `path`, a file or a directory tree; what cannot be read counts as nothing.
 fn size_on_disk(path: &Path) -> u64 {
     let Ok(meta) = fs::metadata(path) else {
@@ -410,22 +611,6 @@ fn size_on_disk(path: &Path) -> u64 {
         .flatten()
         .map(|entry| size_on_disk(&entry.path()))
         .sum()
-}
-
-/// The SDK's download and extraction, into `staging`.
-fn download(staging: &Path) -> Result<()> {
-    tracing::info!(
-        "downloading the Groth16 circuit artifacts (~8 GB) into {}",
-        staging.display()
-    );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("cannot start a runtime for the download")?;
-    runtime.block_on(sp1_sdk::install::install_circuit_artifacts(
-        staging.to_path_buf(),
-        "groth16",
-    ))
 }
 
 /// Whether nothing in `dir` (itself or its entries, one level down) was modified in the last `age`.
@@ -447,14 +632,15 @@ fn is_stale(dir: &Path, age: Duration) -> bool {
 }
 
 /// An exclusive lock on `path`, held until the file is dropped: `flock` on Unix, `LockFileEx` on
-/// Windows (std's `File::lock`).
-fn lock(path: &Path) -> Result<File> {
-    #[cfg(unix)]
-    use std::os::unix::io::AsRawFd;
+/// Windows. Waits at most `wait` for another holder, then fails naming the file: a holder that
+/// never lets go (a stuck install, or a process that only opened the file to lock it) stalls one
+/// attempt, not the warm-up for good.
+fn lock(path: &Path, wait: Duration) -> Result<File> {
     let mut options = fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
     // Readable by its owner only: `flock` needs no write access, so a lock file another account can
     // open is one it can hold, stalling every install here (on a Mac every account shares `staff`).
+    // On Windows the work directory keeps Low processes from opening it (`Layout`).
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options
@@ -465,22 +651,56 @@ fn lock(path: &Path) -> Result<File> {
         use std::os::unix::fs::PermissionsExt;
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    #[cfg(unix)]
+    let give_up = Instant::now() + wait;
+    let mut told = false;
     loop {
-        // SAFETY: flock on a descriptor we own.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        if try_lock(&file).with_context(|| format!("cannot lock {}", path.display()))? {
             return Ok(file);
         }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(err).with_context(|| format!("cannot lock {}", path.display()));
+        if Instant::now() >= give_up {
+            bail!(
+                "{} ({} for {:.0?})",
+                zkminer_prover_protocol::setup_failure::LOCK,
+                path.display(),
+                wait
+            );
+        }
+        if !told {
+            tracing::info!(
+                "waiting for another install of the Groth16 circuit to finish (its lock is {})",
+                path.display()
+            );
+            told = true;
+        }
+        std::thread::sleep(Duration::from_secs(1).min(wait));
+    }
+}
+
+/// One try at an exclusive lock on `file`: whether it was taken.
+fn try_lock(file: &File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            // SAFETY: flock on a descriptor we own.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(true);
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => return Ok(false),
+                _ => return Err(err),
+            }
         }
     }
     #[cfg(windows)]
     {
-        file.lock()
-            .with_context(|| format!("cannot lock {}", path.display()))?;
-        Ok(file)
+        match file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(fs::TryLockError::WouldBlock) => Ok(false),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
     }
 }
 
@@ -506,6 +726,7 @@ fn prepare_stripped_circuit(server: &Path, build_dir: &Path) -> Result<()> {
         Outcome::Ran {
             success: false,
             stderr,
+            ..
         } => {
             bail!("building the stripped circuit failed: {}", stderr.trim())
         }
@@ -545,6 +766,41 @@ impl Drop for TestDir {
 
 #[cfg(test)]
 mod tests {
+    /// The SDK's home: `HOME`, else `USERPROFILE`; on Windows a `HOME` that is not the profile is
+    /// refused (case and a trailing separator aside), elsewhere taken.
+    #[test]
+    fn the_sdk_home_is_the_profile_on_windows() {
+        use super::sdk_home;
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        let profile = os(r"C:\Users\miner");
+        assert_eq!(
+            sdk_home(None, profile.clone(), true).unwrap(),
+            std::path::PathBuf::from(r"C:\Users\miner")
+        );
+        assert_eq!(
+            sdk_home(os(""), profile.clone(), true).unwrap(),
+            std::path::PathBuf::from(r"C:\Users\miner")
+        );
+        assert_eq!(
+            sdk_home(os(r"c:/users/MINER/"), profile.clone(), true).unwrap(),
+            std::path::PathBuf::from(r"c:/users/MINER/")
+        );
+        let err = sdk_home(os(r"D:\elsewhere"), profile.clone(), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not this user's profile"), "{err}");
+        assert_eq!(
+            sdk_home(os("/home/miner"), os("/other"), false).unwrap(),
+            std::path::PathBuf::from("/home/miner")
+        );
+        assert_eq!(
+            sdk_home(os(r"D:\elsewhere"), None, true).unwrap(),
+            std::path::PathBuf::from(r"D:\elsewhere")
+        );
+        let err = sdk_home(None, None, false).unwrap_err().to_string();
+        assert!(err.contains("HOME"), "{err}");
+    }
+
     /// The server a worker runs: the variable's, else the platform's (SP1 Metal port ZS1: the Metal
     /// build on a Mac, the CUDA build elsewhere), and the build behind the confining shim's name.
     #[test]
@@ -572,17 +828,9 @@ mod tests {
         }
     }
 
-    /// The size the progress bar divides by, from the real server. Run by hand:
-    /// `cargo test -p zkminer-prove-sp1 archive_size -- --ignored`.
-    #[test]
-    #[ignore = "asks SP1's download server"]
-    fn the_archive_size_comes_from_the_server() {
-        let bytes = super::archive_size().expect("the server gives the archive's size");
-        assert!(bytes > 1_000_000_000, "{bytes} bytes");
-    }
-
     use super::*;
     use std::cell::Cell;
+    use zkminer_prover_protocol::setup_failure;
 
     /// The miner's copy of the circuit version is the pinned SDK's.
     #[test]
@@ -608,8 +856,12 @@ mod tests {
         }
         let old = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
         for p in [stale.join("artifacts.tar.gz"), stale.clone()] {
-            fs::File::options()
-                .write(true)
+            let mut options = fs::File::options();
+            options.write(true);
+            // Windows opens a directory only with backup semantics (FILE_FLAG_BACKUP_SEMANTICS).
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0200_0000);
+            options
                 .open(&p)
                 .or_else(|_| fs::File::open(&p))
                 .unwrap()
@@ -632,38 +884,175 @@ mod tests {
         Ok(())
     }
 
-    /// The lock file the SDK's installer keeps beside the directory it installs into.
-    fn sdk_lock_beside(dir: &Path) -> Result<()> {
-        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        Ok(fs::write(
-            dir.parent().unwrap().join(format!(".{name}.lock")),
-            b"",
-        )?)
-    }
-
-    fn staging_leftovers(root: &Path) -> Vec<String> {
-        fs::read_dir(root)
-            .unwrap()
-            .flatten()
+    /// What is left of staging directories for `dir`'s install: in its parent and in the work
+    /// directory.
+    fn staging_leftovers(dir: &Path) -> Vec<String> {
+        let layout = Layout::of(dir).unwrap();
+        layout
+            .staging_dirs()
+            .into_iter()
+            .filter_map(|d| fs::read_dir(d).ok())
+            .flat_map(|entries| entries.flatten())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains("staging"))
             .collect()
     }
 
-    /// The SDK keeps its install lock beside the staging directory it was given: a successful
-    /// install takes it away with the staging directory.
     #[test]
-    fn a_successful_install_leaves_no_staging_lock() {
+    fn a_successful_install_leaves_no_staging_behind() {
         let root = TestDir::new();
         let dir = root.path().join("v6.0.0");
-        let outcome = ensure_installed(&dir, |staging| {
-            sdk_lock_beside(staging)?;
-            fill(staging)
+        let outcome = ensure_installed(&dir, fill);
+        assert_eq!(outcome.unwrap(), Installed::Downloaded);
+        assert!(is_complete(&dir));
+        let leftovers = staging_leftovers(&dir);
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A staging directory that holds a finished install (an earlier attempt could not move it into
+    /// place) is moved into place, not removed and installed again.
+    #[test]
+    fn a_finished_install_left_in_staging_is_moved_into_place() {
+        let root = TestDir::new();
+        let dir = root.path().join("v6.0.0");
+        let layout = Layout::of(&dir).unwrap();
+        fs::create_dir_all(&layout.work).unwrap();
+        let staged = layout
+            .work
+            .join(format!("{}999999", layout.staging_prefix()));
+        fs::create_dir(&staged).unwrap();
+        fill(&staged).unwrap();
+        let outcome = ensure_installed(&dir, |_| panic!("installed again"));
+        assert_eq!(outcome.unwrap(), Installed::Resumed);
+        assert!(is_complete(&dir));
+        assert!(staging_leftovers(&dir).is_empty());
+    }
+
+    /// A lock another holder keeps is waited for, at most the time given, and the refusal names the
+    /// file; once let go it is taken.
+    #[test]
+    fn a_held_install_lock_is_waited_for_a_bounded_time() {
+        let root = TestDir::new();
+        let path = root.path().join(".v6.0.0.zkminer-install.lock");
+        let held = lock(&path, Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        let err = lock(&path, Duration::from_millis(1500)).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(setup_failure::LOCK) && text.contains(".v6.0.0.zkminer-install.lock"),
+            "{text}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(1500));
+        drop(held);
+        lock(&path, Duration::from_secs(1)).unwrap();
+    }
+
+    /// Windows: a directory cannot be renamed while a file in it is open, even through a handle that
+    /// asked for no access (what `fs::metadata` opens). The rename is tried again, and an install
+    /// whose file is let go meanwhile moves into place; one held for good stays where it is,
+    /// finished, and the next attempt moves it without installing again.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_file_delays_the_move_but_never_loses_the_install() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::{Arc, Mutex};
+        let hold = |staging: &Path| {
+            fs::OpenOptions::new()
+                .access_mode(0)
+                .open(staging.join(REQUIRED_FILES[0]))
+        };
+
+        // Let go while the rename is being retried.
+        let root = TestDir::new();
+        let dir = root.path().join("v6.0.0");
+        let held: Arc<Mutex<Option<File>>> = Arc::default();
+        let outcome = std::thread::scope(|scope| {
+            let release = {
+                let held = held.clone();
+                scope.spawn(move || {
+                    while held.lock().unwrap().is_none() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                    held.lock().unwrap().take();
+                })
+            };
+            let outcome = ensure_installed_with(
+                &dir,
+                |staging| {
+                    fill(staging)?;
+                    *held.lock().unwrap() = Some(hold(staging)?);
+                    Ok(())
+                },
+                &[Duration::from_millis(100); 20],
+                Duration::from_secs(5),
+            );
+            release.join().unwrap();
+            outcome
         });
         assert_eq!(outcome.unwrap(), Installed::Downloaded);
         assert!(is_complete(&dir));
-        let leftovers = staging_leftovers(root.path());
-        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // Held through every retry.
+        let root = TestDir::new();
+        let dir = root.path().join("v6.0.0");
+        let mut kept = None;
+        let err = ensure_installed_with(
+            &dir,
+            |staging| {
+                fill(staging)?;
+                kept = Some(hold(staging)?);
+                Ok(())
+            },
+            &[Duration::from_millis(20); 3],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(setup_failure::MOVE) && text.contains("is kept in"),
+            "{text}"
+        );
+        assert!(!dir.exists());
+        assert_eq!(
+            staging_leftovers(&dir).len(),
+            1,
+            "the finished install is kept"
+        );
+        drop(kept);
+        let again = ensure_installed_with(
+            &dir,
+            |_| panic!("installed again"),
+            &[],
+            Duration::from_secs(5),
+        );
+        assert_eq!(again.unwrap(), Installed::Resumed);
+        assert!(is_complete(&dir));
+        assert!(staging_leftovers(&dir).is_empty());
+    }
+
+    /// Windows: the install works in a directory no Low process can open, and what it moves into
+    /// place is open to the Low workers again.
+    #[cfg(windows)]
+    #[test]
+    fn the_install_works_where_no_low_process_can_open_it() {
+        use zkminer_prover_protocol::windows_labels::closed_to_low;
+        let root = TestDir::new();
+        let dir = root.path().join("v6.0.0");
+        let layout = Layout::of(&dir).unwrap();
+        let mut staged_in = None;
+        let outcome = ensure_installed(&dir, |staging| {
+            staged_in = Some(staging.to_path_buf());
+            assert!(closed_to_low(staging).unwrap());
+            fill(staging)
+        });
+        assert_eq!(outcome.unwrap(), Installed::Downloaded);
+        assert!(staged_in.unwrap().starts_with(&layout.work));
+        assert!(closed_to_low(&layout.work).unwrap());
+        assert!(closed_to_low(&layout.lock()).unwrap());
+        for path in [dir.clone(), dir.join(REQUIRED_FILES[0])] {
+            assert!(!closed_to_low(&path).unwrap(), "{}", path.display());
+        }
     }
 
     /// Every file but the SDK's marker: the SDK would download the artifacts again, inside a proof,
@@ -725,18 +1114,12 @@ mod tests {
         fs::create_dir(&stale).unwrap();
         fs::write(root.path().join("..v6.0.0.staging.999999.lock"), b"").unwrap();
         let failed = ensure_installed(&dir, |staging| {
-            sdk_lock_beside(staging)?;
             fs::write(staging.join("groth16_pk.bin"), b"half")?;
             Err(anyhow!("connection reset"))
         });
         assert!(format!("{:#}", failed.unwrap_err()).contains("connection reset"));
         assert!(!dir.exists());
-        let leftovers: Vec<_> = fs::read_dir(root.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains("staging"))
-            .collect();
+        let leftovers = staging_leftovers(&dir);
         assert!(leftovers.is_empty(), "{leftovers:?}");
 
         // And a download that "succeeds" without every file is not published either.

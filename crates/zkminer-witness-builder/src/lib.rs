@@ -50,7 +50,7 @@ mod runner;
 pub mod winpipe;
 
 pub use cli::{
-    main_with_fds, parse_args, split_handles, Args, OwnedIo, RunnerFds, HANDLES_FLAG,
+    answer_build, main_with_fds, parse_args, split_handles, Args, OwnedIo, RunnerFds, HANDLES_FLAG,
     MAX_CONTEXT_BYTES,
 };
 pub use host::{FUEL_PER_BYTE, FUEL_PER_FETCH, FUEL_PER_HOST_CALL};
@@ -59,3 +59,13 @@ pub use prepass::{
 };
 pub use runner::{run, BrokerChannel, RunnerConfig, RunnerIo, DEADLINE_GRACE};
 pub use zkminer_witness::ipc::BuilderSummary;
+
+#[cfg(all(test, windows))]
+mod windows_manifest_tests {
+    /// This test program, linked by the crate's build script as the crate's program is, embeds the
+    /// manifest and runs with UTF-8 as its code page.
+    #[test]
+    fn this_program_embeds_the_windows_manifest() {
+        zkminer_prover_protocol::windows_program::this_program_runs_as_built().unwrap();
+    }
+}

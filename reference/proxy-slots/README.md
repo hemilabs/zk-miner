@@ -6,7 +6,7 @@
 | path | what |
 |---|---|
 | `statement/` | `hemiprove-proxy-slots`: the statement as one function, `run(input) -> journal`, plus the requester's helpers. `no_std`; shared by the guest, the builder and tooling. |
-| `guest/` | the risc0 guest: reads its input, runs the statement, commits the journal with one `commit_slice` or panics. Its own workspace and lockfile, like every guest in this repository, on risc0-zkvm 3.1.0 (see "The risc0 version"). |
+| `guest/` | the risc0 guest: reads its input, runs the statement, commits the journal with one `commit_slice` or panics. Its own workspace and lockfile, like every guest in this repository, on risc0-zkvm 3.2.0 (see "The risc0 version"). |
 | `methods/` | builds the guests with risc0-build; the executor, end-to-end, lint, keccak-batch and `simulate --adversarial` tests; `examples/export-guest.rs` writes a guest's program binary and prints its image id. |
 | `lint-control/` | a guest that does everything the lints forbid, so the lint checks are shown to catch it. Never deployed. |
 | `hostdep/` | a test guest whose journal depends on host inputs (`sys_rand`, the keccak po2) or echoes `W`, for `simulate --adversarial`'s tests, and runs keccak through the batcher. Never deployed. |
@@ -103,7 +103,8 @@ both sides (`methods/tests/keccak_batches.rs`, and `simulate_adversarial.rs`'s
 ## The guest lints (plan §21.1 item 4)
 
 No host input may reach the journal or a selection: no default-seeded `HashMap`/`HashSet`
-(`sys_rand` seeds them), `env::exit`/`pause`, environment, arguments, cycle count, `sys_rand`, the
+(`sys_rand` seeds them), early halt (`env::exit`/`pause` however they are imported, or the
+platform's `sys_halt`/`sys_pause` under them), environment, arguments, cycle count, `sys_rand`, the
 raw keccak permutation's status (it shows the host's keccak po2), a file descriptor other than
 stdin, or any syscall made around the platform's wrappers (the raw `syscall_*_nr` entry points,
 `asm!`). And no `static`, `thread_local!` or interior-mutable type (`Cell`, `RefCell`,
@@ -120,17 +121,28 @@ and decodes it where it derives the slots.
   and the raw entry points called only by those wrappers; `sys_rand` only from risc0's `env::init`
   (the memory-image entropy every risc0 guest draws, which never reaches the journal); `sys_keccak`
   only from the batcher; nothing calling `sys_getenv`, `sys_argv`, `sys_argc`, `sys_cycle_count`,
-  `env::exit` or `env::pause`; the syscall name strings (`nr::SYS_*`) referenced only by their
+  `env::exit` or `env::pause`; `sys_halt` and `sys_pause` called only from risc0's `env::finalize`,
+  and that only from `__start` once `main` has returned (and from `env::exit` and `env::pause`
+  themselves), so a halt in any other function is reported, in whichever crate it is, also when it
+  is an `env::exit` the compiler inlined there; the syscall name strings
+  (`nr::SYS_*`) referenced only by their
   wrappers, and `SYS_GETENV`, `SYS_ARGV`, `SYS_ARGC`, `SYS_CYCLE_COUNT` by nothing; no hash-map seed
-  linked. It also scans the sources of the guest, the statement and the prelude for the banned names,
+  linked. It also scans the sources of the guest, the statement and the prelude for the banned names
+  (`exit` and `pause` as bare names too: a brace import, a glob or an alias of `env` hides the path
+  `env::exit`, but has to spell the name; and `sys_halt`, `sys_pause`),
   the `syscall_`/`SYS_`/`Atomic` prefixes, `asm!`, `send_recv`, `FdReader`, `static`,
   `thread_local`, `Cell`, `RefCell`, `UnsafeCell`, `OnceCell`, `OnceLock`, `LazyCell`, `LazyLock`,
   `Mutex`, `RwLock` and a `sys_read` of any fd but `fileno::STDIN`. Both are shown to catch the lint control,
-  which also reaches every host input around the names (a reviewer's bypass guest, folded in).
+  which also reaches every host input around the names (a reviewer's bypass guest, folded in). The
+  early halts the control does not make (an imported or aliased `exit` or `pause`, `sys_halt`,
+  `sys_pause`) are shown on source text and on call sites by unit tests in the same file.
 - What no lint sees: a host input the guest reads by an `ecall` inside one of the platform's own
   wrappers it is allowed to call, if the platform changed what that wrapper does. Pin the platform
   crate, and `simulate --adversarial` reruns the guest under two `sys_rand` seeds (the rule's and a
-  random one), two po2s and two keccak po2s.
+  random one), two po2s and two keccak po2s. And the ELF check names a call by the function the
+  compiler left it in: a halt in code inlined into `__start` itself (a guest built with LTO may
+  have its `main` there) is the runtime's own to that check, and only the source scan and clippy
+  see it, in the sources they cover.
 
 The guest is `no_std`, so the standard hash maps, `std::env` and `std::process::exit` do not exist
 for it at all.
@@ -155,7 +167,8 @@ On the miner, claimed and proven, on a local fork of 743111 with a second anvil 
 chain: `serves_the_proxy_slots_witness_job` (CPU) and `serves_the_proxy_slots_witness_job_on_a_gpu`
 in `crates/zkminer-cli/tests/localnet.rs` (see its witness section).
 
-Cycles on the risc0 3.1 executor (padded to segments of 2^20): Ethereum (k = 3, `W` 17 KB) 3.1 M,
-Base (k = 6, `W` 26 KB) 4.7 M, Hemi (k = 6, `W` 18 KB) 3.2 M, anvil (`W` 3 KB) 1.0 M; about 180
-cycles per byte of `W`. Size `maxGuestCycles` from `zkminer simulate`. Keep `k` near 20 or below for
-the fulfil to stay under the default DA cap.
+Cycles, padded to segments of 2^20, as measured on the risc0 3.1 executor (they have not been
+measured again on 3.2, which the guest and the miner are on now): Ethereum (k = 3, `W` 17 KB)
+3.1 M, Base (k = 6, `W` 26 KB) 4.7 M, Hemi (k = 6, `W` 18 KB) 3.2 M, anvil (`W` 3 KB) 1.0 M; about
+180 cycles per byte of `W`. Size `maxGuestCycles` from `zkminer simulate`, which runs the guest you
+will submit. Keep `k` near 20 or below for the fulfil to stay under the default DA cap.

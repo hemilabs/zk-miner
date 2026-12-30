@@ -42,6 +42,8 @@ disallowed-macros = [
 disallowed-methods = [
     { path = "risc0_zkvm::guest::env::exit", reason = "a guest ends only by returning from main after finish()" },
     { path = "risc0_zkvm::guest::env::pause", reason = "a guest ends only by returning from main after finish()" },
+    { path = "risc0_zkvm_platform::syscall::sys_halt", reason = "a guest ends only by returning from main after finish()" },
+    { path = "risc0_zkvm_platform::syscall::sys_pause", reason = "a guest ends only by returning from main after finish()" },
     { path = "risc0_zkvm::guest::env::cycle_count", reason = "the prover chooses the segment size; never bound work by cycles" },
     { path = "risc0_zkvm_platform::syscall::sys_cycle_count", reason = "the prover chooses the segment size" },
     { path = "risc0_zkvm_platform::syscall::sys_rand", reason = "the prover's host answers it" },

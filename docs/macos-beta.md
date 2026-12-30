@@ -431,7 +431,8 @@ items that make the code changes are in `docs/metal-port-notes/SP1-ZS8.md`. The 
 - **Linux.** An SP1 worker confines itself before the first command that runs a guest or reaches the
   server (`zkminer-prove-sp1/src/confinement.rs`, `zkminer_witness_sandbox::confine`: Landlock and
   seccomp, no new socket, writes only to a private `TMPDIR`). It starts `sp1-gpu-server` through a
-  confining shim (`zkminer-confined-<name>`, socket `/tmp/zkminer-confined-<name>-<id>.sock`). The
+  confining shim (`zkminer-confined-<name>`, socket `zkminer-confined-<name>-<id>.sock` in the
+  worker's private temporary directory, no longer in `/tmp`). The
   miner puts every worker in a cgroup of its own, with a reaper and a mount watch
   (`zkminer-prover/src/containment.rs`), and sets `PR_SET_PDEATHSIG`.
 - **macOS: none of that.** On macOS `confinement::confine` returns `Ok`, `is_confined` is `false`, and
@@ -881,9 +882,11 @@ own data or local checks only.
 - `ZKMINER_TEST_FORCE_FAIL=<step>[,<step>...]` (W10-BENCH test aid; the SP1 worker reads it too
   since ZS4, on a Mac only) makes the named benchmark steps fail on purpose without touching the GPU: `warmup` (the
   IPC warm-up and the `--benchmark` warm-up proof) or a program name (`memory-merkle`, `zkop-mix`,
-  ...). It is read only on the warm-up and benchmark paths, never on a job's proof. A leftover value
-  shows as "forced failure (ZKMINER_TEST_FORCE_FAIL=...)" in the failure `zkminer benchmark`
-  reports, and `--benchmark` warns at start; unset it.
+  ...). It is read only on the warm-up and benchmark paths, never on a job's proof. A released
+  `zkminer` does not pass it (nor `RISC0_TEST_INJECT_INVALID`) on to the workers it starts, so a
+  value left in its environment changes nothing; it works on a worker run by hand (`--benchmark`
+  warns at start and reports "forced failure (ZKMINER_TEST_FORCE_FAIL=...)") and under a miner
+  built with the `testing` feature of `zkminer-prover`.
 - `BENCH_ONLY=<program>` (both workers' `--benchmark`; the SP1 worker since ZS4, on a Mac only) runs the warm-up and
   that one program (`zkop-mix`: only the score; `fibonacci`: only the warm-up). A name that is not a
   benchmark program exits 2 before any GPU work.

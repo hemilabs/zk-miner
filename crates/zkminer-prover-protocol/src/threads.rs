@@ -14,9 +14,15 @@
 //! on a process too, and `CreateProcess` fails unless its caller gets every right on the process it
 //! creates, so a worker could no longer start one (its console host, SP1's `sp1-gpu-server`).
 //!
+//! The threads running are found through the process's own handle, never in a system-wide
+//! snapshot: the miner labels a Low worker's process object Medium, and a Low process's snapshot
+//! then lists none of its own threads, so a lock that walked one locked nothing and said Ok.
+//!
 //! A thread started between its creation and its first instruction (when the loader runs the
 //! hook) still has the token's DACL; a process that opened it in that window keeps its handle. The
-//! processes a worker starts, and their threads, keep the token's DACL.
+//! loader's own workers (its parallel-load threads, started before `main` and again on a later
+//! `LoadLibrary`) never run the hook: [`keep_threads_locked`], which every worker runs, closes them
+//! at its next pass. The processes a worker starts, and their threads, keep the token's DACL.
 
 use std::ffi::c_void;
 use std::io;
@@ -35,25 +41,26 @@ const SDDL_REVISION_1: u32 = 1;
 /// owner's implicit `WRITE_DAC`). Protected, so nothing is inherited.
 const THREAD_DACL: &str = "D:P(A;;GA;;;SY)(A;;0x100800;;;OW)";
 
-#[repr(C)]
-struct ThreadEntry32 {
-    size: u32,
-    usage: u32,
-    thread_id: u32,
-    owner_process_id: u32,
-    base_priority: i32,
-    delta_priority: i32,
-    flags: u32,
-}
-
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetCurrentProcessId() -> u32;
+    fn GetCurrentProcess() -> Handle;
     fn GetCurrentThread() -> Handle;
-    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
-    fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
-    fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+    fn GetThreadId(thread: Handle) -> u32;
     fn OpenThread(access: u32, inherit: i32, thread_id: u32) -> Handle;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    /// The next thread of `process` after `thread` (the first with none) that the caller may open
+    /// for `access`, opened so; threads it may not open are passed over.
+    fn NtGetNextThread(
+        process: Handle,
+        thread: Handle,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut Handle,
+    ) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -128,8 +135,9 @@ pub fn lock_threads() -> io::Result<()> {
 /// [`lock_threads`], and then every `period` once more for the threads running: the loader starts
 /// some threads (its parallel-load workers, on a `LoadLibrary` long after start) as loader workers,
 /// which never run the thread-attach hook. A thread already locked cannot be reopened to write its
-/// DACL and is skipped. For the witness sandboxes' long-lived processes (the broker, the builder
-/// runner); a thread started that way stays open for at most `period`.
+/// DACL and is skipped. For every worker's `main` (a GPU runtime is loaded long after it starts)
+/// and the witness sandboxes' long-lived processes (the broker, the builder runner); a thread
+/// started that way stays open for at most `period`.
 pub fn keep_threads_locked(period: std::time::Duration) -> io::Result<()> {
     lock_threads()?;
     let descriptor = DESCRIPTOR.load(Ordering::Acquire) as usize;
@@ -142,39 +150,60 @@ pub fn keep_threads_locked(period: std::time::Duration) -> io::Result<()> {
     Ok(())
 }
 
-/// Locks every thread of this process running now. A thread that ended in the meantime, or one
-/// locked already (no `WRITE_DAC` for its owner any more), is skipped.
+/// Locks every thread of this process running now. Each is found through this process's own handle
+/// (see the module docs) and opened to see, which a locked thread still grants its owner, then
+/// by its id to write its DACL: a thread locked already (no `WRITE_DAC` for its owner any more)
+/// refuses that and is skipped. One that ended in the meantime is skipped too, and the one the
+/// miner labelled (the first) is not listed at all.
 fn lock_running_threads(descriptor: *mut c_void) -> io::Result<()> {
-    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
-    // SAFETY: plain kernel32 calls on a snapshot this function owns; `entry` outlives each call.
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snapshot as isize == -1 {
-            return Err(io::Error::last_os_error());
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+    const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001A_u32 as i32;
+    let mut previous: Option<OwnedHandle> = None;
+    let mut failed = None;
+    loop {
+        let mut next: Handle = std::ptr::null_mut();
+        let from = previous
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |h| h.as_raw_handle());
+        // SAFETY: this process's pseudo-handle, which may list its threads, and a thread handle
+        // of this process's (or none); the next one is owned at once.
+        let status = unsafe {
+            NtGetNextThread(
+                GetCurrentProcess(),
+                from,
+                THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                0,
+                &mut next,
+            )
+        };
+        if status == STATUS_NO_MORE_ENTRIES {
+            break;
         }
-        let snapshot = OwnedHandle::from_raw_handle(snapshot);
-        let me = GetCurrentProcessId();
-        let mut entry: ThreadEntry32 = std::mem::zeroed();
-        entry.size = std::mem::size_of::<ThreadEntry32>() as u32;
-        let mut more = Thread32First(snapshot.as_raw_handle(), &mut entry) != 0;
-        let mut failed = None;
-        while more {
-            if entry.owner_process_id == me {
-                let thread = OpenThread(WRITE_DAC, 0, entry.thread_id);
-                if !thread.is_null() {
-                    let thread = OwnedHandle::from_raw_handle(thread);
-                    if SetKernelObjectSecurity(
-                        thread.as_raw_handle(),
-                        DACL_SECURITY_INFORMATION,
-                        descriptor,
-                    ) == 0
-                    {
-                        failed = Some(io::Error::last_os_error());
-                    }
+        if status < 0 {
+            return Err(io::Error::other(format!(
+                "its threads could not be listed (NTSTATUS {status:#010x})"
+            )));
+        }
+        // SAFETY: just returned, and owned here.
+        let next = unsafe { OwnedHandle::from_raw_handle(next) };
+        // SAFETY: plain kernel32 calls on a thread handle this function owns. While it is open the
+        // thread's id is not given to another thread, so the open by id is of this very thread.
+        unsafe {
+            let thread = OpenThread(WRITE_DAC, 0, GetThreadId(next.as_raw_handle()));
+            if !thread.is_null() {
+                let thread = OwnedHandle::from_raw_handle(thread);
+                if SetKernelObjectSecurity(
+                    thread.as_raw_handle(),
+                    DACL_SECURITY_INFORMATION,
+                    descriptor,
+                ) == 0
+                {
+                    failed = Some(io::Error::last_os_error());
                 }
             }
-            more = Thread32Next(snapshot.as_raw_handle(), &mut entry) != 0;
         }
-        failed.map_or(Ok(()), Err)
+        previous = Some(next);
     }
+    failed.map_or(Ok(()), Err)
 }

@@ -156,11 +156,13 @@ fn recorded_cap(dir: &TempDir) -> Option<u64> {
         .map(|c| c.max_element_threshold)
 }
 
-/// A program that fits only at the smaller size: its out-of-memory lowers the card without counting
-/// as a failure, the retry belongs on this card and runs there at once at the smaller size, and once
-/// it proves the cap is recorded for later runs.
+/// A job's program that fits only at the smaller size: its out-of-memory lowers the card without
+/// counting as a failure, and the retry belongs on this card and runs there at once at the smaller
+/// size. The smaller size then holds for this run, but is never recorded for later runs: the program
+/// is the job's requester's, who could run the card out of memory on purpose (a benchmark that runs
+/// out records it, below).
 #[test]
-fn an_sp1_out_of_memory_is_retried_on_its_card_one_size_smaller_and_recorded_once_it_proves() {
+fn an_sp1_out_of_memory_is_retried_on_its_card_one_size_smaller_and_kept_for_this_run_only() {
     let dir = TempDir::new("sp1-oom-cap");
     let pool = sp1_pool(
         &dir,
@@ -191,7 +193,17 @@ fn an_sp1_out_of_memory_is_retried_on_its_card_one_size_smaller_and_recorded_onc
     // The retry: no respawn backoff, a worker at the smaller size, and it proves.
     prove(&pool, b"heavy").expect("proves at 134M");
     assert_eq!(dir.record(), ["prove cap=none", "prove cap=134217728"]);
-    assert_eq!(recorded_cap(&dir), Some(SMALLER));
+    assert_eq!(
+        recorded_cap(&dir),
+        None,
+        "a job's program never records a cap"
+    );
+    assert_eq!(
+        pool.spawn_env_value(SP1_KEY, t::SP1_ELEMENT_THRESHOLD_CAP_ENV)
+            .as_deref(),
+        Some("134217728"),
+        "the smaller size holds for this run"
+    );
     assert_eq!(pool.test_consecutive_failures(SP1_KEY), Some(0));
 }
 
@@ -255,41 +267,37 @@ fn an_sp1_out_of_memory_at_the_smaller_size_too_undoes_the_lowering() {
     assert_eq!(recorded_cap(&dir), None);
 }
 
-/// A failure that is not an out-of-memory has nothing to do with the size: no lowering, and the
-/// worker, which answered, is kept.
+/// A failure that is not an out-of-memory has nothing to do with the size: no lowering, and it is
+/// not held against the card. The worker that answered without a proof is ended all the same (it
+/// answers no later job), and with it its GPU server, which may be what can no longer prove.
 #[test]
 fn an_sp1_proof_failure_lowers_nothing() {
     let dir = TempDir::new("sp1-fail");
     let pool = sp1_pool(&dir, &[("MOCK_PROVE_ERROR_KIND", "proof_failed")]);
-    let e = prove(&pool, b"broken").expect_err("fails");
-    assert!(matches!(worker_error_kind(&e), ErrorKind::ProofFailed));
-    assert_eq!(pool.test_consecutive_failures(SP1_KEY), Some(0));
-    assert_eq!(pool.test_has_handle(SP1_KEY), Some(true));
-    assert_eq!(
-        pool.spawn_env_value(SP1_KEY, t::SP1_ELEMENT_THRESHOLD_CAP_ENV),
-        None
-    );
-    assert_eq!(pool.take_sp1_retry_card(SP1_KEY), None);
-
-    // A second in a row restarts the worker, and so its GPU server, which may be what can no
-    // longer prove; still not counted as a failure.
-    prove(&pool, b"broken").expect_err("fails again");
-    assert_eq!(pool.test_has_handle(SP1_KEY), Some(false), "restarted");
-    assert_eq!(pool.test_consecutive_failures(SP1_KEY), Some(0));
-    // The next proof starts a fresh worker, and the count over.
-    prove(&pool, b"broken").expect_err("fails on the fresh worker");
-    assert_eq!(pool.test_has_handle(SP1_KEY), Some(true));
+    for round in 0..3 {
+        let e = prove(&pool, b"broken").expect_err("fails");
+        assert!(matches!(worker_error_kind(&e), ErrorKind::ProofFailed));
+        assert_eq!(pool.test_consecutive_failures(SP1_KEY), Some(0), "{round}");
+        assert_eq!(pool.test_has_handle(SP1_KEY), Some(false), "{round}");
+        assert_eq!(
+            pool.spawn_env_value(SP1_KEY, t::SP1_ELEMENT_THRESHOLD_CAP_ENV),
+            None
+        );
+        assert_eq!(pool.take_sp1_retry_card(SP1_KEY), None);
+    }
 }
 
-/// A job's own input or program failing says nothing about the server: never a restart.
+/// A job's own input or program failing says nothing about the card: never counted against it,
+/// however many in a row. Its worker is replaced each time, like any that answered without a proof.
 #[test]
-fn an_sp1_job_rejected_for_its_input_never_restarts_the_worker() {
+fn an_sp1_job_rejected_for_its_input_is_never_held_against_the_card() {
     let dir = TempDir::new("sp1-invalid");
     let pool = sp1_pool(&dir, &[("MOCK_PROVE_ERROR_KIND", "invalid_input")]);
-    for _ in 0..3 {
+    for _ in 0..4 {
         let e = prove(&pool, b"bad input").expect_err("rejected");
         assert!(matches!(worker_error_kind(&e), ErrorKind::InvalidInput));
-        assert_eq!(pool.test_has_handle(SP1_KEY), Some(true));
+        assert_eq!(pool.test_has_handle(SP1_KEY), Some(false));
+        assert_eq!(pool.test_consecutive_failures(SP1_KEY), Some(0));
     }
 }
 

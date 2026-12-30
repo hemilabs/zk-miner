@@ -108,6 +108,114 @@ pub fn persisted_key_env_copies(name: &str) -> Vec<KeyEnvCopy> {
     copies
 }
 
+/// The PowerShell logging this PC's policy turns on, by name: script block logging (Windows
+/// PowerShell's and PowerShell 7's: DISA STIG and CIS L2 require it) records every command typed
+/// at a prompt, `$env:ZKMINER_PRIVATE_KEY = '0x...'` included, in the PowerShell Operational event
+/// log, which every interactive account, every service and this account's Low-integrity
+/// processes may read (measured by the reviewer); transcription keeps a text copy of the session.
+/// Machine and user policy both. Empty when none is on.
+pub fn powershell_logging() -> Vec<&'static str> {
+    const PLACES: [(&str, &str, &str); 4] = [
+        (
+            r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging",
+            "EnableScriptBlockLogging",
+            "script block logging",
+        ),
+        (
+            r"SOFTWARE\Policies\Microsoft\PowerShellCore\ScriptBlockLogging",
+            "EnableScriptBlockLogging",
+            "script block logging (PowerShell 7)",
+        ),
+        (
+            r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription",
+            "EnableTranscripting",
+            "transcription",
+        ),
+        (
+            r"SOFTWARE\Policies\Microsoft\PowerShellCore\Transcription",
+            "EnableTranscripting",
+            "transcription (PowerShell 7)",
+        ),
+    ];
+    let mut on = Vec::new();
+    // PowerShell 7 also takes its policy from `powershell.config.json` (its install folder's, and
+    // the user's in Documents\PowerShell), with no registry value at all.
+    let mut configs: Vec<std::path::PathBuf> = std::env::var_os("ProgramFiles")
+        .map(|p| std::path::PathBuf::from(p).join("PowerShell"))
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path().join("powershell.config.json"))
+                .collect()
+        })
+        .unwrap_or_default();
+    configs
+        .extend(dirs::document_dir().map(|d| d.join("PowerShell").join("powershell.config.json")));
+    for file in configs {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            for name in json_policies_on(&text) {
+                if !on.contains(&name) {
+                    on.push(name);
+                }
+            }
+        }
+    }
+    for (path, value, name) in PLACES {
+        let set = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+            .iter()
+            .any(|root| dword(*root as Hkey, path, value) == Some(1));
+        if set && !on.contains(&name) {
+            on.push(name);
+        }
+    }
+    on
+}
+
+/// The logging a `powershell.config.json` (`text`) turns on in its `PowerShellPolicies`:
+/// `"EnableScriptBlockLogging": true` (or 1), `"EnableTranscripting": true`. Read without a JSON
+/// parser: blanks ignored, the value right after the name.
+pub fn json_policies_on(text: &str) -> Vec<&'static str> {
+    let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let set = |name: &str| {
+        let key = format!("\"{name}\":");
+        flat.match_indices(&key).any(|(at, _)| {
+            let value = &flat[at + key.len()..];
+            value.starts_with("true") || value.starts_with('1')
+        })
+    };
+    let mut on = Vec::new();
+    if flat.contains("PowerShellPolicies") {
+        if set("EnableScriptBlockLogging") {
+            on.push("script block logging (PowerShell 7)");
+        }
+        if set("EnableTranscripting") {
+            on.push("transcription (PowerShell 7)");
+        }
+    }
+    on
+}
+
+/// The `REG_DWORD` value `name` of `path` under `root`, if there is one.
+fn dword(root: Hkey, path: &str, name: &str) -> Option<u32> {
+    const REG_DWORD: u32 = 4;
+    let key = Key::open(root, path, KEY_QUERY_VALUE)?;
+    let name = wide(name);
+    let (mut kind, mut data, mut length) = (0u32, 0u32, 4u32);
+    // SAFETY: an open key, a NUL-terminated name, and a 4-byte buffer whose length is given.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            (&mut data as *mut u32).cast(),
+            &mut length,
+        )
+    };
+    (status == ERROR_SUCCESS && kind == REG_DWORD && length == 4).then_some(data)
+}
+
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain([0]).collect()
 }

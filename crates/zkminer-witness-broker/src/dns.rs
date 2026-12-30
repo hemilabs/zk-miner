@@ -30,7 +30,9 @@
 //! nothing a job, a builder, the broker or an answer supplies ever becomes a server, and the names
 //! it asks for are only the operator's endpoint host names. The connector rate-limits resolution
 //! (an answer is refreshed once `reresolve_secs` old, an unresolved name retried at most every ten
-//! seconds).
+//! seconds). A resolution that fails keeps the addresses pinned before, and so does one in which
+//! one family's query failed on every server while the other named no address: that is no answer
+//! either, not a name that has none.
 //!
 //! What the answers are allowed to become is the connector's business: a DNS-derived address is
 //! admitted only when it is global and outside the deny CIDRs, the connected prefixes and the
@@ -399,8 +401,9 @@ impl Resolver {
         &self.servers
     }
 
-    /// `A` and `AAAA` for `host`, blocking (before the sandbox, single-threaded). An error only
-    /// when neither query got a usable answer.
+    /// `A` and `AAAA` for `host`, blocking (before the sandbox, single-threaded). An error when
+    /// neither query got a usable answer, or one failed and the other named no address
+    /// ([`combine`]).
     pub fn resolve_blocking(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         let qname = encode_name(host)?;
         let a = self.query_blocking(&qname, QType::A);
@@ -408,7 +411,7 @@ impl Resolver {
         combine(a, aaaa)
     }
 
-    /// `A` and `AAAA` for `host` (concurrently).
+    /// `A` and `AAAA` for `host` (concurrently); errors as [`Self::resolve_blocking`]'s.
     pub async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         let qname = encode_name(host)?;
         let (a, aaaa) = tokio::join!(
@@ -506,12 +509,18 @@ impl Resolver {
     }
 }
 
+/// The two queries' answers as one: their addresses, or an error when neither gave one it could
+/// stand on. One query failing on every server next to the other's empty answer is no answer (a
+/// zone whose own servers cannot be reached answers SERVFAIL for one record and NODATA for the
+/// other from a negative cache), so it is an error like two failures, and the connector keeps the
+/// addresses it pinned instead of taking "none" for the truth.
 fn combine(
     a: Result<Vec<IpAddr>, DnsError>,
     aaaa: Result<Vec<IpAddr>, DnsError>,
 ) -> Result<Vec<IpAddr>, DnsError> {
     match (a, aaaa) {
         (Err(e), Err(_)) => Err(e),
+        (Err(e), Ok(v)) | (Ok(v), Err(e)) if v.is_empty() => Err(e),
         (a, aaaa) => {
             let mut v = a.unwrap_or_default();
             for ip in aaaa.unwrap_or_default() {
@@ -977,6 +986,51 @@ mod tests {
             .unwrap();
         assert_eq!(got, Err(DnsError::Timeout));
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    }
+
+    /// One family's query failing on every server while the other's answers with no address (a
+    /// zone whose own servers cannot be reached: SERVFAIL for the A record whose TTL ran out,
+    /// NODATA for AAAA from a resolver's negative cache) is no answer: an error, as when both fail,
+    /// so the connector keeps the addresses it pinned. Addresses next to a failure still count, and
+    /// two empty answers are still empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_half_failed_lookup_with_no_address_is_an_error() {
+        // Answers a query of the failing family with SERVFAIL and one of the other with `records`.
+        let server = |fail_aaaa: bool, records: Vec<Vec<u8>>| {
+            tcp_server(move |q| {
+                let qname = read_name(q, 12).unwrap().0;
+                let aaaa = u16_at(q, 12 + qname.len()) == Some(28);
+                let id = u16::from_be_bytes([q[0], q[1]]);
+                let qtype = if aaaa { QType::Aaaa } else { QType::A };
+                Some(if aaaa == fail_aaaa {
+                    answer(id, &qname, qtype, 2, 0, &[])
+                } else {
+                    answer(id, &qname, qtype, 0, 0, &records)
+                })
+            })
+        };
+        let fast = Duration::from_millis(500);
+        for fail_aaaa in [false, true] {
+            let (addr, _t) = server(fail_aaaa, Vec::new()).await;
+            assert_eq!(
+                Resolver::new(vec![addr], fast).resolve("rpc.test").await,
+                Err(DnsError::Rcode(2)),
+                "the {} query failed",
+                if fail_aaaa { "AAAA" } else { "A" }
+            );
+        }
+        let v6: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let (addr, _t) = server(false, vec![rr(28, &v6.octets())]).await;
+        assert_eq!(
+            Resolver::new(vec![addr], fast).resolve("rpc.test").await,
+            Ok(vec![IpAddr::V6(v6)])
+        );
+        let (addr, _t) = tcp_server(|q| Some(reply(q, 0, &[]))).await;
+        assert_eq!(
+            Resolver::new(vec![addr], fast).resolve("rpc.test").await,
+            Ok(Vec::new()),
+            "NODATA for both"
+        );
     }
 
     proptest! {

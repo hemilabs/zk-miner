@@ -16,7 +16,14 @@
 //!   self-test. Any failure leaves serving off with
 //!   `PAGE: WITNESS-DISABLED <reason>`; inline jobs are unaffected. Serving starts in the background
 //!   (the brain does not wait for it), each self-test is bounded, and they run again hourly and
-//!   switch serving off (aborting running simulations) and back on with their result.
+//!   switch serving off (aborting running simulations) and back on with their result. A broker
+//!   that exited on its own (a crash, an out-of-memory kill) is replaced by a new one, at once the
+//!   first time and after a growing wait when brokers keep exiting early; one the miner cut off
+//!   and killed for breaking a protocol is never replaced (serving stays off until a restart).
+//!   A broker self-test that failed only because an endpoint did not answer (after the broker
+//!   asked it three times) switches serving off like any other, but the self-tests run again
+//!   after 5 minutes (doubling up to the hour), not at the next hourly round; a wrong chain id,
+//!   a sandbox check or a floor check waits for the hourly round as before.
 //! - **Routing and single flight** ([`WitnessRuntime::route`]): one task per jobId, from the first
 //!   simulation to the terminal state; a job with a live verdict, or a pending or held claim of
 //!   ours, is not simulated again. A witness job this host does not serve is set aside by the brain
@@ -29,10 +36,12 @@
 //!   reused after revalidation instead of simulating again.
 //! - **The claim gate** (the proving-time estimate against the per-attempt watchdog and the window,
 //!   the operator's session cap, funds, segment disk reserved for the job, host RAM, the
-//!   reservation), the **lock** (revalidate at the cards' current po2 set, re-check pause, risc0,
-//!   serving, a jammed signer, funds and a free card, pin with the lock's evidence, journal,
-//!   claimability, claim), the **prove** (only at an executed po2, never on a quarantined device,
-//!   by a pending verifier swap's `readyAt`; a journal divergence is re-versioned once and proven on
+//!   reservation; sized only on cards not quarantined for witness proofs), the **lock**
+//!   (revalidate at the cards' current po2 set, re-check pause, risc0, serving, a jammed signer,
+//!   funds and a free card that is not quarantined, pin with the lock's evidence, journal,
+//!   claimability, claim), the **prove** (only at an executed po2, on a quarantined device only
+//!   when no other finishes it in time, by a pending verifier swap's `readyAt`; a journal
+//!   divergence is re-versioned once and proven on
 //!   the slot that diverged), the **fulfil** (`fulfillJobHashed` under the DA nonce rule), and the
 //!   **terminal cleanup** (unpin, delete).
 //! - **Proof systems** (`pipeline::proof_system_served`): `risczero.groth16.v1` and the Keccak STARK
@@ -80,8 +89,8 @@ use zkminer_chain::auction::{
 use zkminer_chain::binding::check_journal_binding;
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::da::{
-    estimate_fulfil_da_bytes, Backlog, BacklogReader, BacklogReading, BacklogSource, DaCapPolicy,
-    Decision, NonceRuleConfig, SealSpec,
+    estimate_fulfil_da_bytes, Backlog, BacklogReading, BacklogSource, DaCapPolicy, Decision,
+    NonceRuleConfig, SealSpec,
 };
 use zkminer_chain::descriptor::{
     compute_descriptor_hash, fetch_job_descriptor_checked_with_form, FetchedDescriptor,
@@ -106,6 +115,7 @@ use zkminer_prover::engine::ProofOutput;
 use zkminer_prover_protocol::{WitnessProve, GUEST_EXIT_HALTED};
 use zkminer_tui::state::{LogLevel, MinerJobStatus, SharedState, TrackedJob};
 use zkminer_witness::bundle::{BundleV1, GuestExit, PinRecord, Po2Result};
+use zkminer_witness::ipc::SelfTestCheck;
 use zkminer_witness::verdict::{PostLockFailureClass, SkipReason, VerdictRecord};
 use zkminer_witness_broker::client::{ArtifactCharge, BrokerClient};
 use zkminer_witness_host::abort::{AbortReason, AbortToken};
@@ -134,17 +144,18 @@ const PROBE_BINARY: &str = zkminer_witness_sandbox::probe::PROBE_BINARY;
 #[cfg(windows)]
 const PROBE_BINARY: &str = paths::PROBE_BINARY;
 use super::policy::{
-    caller_admitted, caller_tally_key, card_room, claims_held_reason, deadline_fits,
-    device_caller_tally_key, device_tally_key, divergence_reusable, elf_image_id_outcome,
-    eligible_cards, estimate_prove_secs, fixed_allowance_secs, fulfils_besides, funds_cover,
-    gate_refusal_reason, held_lock_prove_sizes, host_max_guest_cycles, host_max_guest_cycles_over,
-    is_witness_input, lasts_until_terminal, not_claimable_reason, parse_session_cap, pin_lock_gone,
-    pin_read_needs_time, proving_cutoff, rate_secs_left, reservation_wei, segment_need,
+    caller_admitted, caller_outside_tally_key, caller_tally_key, card_room, claim_cards,
+    claims_held_reason, deadline_fits, device_caller_tally_key, device_tally_key,
+    divergence_reusable, elf_image_id_outcome, eligible_cards, estimate_prove_secs,
+    fixed_allowance_secs, fulfils_besides, funds_cover, gate_refusal_reason, held_lock_prove_sizes,
+    host_max_guest_cycles, host_max_guest_cycles_over, is_witness_input, lasts_until_terminal,
+    not_claimable_reason, parse_session_cap, pin_lock_gone, pin_read_needs_time,
+    post_lock_counted_key, proving_cutoff, rate_secs_left, reservation_wei, segment_need,
     session_cap_admits, short, tally_count, verdict_expires_at, verdict_plan, verdict_set_aside,
     watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead, ProgramIdCache, ProvePlan,
-    ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd, POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES,
-    POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS, RISC0_CPU_CONSERVATIVE_CPS,
-    SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
+    ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd, HOST_FAILURES_PER_STRIKE, POST_LOCK_CALLER_LIMIT,
+    POST_LOCK_CLASSES, POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS,
+    RISC0_CPU_CONSERVATIVE_CPS, SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
 };
 use super::{known_class, note_class, Class, Route};
 use crate::journal::WitnessBundleRef;
@@ -155,14 +166,51 @@ const MAX_ARTIFACT_BYTES: u64 = zkminer_witness_host::pipeline::DEFAULT_MAX_ARTI
 const EXECUTE_TIMEOUT: Duration = zkminer_witness_host::pipeline::DEFAULT_EXECUTE_TIMEOUT;
 /// Wall clock of the execute worker's build handshake (it loads its binary and answers).
 const EXECUTE_BUILD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on the builder runner's build handshake (a first launch may wait on a scanner).
+const RUNNER_BUILD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The builder runner `bin`'s build, checked against this miner's
+/// (`zkminer_witness_host::builder_run::check_runner_build`), off the async threads.
+async fn runner_build(bin: &Path) -> Result<zkminer_witness::ipc::RunnerBuild, String> {
+    let bin = bin.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        zkminer_witness_host::builder_run::check_runner_build(&bin, RUNNER_BUILD_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("the builder runner's build handshake: {e}"))?
+}
 /// How often the sandbox and broker self-tests run again (and a serving start that failed is tried
 /// again).
 const SELF_TEST_EVERY: Duration = Duration::from_secs(3600);
+/// How often, between those rounds, the broker's process is looked at: one that exited on its own
+/// is replaced ([`WitnessRuntime::watch_broker`]).
+const BROKER_WATCH_EVERY: Duration = Duration::from_secs(15);
+/// A broker that had run this long when it exited is replaced at once; one that exited sooner,
+/// after a wait that grows with every such exit in a row ([`broker_restart_wait`]).
+const BROKER_STABLE_AFTER: Duration = SELF_TEST_EVERY;
+/// The wait before the second broker in a row that exited early is replaced; doubled for each one
+/// after it, up to [`SELF_TEST_EVERY`].
+const BROKER_RESTART_WAIT: Duration = Duration::from_secs(60);
+/// The wait before the self-tests run again after the broker's failed only because an endpoint did
+/// not answer; doubled for each such failure in a row, up to [`SELF_TEST_EVERY`].
+const ENDPOINT_RETRY_WAIT: Duration = Duration::from_secs(300);
 /// How often the configuration file is read again for `[witness] enabled` (the kill switch, §20.4).
 const CONFIG_CHECK_EVERY: Duration = Duration::from_secs(15);
 /// Bound on one self-test (sandbox or broker): one that does not finish is a failure, so a wedged
 /// broker or spawner never holds serving (or the miner's start) hostage.
 const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often `PAGE: RATE-EXPIRED` is logged again while the `[witness]` rate stays expired.
+const RATE_PAGE_EVERY_SECS: u64 = 3600;
+
+/// Whether the expired rate's page is due at `now` (unix seconds), noting it in `last` when it
+/// is: the first time, then once per [`RATE_PAGE_EVERY_SECS`], whichever caller asks first.
+fn rate_page_due(last: &AtomicU64, now: u64) -> bool {
+    let prior = last.load(Ordering::SeqCst);
+    (prior == 0 || now.saturating_sub(prior) >= RATE_PAGE_EVERY_SECS)
+        && last
+            .compare_exchange(prior, now.max(1), Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+}
 /// How often the retention store is reconciled with the chain.
 const STORE_PASS_EVERY: Duration = Duration::from_secs(300);
 /// Simulations at once (each runs a builder and executes the guest at every po2, on the CPU).
@@ -245,6 +293,11 @@ enum Phase {
     Claiming,
     /// A lock is held (or being recovered): never aborted, driven to a terminal state or released.
     Locked,
+    /// A held lock whose proof is over: its Keccak STARK stage, fulfil and cleanup run on, never
+    /// aborted, but its card is free. Still booked there, it kept every other witness claim off the
+    /// card (and its queue, and an SP1 claim's warm-server credit) through a fulfil that can be held
+    /// for the whole window.
+    Proved,
     /// The brain's recovery is releasing the lock ([`WitnessRuntime::claim_release`]): nothing else
     /// drives it meanwhile. Holds no card.
     Releasing,
@@ -530,9 +583,108 @@ struct BrainLink {
     done: mpsc::UnboundedSender<B256>,
 }
 
+/// How long the miner waits before it starts a new broker in place of one that exited on its own,
+/// when `early_exits` brokers before it had exited early in a row: none for the first (one crash
+/// costs seconds of serving, not an hour), then [`BROKER_RESTART_WAIT`] doubling up to
+/// [`SELF_TEST_EVERY`], so a broker that cannot stay up is not restarted in a tight loop (each
+/// start runs the sandbox self-test and the broker's).
+fn broker_restart_wait(early_exits: u32) -> Duration {
+    match early_exits {
+        0 => Duration::ZERO,
+        n => BROKER_RESTART_WAIT
+            .saturating_mul(1u32 << (n - 1).min(16))
+            .min(SELF_TEST_EVERY),
+    }
+}
+
+/// How long until the self-tests run again after `unanswered` broker self-tests in a row before
+/// this one failed only because an endpoint did not answer: [`ENDPOINT_RETRY_WAIT`], doubling up
+/// to [`SELF_TEST_EVERY`]. An endpoint that is down for hours is then tested (and paged) hourly, as
+/// before; one that was throttled for a moment costs minutes of serving, not an hour.
+fn endpoint_retry_wait(unanswered: u32) -> Duration {
+    ENDPOINT_RETRY_WAIT
+        .saturating_mul(1u32 << unanswered.min(16))
+        .min(SELF_TEST_EVERY)
+}
+
+/// Whether every check that failed (and one did) says only that an endpoint did not answer: the
+/// sandbox, the floor, the connector and the chain ids the endpoints gave all passed.
+fn only_unanswered(checks: &[(SelfTestCheck, bool)]) -> bool {
+    let mut failed = checks.iter().filter(|(_, ok)| !ok).map(|(c, _)| *c);
+    let unanswered = |c: SelfTestCheck| {
+        matches!(
+            c,
+            SelfTestCheck::EndpointsReachable | SelfTestCheck::ArtifactEndpointReachable
+        )
+    };
+    failed.next().is_some_and(unanswered) && failed.all(unanswered)
+}
+
+/// Why the broker's self-test failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrokerTestFailure {
+    why: String,
+    /// Only because an endpoint did not answer ([`only_unanswered`]).
+    unanswered_only: bool,
+}
+
+/// What serving does sooner than the hourly round: the replacement of a broker that exited on its
+/// own (never of one the miner cut off), and the self-tests again after one that failed only
+/// because an endpoint did not answer.
+#[derive(Debug, Default)]
+struct BrokerRestarts {
+    /// Brokers in a row that exited before they had run for [`BROKER_STABLE_AFTER`].
+    early_exits: u32,
+    /// When the next broker is started, while one is owed.
+    due: Option<Instant>,
+    /// Broker self-tests in a row that failed only because an endpoint did not answer.
+    unanswered: u32,
+    /// When the self-tests run again ahead of the hourly round, after such a failure.
+    round_due: Option<Instant>,
+}
+
+impl BrokerRestarts {
+    /// The broker's self-test failed at `now` only because an endpoint did not answer: how long
+    /// until the self-tests run again.
+    fn endpoints_unanswered(&mut self, now: Instant) -> Duration {
+        let wait = endpoint_retry_wait(self.unanswered);
+        self.unanswered = self.unanswered.saturating_add(1);
+        self.round_due = Some(now + wait);
+        wait
+    }
+
+    /// The broker's self-test passed, or failed for another reason: the hourly round is next.
+    fn endpoints_settled(&mut self) {
+        self.unanswered = 0;
+        self.round_due = None;
+    }
+
+    /// Whether a round ahead of the hourly one is due at `now`; it is then no longer owed.
+    fn early_round(&mut self, now: Instant) -> bool {
+        let due = self.round_due.is_some_and(|at| now >= at);
+        if due {
+            self.round_due = None;
+        }
+        due
+    }
+
+    /// A broker that had run for `ran` exited at `now`: how long until its replacement is started.
+    fn exited(&mut self, ran: Duration, now: Instant) -> Duration {
+        if ran >= BROKER_STABLE_AFTER {
+            self.early_exits = 0;
+        }
+        let wait = broker_restart_wait(self.early_exits);
+        self.early_exits = self.early_exits.saturating_add(1);
+        self.due = Some(now + wait);
+        wait
+    }
+}
+
 /// The started serving side: the spawner thread, the broker, the binaries.
 struct Serving {
     spawner: Spawner,
+    /// When its broker passed its first self-test.
+    started: Instant,
     broker: Mutex<BrokerProcess>,
     broker_client: Arc<BrokerClient>,
     /// The miner's connector: every connection the broker makes (review r2 F5).
@@ -545,6 +697,8 @@ struct Serving {
     /// serves no SP1 witness job (risc0 ones are unaffected). Whether it passed its checks is
     /// `sp1_execute_build`, which each self-test round re-checks.
     sp1_execute_binary: Option<PathBuf>,
+    /// The broker's strictest head freshness ([`BrokerProcess::head_fresh`]).
+    head_fresh: Duration,
 }
 
 /// One job ready for the claim gate: a freshly simulated bundle, or a retained one revalidated.
@@ -684,6 +838,93 @@ struct GateOk {
     /// The po2s its bundle's guest halted at (`halted_po2s`): a risc0 lock proves at one of them on
     /// each card (`witness_prove_sizes`), which the card check before the claim reads it at.
     executed_po2s: Vec<u32>,
+    /// What its host-memory check judged it by, judged again as its card is taken
+    /// ([`WitnessRuntime::take_card`]); `None` where host memory was not checked (no worker pool, or
+    /// its figures unreadable).
+    host_room: Option<HostRoomTerms>,
+}
+
+/// What a witness claim's host-memory check ([`host_room_refusal`]) judges its proof by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostRoomTerms {
+    backend: &'static str,
+    /// What its proof is charged in host RAM.
+    peak: u64,
+    /// The size its commit is charged at (`claim_short_of_commit`): the largest a risc0 bundle
+    /// halted at; `None` for SP1.
+    po2: Option<u8>,
+    /// The jobs outstanding here besides it, all of them and those of its backend
+    /// ([`outstanding_on`]). None of its backend: the warm worker it lands on is credited.
+    outstanding: usize,
+    same_backend: usize,
+}
+
+/// Why a witness proof with `t`'s terms does not fit host memory now, as the inline gate and the
+/// proof's dispatch judge one ([`host_room_verdict`]); `None` when it fits, or its figures cannot
+/// be read (fail open, as the dispatcher does).
+fn host_room_refusal(
+    pool: &zkminer_prover::dispatcher::WorkerPool,
+    t: &HostRoomTerms,
+    max_concurrent: usize,
+) -> Option<String> {
+    let (Some(available), Some(total)) = (
+        pool.admission_available(),
+        zkminer_prover::memory::mem_total_bytes(),
+    ) else {
+        return None;
+    };
+    let resident = if t.same_backend == 0 {
+        pool.warm_host_bytes_for_backend(t.backend)
+    } else {
+        0
+    };
+    host_room_verdict(
+        cfg!(windows),
+        t.peak,
+        (resident, pool.reserved_host_memory(), available, total),
+        || {
+            pool.claim_short_of_commit(
+                t.peak,
+                t.backend,
+                t.outstanding,
+                t.same_backend,
+                max_concurrent,
+                t.po2,
+                None,
+            )
+        },
+    )
+}
+
+/// [`host_room_refusal`] on figures read: a `peak`-byte proof against host RAM (`memory::can_admit`
+/// of what the warm worker it lands on holds, what is reserved, what is free less what admitted
+/// proofs have still to take, and the RAM), then, on Windows, against what can be committed
+/// (`commit_short`, the dispatcher's `claim_short_of_commit`). Without the commit half an SP1 proof
+/// that commits 63 GB with far less of it in RAM passed here, and its dispatch's commit reservation
+/// then refused it: it waited for memory and was released at the host's expense.
+fn host_room_verdict(
+    windows: bool,
+    peak: u64,
+    (resident, reserved, available, total): (u64, u64, u64, u64),
+    commit_short: impl FnOnce() -> bool,
+) -> Option<String> {
+    if !zkminer_prover::memory::can_admit(
+        peak,
+        resident,
+        reserved,
+        available,
+        total,
+        zkminer_prover::memory::DEFAULT_HOST_RESERVE_BYTES,
+    ) {
+        return Some(format!("host RAM: a {peak}-byte proof does not fit now"));
+    }
+    if windows && commit_short() {
+        return Some(format!(
+            "host commit: a {peak}-byte proof does not fit what Windows can commit now (RAM plus \
+             page file; a larger page file would let it)"
+        ));
+    }
+    None
 }
 
 /// The po2s a bundle's guest halted with 0 at: the sizes a witness lock of it may be proven at.
@@ -754,6 +995,12 @@ struct LockFailure {
     /// had no room left), when the device was quarantined (the device's doing), or when a pending
     /// verifier swap's `readyAt` cut the lock short (governance's).
     caller: bool,
+    /// The dispatcher typed it as this host's (memory another program took, a proof another
+    /// program's VRAM pushed off its card, a worker that declined, a full segment volume), or the
+    /// miner refused what its worker returned: neither the caller's nor the device's. A compromised
+    /// worker can make a failure read so, so the caller's such failures are counted apart, every
+    /// [`HOST_FAILURES_PER_STRIKE`] of them a strike.
+    outside: bool,
 }
 
 impl LockFailure {
@@ -768,6 +1015,7 @@ impl LockFailure {
             slot,
             class,
             caller,
+            outside: false,
         }
     }
 
@@ -777,16 +1025,18 @@ impl LockFailure {
             slot: None,
             class,
             caller: false,
+            outside: false,
         }
     }
 
-    /// A failure on the chain side after a proof (gas, RPC, blockspace), counted for the caller as
-    /// every post-lock failure was.
-    fn chain() -> Self {
+    /// A failure on `slot` that was this host's by the dispatcher's own typing, or a proof the
+    /// miner refused from its worker (see `outside`).
+    fn outside(slot: Option<String>, class: PostLockFailureClass) -> Self {
         Self {
-            slot: None,
-            class: PostLockFailureClass::GasOrRpc,
-            caller: true,
+            slot,
+            class,
+            caller: false,
+            outside: true,
         }
     }
 }
@@ -815,9 +1065,19 @@ pub(crate) struct WitnessRuntime {
     witness: WitnessConfig,
     retention: Option<RetentionConfig>,
     rate_expires: Option<i64>,
+    /// When `PAGE: RATE-EXPIRED` was last logged (unix seconds; 0: not yet).
+    rate_paged_at: AtomicU64,
+    /// When `PAGE: CLOCK-SKEW` for witness jobs was last logged (unix seconds; 0: not yet).
+    skew_paged_at: AtomicU64,
+    /// Jobs whose fulfil this runtime saw mined: never driven again, nor released, on a read
+    /// (of a lagging replica) that still shows them locked by us. Bounded as the other per-job
+    /// memories are.
+    fulfilled: Mutex<HashSet<B256>>,
     secret_path: PathBuf,
     store: Mutex<Option<Arc<Store>>>,
     serving: Mutex<Option<Arc<Serving>>>,
+    /// The replacement of a broker that exited on its own ([`Self::watch_broker`]).
+    restarts: Mutex<BrokerRestarts>,
     /// The last self-test passed (and serving started).
     enabled: AtomicBool,
     gov: GovernanceView,
@@ -940,7 +1200,9 @@ impl WitnessRuntime {
                 );
                 BacklogSource::Fixed(BacklogReading::fixed(Backlog::Known(b), Some(0)))
             }
-            None => BacklogSource::Reader(Arc::new(BacklogReader::default())),
+            // The miner's one reader: inline fulfils, the Keccak STARK claim gate and the session
+            // uploader read through the same cache.
+            None => BacklogSource::Reader(client.backlog_reader()),
         };
         let mut da_policy = DaCapPolicy::new(w.fulfil_da_cap_bytes).unwrap_or_default();
         da_policy.hold_backlog_bytes = w.da_backlog_hold_bytes;
@@ -1033,9 +1295,13 @@ impl WitnessRuntime {
                 .hemi_per_eth_expires
                 .as_deref()
                 .and_then(|s| rate_expiry(s).ok()),
+            rate_paged_at: AtomicU64::new(0),
+            skew_paged_at: AtomicU64::new(0),
+            fulfilled: Mutex::new(HashSet::new()),
             secret_path,
             store: Mutex::new(None),
             serving: Mutex::new(None),
+            restarts: Mutex::new(BrokerRestarts::default()),
             enabled: AtomicBool::new(false),
             gov,
             backlog,
@@ -1092,8 +1358,35 @@ impl WitnessRuntime {
             self.client.hemi_prove,
             self.client.address,
         );
-        match blocking(move || open_store(&r, chain, router, prover)).await {
+        // Windows: who else can reach the store, read BEFORE it is opened and paged whether or not
+        // it opens: a store another user planted a tree in is refused (`BadLayout`), and its
+        // RETENTION-UNAVAILABLE needs this page to say why. Opened whoever can reach it, every held
+        // lock is still proven; new witness jobs are refused while others can write it
+        // (`start_serving`).
+        #[cfg(windows)]
+        {
+            let r = r.clone();
+            let found = blocking(move || {
+                run::store_access::check(&[
+                    ("retention store", r.dir.as_path()),
+                    ("segment directory", r.segment_dir.as_path()),
+                ])
+            })
+            .await
+            .unwrap_or_default();
+            for f in found {
+                match f {
+                    Ok(e) => tracing::error!("PAGE: RETENTION-EXPOSED {}", e.text),
+                    Err(why) => tracing::warn!("witness: {why}"),
+                }
+            }
+        }
+        let held_path = store_held_path();
+        let uuid = r.store_uuid.clone();
+        let held = load_store_held(&held_path, &uuid);
+        match blocking(move || open_store(&r, chain, router, prover, held)).await {
             Ok(Ok(s)) => {
+                save_store_held(&held_path, &uuid, s.usage().inodes);
                 let report = s.open_report();
                 tracing::info!(
                     "witness: retention store at {} open (uuid {}, {} leftover writes removed)",
@@ -1176,6 +1469,18 @@ impl WitnessRuntime {
         let Some(broker_section) = config.broker.clone() else {
             return self.disable("no [broker] section".into());
         };
+        // Windows: every sandboxed process (an AppContainer) reads this user's registry
+        // environment, so none starts beside a copy of the key there (a `setx` copy), nor beside
+        // a secret Low processes could read; looked at again before each one starts.
+        #[cfg(windows)]
+        if let Err(why) = blocking(zkminer_prover::windows_sandbox::secrets_closed_to_sandboxes)
+            .await
+            .unwrap_or_else(|e| Err(format!("{e:#}")))
+        {
+            return self.disable(format!(
+                "something the witness sandboxes could read is open to them: {why}"
+            ));
+        }
         #[cfg(target_os = "linux")]
         let root = match blocking(zkminer_witness_sandbox::delegated_root).await {
             Ok(Ok(r)) => r,
@@ -1193,20 +1498,58 @@ impl WitnessRuntime {
             return self.disable("the retention store is unavailable".into());
         }
         if let Some(r) = &self.retention {
-            if let Err(e) = std::fs::create_dir_all(&r.segment_dir) {
+            // Windows: made this account's alone (`store_access`), as the store's own directories
+            // are on Linux (mode 0700).
+            #[cfg(windows)]
+            let made = zkminer_config::wallet::create_private_dir(&r.segment_dir).map(drop);
+            #[cfg(not(windows))]
+            let made = std::fs::create_dir_all(&r.segment_dir);
+            if let Err(e) = made {
                 return self.disable(format!(
                     "the segment directory {}: {e}",
                     r.segment_dir.display()
                 ));
             }
+            // Windows: no new witness job while another user of the PC can change the store or
+            // the segment directory (the held locks are still proven from the store).
+            #[cfg(windows)]
+            {
+                let r = r.clone();
+                let found = blocking(move || {
+                    run::store_access::check(&[
+                        ("retention store", r.dir.as_path()),
+                        ("segment directory", r.segment_dir.as_path()),
+                    ])
+                })
+                .await
+                .unwrap_or_default();
+                // An ACL that cannot be read (FAT, exFAT, a share) is refused too: nothing then says
+                // who else can write the store.
+                for f in found {
+                    match f {
+                        Ok(e) if e.refuse => return self.disable(e.text),
+                        Ok(_) => {}
+                        Err(why) => {
+                            return self.disable(format!(
+                                "{why}: witness serving needs a store whose access this host can \
+                                 read (an NTFS directory set up by `zkminer witness init-store`)"
+                            ))
+                        }
+                    }
+                }
+            }
         }
         let bin = |configured: Option<&Path>, name: &str| -> Result<PathBuf, String> {
             let p = paths::binary(configured, name).map_err(|e| format!("locating {name}: {e}"))?;
-            if p.is_file() {
-                Ok(p)
-            } else {
-                Err(format!("{} does not exist", p.display()))
+            if !p.is_file() {
+                return Err(format!("{} does not exist", p.display()));
             }
+            // Windows: held to the rule every program the miner starts is held to.
+            #[cfg(windows)]
+            if let Some(why) = zkminer_prover_protocol::trust::start_refusal(&p) {
+                return Err(format!("not running {}: {why}", p.display()));
+            }
+            Ok(p)
         };
         let binaries = (|| {
             Ok::<_, String>((
@@ -1234,7 +1577,32 @@ impl WitnessRuntime {
             }
             Err(e) => return self.disable(format!("the execute worker's build handshake: {e}")),
         }
+        // The builder runner's, before any requester's builder runs in it: a runner of another
+        // release would end runs with exit codes this miner reads by other rules.
+        match runner_build(&builder_binary).await {
+            Ok(b) => tracing::info!(
+                "witness: the builder runner is version {} (runner protocol {})",
+                b.version,
+                b.protocol
+            ),
+            Err(e) => return self.disable(e),
+        }
         let sp1_execute_binary = self.sp1_execute_worker(&root).await;
+        // Windows: the broker's configuration (its endpoints, provider keys, egress and DNS
+        // settings) and the key files it names, held to the rule the miner's own configuration is
+        // (`run::broker_replace_refusal`): no witness serving with ones someone else could replace.
+        #[cfg(windows)]
+        if let Some(why) = run::broker_replace_refusal(config) {
+            return self.disable(why);
+        }
+        // The broker writes below its `spool_dir`: never among the miner's own directories.
+        if let Err(e) = zkminer_witness_host::broker_proc::check_spool_dir(
+            &broker_section.config,
+            config,
+            &self.secret_path,
+        ) {
+            return self.disable(format!("{e:#}"));
+        }
         let broker = match BrokerProcess::start(
             &spawner,
             &broker_binary,
@@ -1248,11 +1616,11 @@ impl WitnessRuntime {
         };
         let broker_client = broker.client.clone();
         let connector = broker.connector.clone();
-        if let Err(why) =
-            bounded_self_test("broker", broker_self_test(&broker_client, &connector)).await
-        {
-            return self.disable(why);
+        let head_fresh = broker.head_fresh;
+        if let Err(failure) = broker_self_test(&broker_client, &connector).await {
+            return self.broker_test_failed(failure);
         }
+        lock(&self.restarts).endpoints_settled();
         if self.switched_off.load(Ordering::SeqCst) {
             tracing::warn!(
                 "witness serving did not start: [witness] enabled = false in the configuration now"
@@ -1261,6 +1629,7 @@ impl WitnessRuntime {
         }
         *lock(&self.serving) = Some(Arc::new(Serving {
             spawner,
+            started: Instant::now(),
             broker: Mutex::new(broker),
             broker_client,
             connector,
@@ -1269,6 +1638,7 @@ impl WitnessRuntime {
             execute_binary,
             probe_binary,
             sp1_execute_binary,
+            head_fresh,
         }));
         self.enabled.store(true, Ordering::SeqCst);
         tracing::info!(
@@ -1299,6 +1669,16 @@ impl WitnessRuntime {
         };
         *lock(&self.sp1_execute_build) = None;
         let bin = match paths::binary(configured, paths::SP1_EXECUTE_BINARY) {
+            // Windows: held to the rule every program the miner starts is held to.
+            #[cfg(windows)]
+            Ok(bin)
+                if bin.is_file()
+                    && zkminer_prover_protocol::trust::start_refusal(&bin).is_some() =>
+            {
+                let why = zkminer_prover_protocol::trust::start_refusal(&bin).unwrap_or_default();
+                unserved(&format!("not running {}: {why}", bin.display()));
+                return None;
+            }
             Ok(bin) if bin.is_file() => bin,
             Ok(bin) => {
                 unserved(&format!("{} does not exist", bin.display()));
@@ -1383,19 +1763,32 @@ impl WitnessRuntime {
     }
 
     /// Windows: the sandbox self-test (`zkminer_witness_host::sandbox_check::self_test`: the probe in
-    /// every role's AppContainer and job object), on a thread of its own as on Linux, with the same
-    /// one-at-a-time rule.
+    /// every role's AppContainer and job object, refused the miner's config, key file and `.env`
+    /// and, but in the broker's, the broker's config and key files), on a thread of its own as on
+    /// Linux, with the same one-at-a-time rule.
     #[cfg(windows)]
     async fn sandbox_self_test(&self, probe: &Path) -> Result<(), String> {
         if self.sandbox_test_running.swap(true, Ordering::SeqCst) {
             return Err("the previous sandbox self-test has not finished".into());
         }
         let (probe, running) = (probe.to_path_buf(), self.sandbox_test_running.clone());
+        let (config, config_path) = (lock(&self.serve).clone(), self.secret_path.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("witness-sandbox-self-test".into())
             .spawn(move || {
-                let report = zkminer_witness_host::sandbox_check::self_test(&probe);
+                use zkminer_witness_host::sandbox_check::{secrets_of, Secrets};
+                let secrets = match &config {
+                    Some(config) => secrets_of(config, Some(&config_path)),
+                    None => Secrets {
+                        miner: vec![config_path]
+                            .into_iter()
+                            .filter(|p| p.is_file())
+                            .collect(),
+                        broker: Vec::new(),
+                    },
+                };
+                let report = zkminer_witness_host::sandbox_check::self_test(&probe, &secrets);
                 running.store(false, Ordering::SeqCst);
                 let _ = tx.send(report);
             });
@@ -1414,20 +1807,102 @@ impl WitnessRuntime {
         Ok(())
     }
 
-    /// Every hour, a [`Self::self_test_round`] (§10.3).
+    /// Every hour, a [`Self::self_test_round`] (§10.3); between them, every
+    /// [`BROKER_WATCH_EVERY`], a look at the broker's process ([`Self::watch_broker`]).
     async fn self_test_loop(self: Arc<Self>) {
+        let mut round_due = Instant::now() + SELF_TEST_EVERY;
         loop {
-            tokio::time::sleep(SELF_TEST_EVERY).await;
+            tokio::time::sleep(BROKER_WATCH_EVERY).await;
             if self.stopping() {
                 return;
             }
-            self.self_test_round().await;
+            // The hourly round, or one owed sooner (an endpoint did not answer the last one).
+            let early = lock(&self.restarts).early_round(Instant::now());
+            if early || Instant::now() >= round_due {
+                self.self_test_round().await;
+                round_due = Instant::now() + SELF_TEST_EVERY;
+            } else {
+                self.watch_broker().await;
+            }
+        }
+    }
+
+    /// Serving goes off for a failed broker self-test (paged, running simulations aborted). When
+    /// the only checks that failed say an endpoint did not answer, the self-tests run again after
+    /// [`endpoint_retry_wait`] instead of at the next hourly round: nothing is wrong with the
+    /// sandbox or the floor, and a provider that throttled one request is back in minutes.
+    fn broker_test_failed(&self, failure: BrokerTestFailure) {
+        if !failure.unanswered_only {
+            lock(&self.restarts).endpoints_settled();
+            return self.disable(failure.why);
+        }
+        let wait = lock(&self.restarts).endpoints_unanswered(Instant::now());
+        self.disable(format!(
+            "{}: an endpoint did not answer when asked three times (the sandbox and network-floor checks \
+             passed); the self-tests run again in {} min",
+            failure.why,
+            wait.as_secs() / 60
+        ));
+    }
+
+    /// The broker of `s` exited with `status` without being cut off: it ended on its own (a crash,
+    /// an out-of-memory kill, its control channel lost), which is this host's failure and no sign
+    /// of a broker that broke a protocol. Serving goes off (paged, running simulations aborted),
+    /// `s` is dropped so that nothing more is asked of a broker that is gone, and a new one is owed
+    /// ([`BrokerRestarts`]). Nothing if `s` is no longer the serving side.
+    fn broker_exited(&self, s: &Arc<Serving>, status: std::process::ExitStatus) {
+        {
+            let mut serving = lock(&self.serving);
+            if !serving.as_ref().is_some_and(|now| Arc::ptr_eq(now, s)) {
+                return;
+            }
+            *serving = None;
+        }
+        let wait = lock(&self.restarts).exited(s.started.elapsed(), Instant::now());
+        self.disable(format!(
+            "the witness broker exited ({status}) after {} s: a new one is started {}",
+            s.started.elapsed().as_secs(),
+            match wait.as_secs() {
+                0 => "now".to_string(),
+                secs => format!("in {secs} s (brokers before it exited early too)"),
+            }
+        ));
+    }
+
+    /// Between self-test rounds: a broker that exited on its own is replaced, when its wait is
+    /// over ([`broker_restart_wait`]). A broker the miner cut off stays as it is: [`Self::serving`]
+    /// and the next round page it, and nothing replaces a broker killed as compromised. Nothing
+    /// while the configuration file switched serving off.
+    async fn watch_broker(self: &Arc<Self>) {
+        if self.switched_off.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(s) = lock(&self.serving).clone() {
+            let (exited, cut_off) = {
+                let mut b = lock(&s.broker);
+                (b.exited(), b.cut_off())
+            };
+            match exited {
+                Some(status) if !cut_off => self.broker_exited(&s, status),
+                _ => {
+                    // A broker is there (or was cut off): none is owed.
+                    lock(&self.restarts).due = None;
+                    return;
+                }
+            }
+        }
+        let due = lock(&self.restarts).due;
+        if due.is_some_and(|at| Instant::now() >= at) && self.try_start_serving().await {
+            // Started, or failed with its own page: a start that failed is tried again with the
+            // hourly round, as any other.
+            lock(&self.restarts).due = None;
         }
     }
 
     /// Serving follows the self-tests: a start that failed (or never finished) is tried again; once
-    /// started, both self-tests run again and switch serving off or back on with their result.
-    /// Nothing while the configuration file switched serving off.
+    /// started, both self-tests run again and switch serving off or back on with their result. A
+    /// broker found exited (and not cut off) is not tested: serving goes off and a new broker is
+    /// owed ([`Self::broker_exited`]). Nothing while the configuration file switched serving off.
     async fn self_test_round(self: &Arc<Self>) -> SelfTestRound {
         if self.switched_off.load(Ordering::SeqCst) {
             return SelfTestRound::SwitchedOff;
@@ -1447,21 +1922,29 @@ impl WitnessRuntime {
             let mut b = lock(&s.broker);
             (b.exited(), b.cut_off())
         };
+        // Set when the broker's self-test failed only because an endpoint did not answer.
+        let mut unanswered_only = false;
         let result = match exited {
             _ if cut_off => Err(
                 "the connector cut the broker off (it broke the connector protocol) and killed it"
                     .into(),
             ),
-            Some(status) => Err(format!("the broker exited ({status})")),
-            None => match bounded_self_test("sandbox", self.sandbox_self_test(&s.probe_binary))
-                .await
-            {
-                Err(why) => Err(why),
-                Ok(()) => {
-                    bounded_self_test("broker", broker_self_test(&s.broker_client, &s.connector))
+            // Not left off for good: replaced (the next look at the broker starts the new one).
+            Some(status) => {
+                self.broker_exited(&s, status);
+                return SelfTestRound::BrokerExited;
+            }
+            None => {
+                match bounded_self_test("sandbox", self.sandbox_self_test(&s.probe_binary)).await {
+                    Err(why) => Err(why),
+                    Ok(()) => broker_self_test(&s.broker_client, &s.connector)
                         .await
+                        .map_err(|failure| {
+                            unanswered_only = failure.unanswered_only;
+                            failure.why
+                        }),
                 }
-            },
+            }
         };
         // The execute worker's build again (its binary may have been replaced in place): new bundles
         // record it, and retained ones are revalidated against it.
@@ -1480,6 +1963,11 @@ impl WitnessRuntime {
                     Err(e) => Err(format!("the execute worker's build handshake: {e}")),
                 }
             }
+            Err(why) => Err(why),
+        };
+        // The builder runner's too (one replaced in place may be another release's).
+        let result = match result {
+            Ok(()) => runner_build(&s.builder_binary).await.map(|_| ()),
             Err(why) => Err(why),
         };
         // The SP1 execute worker's too: one that fails now serves no SP1 job until it passes again
@@ -1509,6 +1997,7 @@ impl WitnessRuntime {
         }
         match result {
             Ok(()) => {
+                lock(&self.restarts).endpoints_settled();
                 // Not over a kill switch thrown while the tests ran.
                 if !self.switched_off.load(Ordering::SeqCst)
                     && !self.enabled.swap(true, Ordering::SeqCst)
@@ -1518,8 +2007,15 @@ impl WitnessRuntime {
                 SelfTestRound::Passed
             }
             Err(why) => {
-                self.disable(why);
-                SelfTestRound::Failed
+                self.broker_test_failed(BrokerTestFailure {
+                    why,
+                    unanswered_only,
+                });
+                if unanswered_only {
+                    SelfTestRound::EndpointsUnanswered
+                } else {
+                    SelfTestRound::Failed
+                }
             }
         }
     }
@@ -1699,35 +2195,40 @@ impl WitnessRuntime {
         self.inline_sp1_waiting.store(waiting, Ordering::Relaxed);
     }
 
+    /// The jobs outstanding here besides `jid`, all of them and those of `backend`
+    /// ([`outstanding_on`]): unfinished inline jobs and other witness locks holding a card. With
+    /// none of `backend`'s, a proof of `jid` lands on a warm worker of `backend` that nothing else
+    /// is using.
+    async fn outstanding_besides(&self, backend: &str, jid: B256) -> (usize, usize) {
+        let holding: Vec<B256> = lock(&self.tasks)
+            .iter()
+            .filter(|(j, t)| **j != jid && t.phase.holds_card())
+            .map(|(j, _)| *j)
+            .collect();
+        // A witness lock is in the brain's jobs too, with no backend until its proof starts: counted
+        // once, as the witness lock it is.
+        let unfinished: Vec<String> = {
+            let st = self.state.read().await;
+            st.active_jobs
+                .iter()
+                .filter(|j| {
+                    j.info.job_id != jid
+                        && !holding.contains(&j.info.job_id)
+                        && !proof_finished(&j.status)
+                })
+                .map(|j| j.prover_backend.clone())
+                .collect()
+        };
+        let witness: Vec<&str> = holding.iter().map(|j| self.job_backend(*j)).collect();
+        outstanding_on(backend, &unfinished, &witness)
+    }
+
     /// Why one more SP1 witness claim (`jid`'s) must wait, as the inline SP1 gate decides one: the
     /// SP1 claims made here and not proved yet (inline ones, and witness ones holding a card whose
     /// proof has not finished, the one proving now included, as the inline gate counts its own), against
     /// the proofs the host's RAM can stage beside the warm server (`sp1_concurrent_capacity`): two
     /// claims that each fit the RAM alone, claimed together, would wait for the same memory, and the
     /// one that does not get it is released with a strike that is the miner's own doing.
-    /// Whether no job of `backend` but `jid` is outstanding here: no inline job unfinished on it (or
-    /// on a backend not known yet), and no other witness lock of it holding a card. Then a proof of
-    /// `jid` lands on a warm worker of `backend` that nothing else is using.
-    async fn backend_has_nothing_outstanding(&self, backend: &str, jid: B256) -> bool {
-        let unfinished: Vec<String> = {
-            let st = self.state.read().await;
-            st.active_jobs
-                .iter()
-                .filter(|j| j.info.job_id != jid && !proof_finished(&j.status))
-                .map(|j| j.prover_backend.clone())
-                .collect()
-        };
-        let witness = lock(&self.tasks)
-            .iter()
-            .filter(|(j, t)| **j != jid && t.phase.holds_card())
-            .map(|(j, _)| *j)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .filter(|j| self.job_backend(*j) == backend)
-            .count();
-        nothing_outstanding_on(backend, &unfinished, witness)
-    }
-
     async fn sp1_claim_held_back(&self, jid: B256) -> Option<String> {
         let room = zkminer_prover::engine::worker_pool()?
             .sp1_concurrent_capacity()
@@ -1805,7 +2306,19 @@ impl WitnessRuntime {
 
     /// [`take_card`] on this runtime's tasks and the brain's latest view of the cards, for a job
     /// with `gate`'s terms. A job it turns away waits for a card to free ([`Self::wake_card_waits`]).
-    fn take_card(&self, jid: B256, gate: &GateOk, fits: &[(String, u64)]) -> bool {
+    ///
+    /// `uncredited`: for a job whose claim gate credited the warm worker of its backend (nothing else
+    /// of it was outstanding), that backend and, if its proof does not fit host memory without the
+    /// credit, why. `Err(why)` when another witness claim of the backend took a card since: the
+    /// credit is that claim's, which the gate could not see, as the two gates ran side by side. Judged
+    /// under the tasks' lock, as the card is taken, so of two such claims one alone keeps the credit.
+    fn take_card(
+        &self,
+        jid: B256,
+        gate: &GateOk,
+        fits: &[(String, u64)],
+        uncredited: Option<(&str, Option<String>)>,
+    ) -> Result<bool, String> {
         let cards = *lock(&self.cards);
         let busy = self.busy_cards_now();
         let queue = QueueTerms {
@@ -1817,6 +2330,13 @@ impl WitnessRuntime {
         let took = {
             let mut tasks = lock(&self.tasks);
             let had = tasks.get(&jid).is_some_and(|t| t.phase.holds_card());
+            if let Some((backend, Some(why))) = uncredited.filter(|_| !had) {
+                if warm_credit_taken(&tasks, jid, |j| self.job_backend(j) == backend) {
+                    drop(tasks);
+                    lock(&self.card_waits).insert(jid);
+                    return Err(why);
+                }
+            }
             let took = take_card(&mut tasks, cards, &busy, jid, fits, Some(queue));
             if let Some(t) = tasks.get(&jid).filter(|t| took && !had && t.queued) {
                 tracing::info!(
@@ -1836,7 +2356,7 @@ impl WitnessRuntime {
         } else {
             waits.insert(jid);
         }
-        took
+        Ok(took)
     }
 
     /// [`give_back_card`] on this runtime's tasks.
@@ -1882,7 +2402,8 @@ impl WitnessRuntime {
     pub(crate) fn claim_release(self: &Arc<Self>, jid: B256) -> ReleaseClaim {
         let witness = self.is_witness_lock(jid) || known_class(jid) == Some(Class::Witness);
         let mut tasks = lock(&self.tasks);
-        if tasks.contains_key(&jid) {
+        // Fulfilled here (its lock ended with the fulfil): nothing to release.
+        if tasks.contains_key(&jid) || lock(&self.fulfilled).contains(&jid) {
             return ReleaseClaim::Owned;
         }
         if !witness {
@@ -2154,14 +2675,50 @@ impl WitnessRuntime {
                 return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_POST_LOCK);
             }
         }
+        // An expired rate is decided here, as serving off is: a task started for the job would only
+        // find it out and page, on every pass (looked at again a minute later).
+        if self.rate_expired() {
+            return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_RATE_EXPIRED);
+        }
+        // The broker judges a node at the chain's head against this host's clock, within its
+        // `head_fresh_secs`; the claim gate allowed 300 s of skew, so with the clock behind by more
+        // than the first a lagging node read fresh, its "lacks the block" was final and the caller
+        // blamed. One rule: the claim gate's own reading of the skew, at the broker's tolerance.
+        let fresh = lock(&self.serving).as_ref().map(|s| s.head_fresh);
+        if let Some(why) = fresh.and_then(|f| {
+            freshness_skew_refusal(zkminer_chain::client::chain_clock_skew_secs(), f.as_secs())
+        }) {
+            if rate_page_due(&self.skew_paged_at, now) {
+                tracing::warn!(
+                    "PAGE: CLOCK-SKEW — {why}; witness jobs are not simulated until they agree"
+                );
+            }
+            return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_CLOCK_SKEW);
+        }
         // Not now, and not the job's doing: the brain has not said what its cards are doing yet, or
         // the host's prove-worker builds are not all known yet. A busy card does not hold the
         // simulation back: it runs on the CPU, and only the claim waits for a card ([`take_card`]).
-        if lock(&self.cards).is_none()
-            || self
-                .worker_builds(backend == zkminer_prover_protocol::BACKEND_SP1)
-                .is_none()
-        {
+        let sp1 = backend == zkminer_prover_protocol::BACKEND_SP1;
+        if lock(&self.cards).is_none() {
+            return Route::Witness;
+        }
+        if self.worker_builds(sp1).is_none() {
+            // Not "not yet" but "not here" when no prove slot of its backend could still name a
+            // build (none on this host, or every one declined at its handshake): set aside, and
+            // said, as a job this host does not serve is. Kept every pass instead, it held a
+            // price slot of the brain's cut for good, with nothing logged.
+            if self.no_prove_slot(sp1) {
+                if self.notice(jid, "no-prove-worker") {
+                    tracing::info!(
+                        "witness job {}: no {} prove worker here can prove it (none, or every one \
+                         declined at its start) — not simulated; looked at again in {} s",
+                        short(jid),
+                        if sp1 { "SP1" } else { "risc0" },
+                        UNSERVED_SET_ASIDE.as_secs()
+                    );
+                }
+                return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_NO_PROVE_WORKER);
+            }
             return Route::Witness;
         }
         let token = AbortToken::new();
@@ -2233,7 +2790,9 @@ impl WitnessRuntime {
     /// `deadline_safety_margin`. A job is sized on the cards it fits ([`WitnessPlan::for_job`]).
     /// `po2s` (the host's sizes) only seed the floor when no card is enabled. `held`: for a lock
     /// held already, on the cards it proves on (risc0 switched off included, the cards the operator
-    /// switched off left out, as its proof runs), not on those a new claim may take.
+    /// switched off left out, as its proof runs), not on those a new claim may take. A new claim is
+    /// planned on the cards not quarantined for witness proofs (§16): one sized on a quarantined
+    /// card, the only one fast enough, was claimed and then released, its proof refused there.
     async fn prove_plan(&self, po2s: &[u8], held: bool) -> WitnessPlan {
         let cards = if held {
             let disabled = run::operator_disabled_slots(&self.state).await;
@@ -2241,7 +2800,10 @@ impl WitnessRuntime {
             cards.retain(|c| !disabled.contains(&c.slot));
             cards
         } else {
-            run::current_risc0_cards(&self.state, true).await
+            let cards = run::current_risc0_cards(&self.state, true).await;
+            let slots: Vec<String> = cards.iter().map(|c| c.slot.clone()).collect();
+            let quarantined = self.quarantined(&slots).await;
+            claim_cards(cards, |c| c.slot.as_str(), &quarantined)
         };
         let vram: std::collections::HashMap<String, Option<u64>> =
             zkminer_prover::engine::worker_pool()
@@ -2330,6 +2892,18 @@ impl WitnessRuntime {
         (!builds.is_empty()).then_some(builds)
     }
 
+    /// Whether this host has no prove slot of the backend `sp1` that could still name a build: none
+    /// at all, or every one declined at its handshake (a slot whose handshake is pending still may).
+    /// Not without a worker pool (nothing is known yet).
+    fn no_prove_slot(&self, sp1: bool) -> bool {
+        let backend = if sp1 {
+            zkminer_prover_protocol::BACKEND_SP1
+        } else {
+            zkminer_prover_protocol::BACKEND_RISC0
+        };
+        zkminer_prover::engine::worker_pool().is_some_and(|p| p.worker_builds(backend).is_empty())
+    }
+
     /// [`Self::prove_worker_builds`] and the execute worker's build (its handshake's; its journals are
     /// the bundle's): what revalidation compares a bundle with (§15.2). `sp1`: the SP1 workers'.
     fn worker_builds(&self, sp1: bool) -> Option<Vec<String>> {
@@ -2411,9 +2985,12 @@ impl WitnessRuntime {
     }
 
     /// The cards (slots) a new witness claim of the backend `sp1` may be proven on: the enabled
-    /// risc0 cards, or the enabled SP1 slots.
+    /// risc0 cards, or the enabled SP1 slots, each with a prove worker that is up or may start
+    /// again (the inline claim gate's rule, `is_backend_healthy`, here by slot: not one that
+    /// declined or whose worker failed until it was retired). Counted, a claim was taken onto a
+    /// card no worker would prove it on.
     async fn claim_slots(&self, sp1: bool) -> Vec<String> {
-        if sp1 {
+        let slots: Vec<String> = if sp1 {
             self.sp1_slots(true).await
         } else {
             run::current_risc0_cards(&self.state, true)
@@ -2421,6 +2998,13 @@ impl WitnessRuntime {
                 .into_iter()
                 .map(|c| c.slot)
                 .collect()
+        };
+        match zkminer_prover::engine::worker_pool() {
+            Some(pool) => slots
+                .into_iter()
+                .filter(|s| pool.is_backend_healthy(s))
+                .collect(),
+            None => slots,
         }
     }
 
@@ -2506,7 +3090,8 @@ impl WitnessRuntime {
     /// (its measured Groth16 wrap with headroom, else the 120 s an SP1 proof is allowed, a CPU
     /// slot's minutes); the operator's `deadline_safety_margin`. The Groth16 wrap's host memory
     /// (some 28 GB beside the resident `sp1-gpu-server`) is the dispatcher's charge at the claim
-    /// gate (`sp1_proof_charge`) and at the proof. `held`: as [`Self::prove_plan`]'s.
+    /// gate (`sp1_proof_charge`) and at the proof. `held`: as [`Self::prove_plan`]'s (a new claim
+    /// is planned on the slots not quarantined).
     async fn sp1_prove_plan(&self, held: bool) -> WitnessPlan {
         let slots = if held {
             let disabled = run::operator_disabled_slots(&self.state).await;
@@ -2514,7 +3099,9 @@ impl WitnessRuntime {
             slots.retain(|s| !disabled.contains(s));
             slots
         } else {
-            self.sp1_slots(true).await
+            let slots = self.sp1_slots(true).await;
+            let quarantined = self.quarantined(&slots).await;
+            claim_cards(slots, |s| s.as_str(), &quarantined)
         };
         let pool = zkminer_prover::engine::worker_pool();
         let st = self.state.read().await;
@@ -2676,6 +3263,12 @@ impl WitnessRuntime {
             .filter(|p| p.measure_worker_count(backend).is_some_and(|n| n > 0))
             .ok_or_else(|| busy("no SP1 measure worker derives the ELF's vkey"))?;
         lock(&self.sp1_vkeys).admit(caller, hash, Instant::now())?;
+        // One SP1 set-up at a time, the inline path's included: two at once held both SP1 measure
+        // workers, for up to their bound each.
+        let Some(slot) = super::super::sp1_bind::take_set_up_slot(hash) else {
+            lock(&self.sp1_vkeys).finish(caller, hash, Sp1VkeyEnd::NotRun, Instant::now());
+            return Err(busy("another SP1 program is being set up"));
+        };
         // Everything after the admission runs on the blocking thread, its end recorded there: a
         // pipeline that drops this future (an abort) leaves a derivation running, which must keep
         // its place until it is over.
@@ -2685,8 +3278,13 @@ impl WitnessRuntime {
             token.clone(),
         );
         blocking(move || {
+            let _slot = slot;
+            let _ = zkminer_prover::dispatcher::take_measure_cost();
             let end = |e: Sp1VkeyEnd| lock(&budget).finish(caller, hash, e, Instant::now());
             let deadline = Instant::now() + SP1_VKEY_TIMEOUT;
+            // Whether the machine slept while it derived: a worker's watchdog counts a sleep on
+            // Windows, and fired at the wake.
+            let stretch = zkminer_prover::slept::Stretch::now();
             let e = loop {
                 if token.is_aborted() || shutting_down() {
                     end(Sp1VkeyEnd::NotRun);
@@ -2715,22 +3313,36 @@ impl WitnessRuntime {
                 }
             };
             tracing::warn!("witness: deriving an SP1 ELF's vkey failed: {e:#}");
-            if e.downcast_ref::<t::ProgramIdRefused>().is_some() {
-                end(Sp1VkeyEnd::Answered);
-                return Err((
-                    SkipReason::ElfImageIdMismatch,
-                    "the ELF is not one SP1 derives a vkey for".to_string(),
-                ));
-            }
-            // The derivation is a function of the bytes alone: a wall clock (over the whole bound)
-            // or a death while deriving counts against the ELF (twice and it is the ELF's verdict)
-            // and its caller.
-            if e.downcast_ref::<t::MeasureWallClockTimeout>().is_some()
-                || e.downcast_ref::<t::MeasureWorkerDied>().is_some()
-            {
-                end(Sp1VkeyEnd::Failed);
-            } else {
-                end(Sp1VkeyEnd::NotRun);
+            // As the inline path counts it (`sp1_bind::failed_derivation`): a wall clock, a death,
+            // or any other answer from a worker the ELF was sent to counts against the ELF (twice
+            // and it is the ELF's verdict) and its caller; what never reached a worker does not.
+            // Nor does an end this host caused: the machine slept through the watchdog, the host's
+            // memory ran short, or the host stopped the worker. Counted, two of them made every job
+            // of the ELF a final, caller-blamed refusal for 8 days.
+            let reached = zkminer_prover::dispatcher::take_measure_cost().workers_used > 0;
+            use super::super::sp1_bind::{failed_derivation, Derived};
+            let ended_by_host = stretch.slept()
+                || e.downcast_ref::<t::HostMemoryShortage>().is_some()
+                || e.downcast_ref::<t::ShortageOutsideTheJob>().is_some()
+                || e.downcast_ref::<zkminer_prover::dispatcher::WorkerRecycled>()
+                    .is_some();
+            match failed_derivation(&e, reached, shutting_down()) {
+                Derived::Refused => {
+                    end(Sp1VkeyEnd::Answered);
+                    return Err((
+                        SkipReason::ElfImageIdMismatch,
+                        "the ELF is not one SP1 derives a vkey for".to_string(),
+                    ));
+                }
+                Derived::Failed if sp1_vkey_failed(true, ended_by_host) => end(Sp1VkeyEnd::Failed),
+                Derived::Failed => {
+                    tracing::warn!(
+                        "witness: an SP1 ELF's vkey derivation was ended by this host (a sleep of the \
+                         machine, its memory, or a worker it stopped): not counted against the ELF"
+                    );
+                    end(Sp1VkeyEnd::NotRun)
+                }
+                _ => end(Sp1VkeyEnd::NotRun),
             }
             Err(busy("the ELF's SP1 vkey could not be derived now"))
         })
@@ -2854,6 +3466,27 @@ impl WitnessRuntime {
         }
     }
 
+    /// A refusal before the claim for a condition that passes on its own
+    /// ([`super::policy::passes_on_its_own`]): the job is set aside for
+    /// [`super::policy::PASSING_SET_ASIDE_SECS`], with no attempt counted and never final; others
+    /// are verdicts ([`Self::record_verdict`]).
+    async fn record_gate_refusal(
+        &self,
+        jid: B256,
+        caller: Address,
+        reason: SkipReason,
+        detail: &str,
+    ) {
+        if !super::policy::passes_on_its_own(reason) {
+            return self.record_verdict(jid, caller, reason, detail).await;
+        }
+        if !keeps_reservation(reason) {
+            run::collateral::unreserve(jid);
+        }
+        self.record_verdict_planned(jid, caller, reason, detail, None, true)
+            .await;
+    }
+
     /// [`Self::record_verdict`], with the retry after `ttl_secs` instead of its plan's when given.
     async fn record_verdict_with(
         &self,
@@ -2862,6 +3495,20 @@ impl WitnessRuntime {
         reason: SkipReason,
         detail: &str,
         ttl_secs: Option<u64>,
+    ) {
+        self.record_verdict_planned(jid, caller, reason, detail, ttl_secs, false)
+            .await;
+    }
+
+    /// [`Self::record_verdict_with`]; `passing`: as [`Self::record_gate_refusal`] records it.
+    async fn record_verdict_planned(
+        &self,
+        jid: B256,
+        caller: Address,
+        reason: SkipReason,
+        detail: &str,
+        ttl_secs: Option<u64>,
+        passing: bool,
     ) {
         // Only a deferral waits for a card; a judgement of the job is not woken by one.
         if reason != SkipReason::NotAdmitted {
@@ -2880,8 +3527,15 @@ impl WitnessRuntime {
             }
             None => None,
         };
-        let carry = super::policy::carry(last.as_ref(), reason);
-        let mut plan = super::policy::plan_with(reason, carry, rand::random::<f64>());
+        let (carry, mut plan) = if passing {
+            super::policy::passing_plan(last.as_ref())
+        } else {
+            let carry = super::policy::carry(last.as_ref(), reason);
+            (
+                carry,
+                super::policy::plan_with(reason, carry, rand::random::<f64>()),
+            )
+        };
         if let Some(t) = ttl_secs.filter(|_| !plan.final_verdict) {
             plan.ttl_secs = t;
         }
@@ -3141,14 +3795,23 @@ impl WitnessRuntime {
     }
 
     /// `[witness] hemi_per_eth_expires` has passed (`PAGE: RATE-EXPIRED`; held locks continue).
+    /// Paged when it is first found so, then at most every [`RATE_PAGE_EVERY_SECS`]: it is asked
+    /// of every open witness job on every pass, and one page each turned `pages.log` over within
+    /// minutes, the pages that mattered with it.
     fn rate_expired(&self) -> bool {
+        let now = chrono::Utc::now().timestamp();
         match self.rate_expires {
-            Some(t) if rate_secs_left(t, chrono::Utc::now().timestamp()) > 0 => false,
+            Some(t) if rate_secs_left(t, now) > 0 => false,
             _ => {
-                tracing::error!(
-                    "PAGE: RATE-EXPIRED [witness] hemi_per_eth_expires has passed (or is unset): no \
-                     witness job is admitted until it is renewed; held witness locks continue"
-                );
+                let now = u64::try_from(now).unwrap_or(0);
+                if rate_page_due(&self.rate_paged_at, now) {
+                    tracing::error!(
+                        "PAGE: RATE-EXPIRED [witness] hemi_per_eth_expires has passed (or is unset): no \
+                         witness job is admitted until it is renewed; held witness locks continue. Set \
+                         hemi_per_eth and a new hemi_per_eth_expires, then restart the miner: both are \
+                         read when it starts (with witness locks held, drain first)"
+                    );
+                }
                 true
             }
         }
@@ -3235,6 +3898,9 @@ impl WitnessRuntime {
         if let Some(why) = run::slash_latch::hold_short() {
             return Some(why);
         }
+        if let Some(why) = run::power_source::claim_hold() {
+            return Some(why);
+        }
         let st = self.state.read().await;
         claims_held_reason(
             run::held_locks_only(),
@@ -3278,10 +3944,11 @@ impl WitnessRuntime {
         m.insert(jid, proof_system_id);
     }
 
-    /// The host-RAM charge of an SP1 simulation: its execute's cap (`[witness]
-    /// sp1_execute_memory_bytes`) on the dispatcher's ledger, preemptible by a claimed proof (which
-    /// aborts the simulation through `token`). `Err` when it does not fit now; `Ok(None)` without a
-    /// worker pool (nothing else is charged there either).
+    /// The host-memory charge of an SP1 simulation: its execute's cap (`[witness]
+    /// sp1_execute_memory_bytes`) on the dispatcher's ledger, in RAM and on Windows in commit (the
+    /// cap its sandbox's job enforces), preemptible by a claimed proof (which aborts the simulation
+    /// through `token`). `Err` when it does not fit now, or a claimed proof is waiting for the
+    /// memory; `Ok(None)` without a worker pool (nothing else is charged there either).
     fn charge_sp1_simulation(
         &self,
         jid: B256,
@@ -3302,8 +3969,9 @@ impl WitnessRuntime {
         .map(Some)
         .ok_or_else(|| {
             format!(
-                "the {bytes}-byte cap of its SP1 execute does not fit in host RAM beside what is \
-                 reserved now ([witness] sp1_execute_memory_bytes)"
+                "the {bytes}-byte cap of its SP1 execute does not fit in host memory beside what \
+                 is reserved now, or a claimed proof is waiting for it ([witness] \
+                 sp1_execute_memory_bytes)"
             )
         })
     }
@@ -3431,7 +4099,7 @@ impl WitnessRuntime {
                     return None;
                 }
                 Ok(Err(e)) => {
-                    self.record_verdict(
+                    self.record_gate_refusal(
                         jid,
                         caller,
                         SkipReason::OperatorEndpoint,
@@ -3441,7 +4109,7 @@ impl WitnessRuntime {
                     return None;
                 }
                 Err(_) => {
-                    self.record_verdict(
+                    self.record_gate_refusal(
                         jid,
                         caller,
                         SkipReason::OperatorEndpoint,
@@ -3491,6 +4159,24 @@ impl WitnessRuntime {
                 caller,
                 SkipReason::ProveResources,
                 "no enabled risc0 card has a job size",
+            )
+            .await;
+            return None;
+        }
+        // Every card a new claim of its backend may take quarantined for witness proofs (the plan
+        // leaves them out, and the lock refuses the claim): not simulated for nothing.
+        let claim_slots = self.claim_slots(sp1).await;
+        if !claim_slots.is_empty()
+            && self.quarantined(&claim_slots).await.len() == claim_slots.len()
+        {
+            self.record_verdict(
+                jid,
+                caller,
+                SkipReason::NotAdmitted,
+                &format!(
+                    "every {} card is quarantined for witness proofs (post-lock failures)",
+                    backend_of(d.proofSystemId)
+                ),
             )
             .await;
             return None;
@@ -3565,7 +4251,8 @@ impl WitnessRuntime {
                 match self.chain_gates(&gate_input).await {
                     Ok(q) => (c, q),
                     Err(r) => {
-                        self.record_verdict(jid, caller, r, "the chain gates").await;
+                        self.record_gate_refusal(jid, caller, r, "the chain gates")
+                            .await;
                         return None;
                     }
                 }
@@ -3649,8 +4336,18 @@ impl WitnessRuntime {
                         } else {
                             reason
                         };
-                        self.record_verdict(jid, caller, reason, &format!("{step:?}: {detail}"))
-                            .await;
+                        let detail = format!("{step:?}: {detail}");
+                        use zkminer_witness_host::pipeline::Step;
+                        // The static gates judge no run of the job's code; nor does a builder whose
+                        // memory gave out while the host's commit was at its low-water mark
+                        // (`ProveResources` there): both are set aside, never final.
+                        if step == Step::StaticGates
+                            || (step == Step::Builder && reason == SkipReason::ProveResources)
+                        {
+                            self.record_gate_refusal(jid, caller, reason, &detail).await;
+                        } else {
+                            self.record_verdict(jid, caller, reason, &detail).await;
+                        }
                         return None;
                     }
                     Err(Skip::Aborted { reason, step }) => {
@@ -3703,7 +4400,7 @@ impl WitnessRuntime {
                 return None;
             }
             Err((reason, detail)) => {
-                self.record_verdict(jid, caller, reason, &format!("claim gate: {detail}"))
+                self.record_gate_refusal(jid, caller, reason, &format!("claim gate: {detail}"))
                     .await;
                 return None;
             }
@@ -3782,9 +4479,11 @@ impl WitnessRuntime {
             };
             if let Some(t) = &keccak {
                 let window = rec.fulfillment_timeout.saturating_sub(run::DEADLINE_FULFILL_MARGIN_SECS);
+                // The sessions ahead are this host's own queued Keccak locks, which drain: a
+                // deferral, not a judgement of the job (`DeadlineMargin` is final for 8 days).
                 if window < t.capacity_secs {
                     return Err((
-                        SkipReason::DeadlineMargin,
+                        SkipReason::NotAdmitted,
                         format!(
                             "its {window} s window cannot hold the Keccak STARK sessions ahead of it ({} s)",
                             t.capacity_secs
@@ -3830,9 +4529,12 @@ impl WitnessRuntime {
                     format!("about {prove_secs} s to prove, at or over the {timeout} s per-attempt proving timeout"),
                 ));
             }
+            // On the cards enabled now, at their rates and the margin set now: this host's limit as
+            // the watchdog's is (a card switched back on, a benchmark row or a margin changes it), not
+            // a deadline that gets closer (an Open job's window starts at its lock).
             if !deadline_fits(rec.fulfillment_timeout, prove_secs.saturating_add(after_proof), run::DEADLINE_FULFILL_MARGIN_SECS, run::MIN_ATTEMPT_BUDGET_SECS) {
                 return Err((
-                    SkipReason::DeadlineMargin,
+                    SkipReason::LimitsAboveHostMaxima,
                     if after_proof == 0 {
                         format!("about {prove_secs} s to prove in a {} s window", rec.fulfillment_timeout)
                     } else {
@@ -3880,16 +4582,18 @@ impl WitnessRuntime {
             if let Some(dir) = self.retention.as_ref().map(|r| r.segment_dir.clone()).filter(|_| !sp1) {
                 run::segment_disk::try_reserve(jid, need, &dir).map_err(|e| (SkipReason::ProveResources, e))?;
             }
-            if let (Some(pool), Some(available), Some(total)) = (
+            let mut host_room = None;
+            if let (Some(pool), Some(_), Some(_)) = (
                 zkminer_prover::engine::worker_pool(),
                 zkminer_prover::memory::mem_available_bytes(),
                 zkminer_prover::memory::mem_total_bytes(),
             ) {
                 let measured = c.per_po2.iter().map(|p| p.3).max().unwrap_or(0);
                 // An SP1 execute that measured nothing is charged its sandbox's cap: 0 would skip
-                // the check beside the warm server.
+                // the check beside the warm server. A figure is not clamped to today's cap again: it
+                // was clamped to its own simulation's when measured (`sp1_bundle_peak`).
                 let measured = if sp1 {
-                    zkminer_witness_host::pipeline::sp1_execute_peak(measured, self.witness.sp1_execute_memory_bytes)
+                    sp1_bundle_peak(Some(measured), self.witness.sp1_execute_memory_bytes)
                 } else {
                     measured
                 };
@@ -3925,21 +4629,24 @@ impl WitnessRuntime {
                 } else {
                     zkminer_prover_protocol::BACKEND_RISC0
                 };
-                let resident = if self.backend_has_nothing_outstanding(backend, jid).await {
-                    pool.warm_host_bytes_for_backend(backend)
-                } else {
-                    0
-                };
-                if !zkminer_prover::memory::can_admit(
+                let (outstanding, same_backend) = self.outstanding_besides(backend, jid).await;
+                // RAM net of what admitted proofs have still to take, and on Windows commit, as the
+                // inline gate and the proof's dispatch test them (`host_room_refusal`).
+                let terms = HostRoomTerms {
+                    backend,
                     peak,
-                    resident,
-                    pool.reserved_host_memory(),
-                    available,
-                    total,
-                    zkminer_prover::memory::DEFAULT_HOST_RESERVE_BYTES,
-                ) {
-                    return Err((SkipReason::ProveResources, format!("host RAM: a {peak}-byte proof does not fit now")));
+                    po2: if sp1 {
+                        None
+                    } else {
+                        halted_po2s(&c.record).into_iter().max().and_then(|p| u8::try_from(p).ok())
+                    },
+                    outstanding,
+                    same_backend,
+                };
+                if let Some(why) = host_room_refusal(pool, &terms, self.max_concurrent()) {
+                    return Err((SkipReason::ProveResources, why));
                 }
+                host_room = Some(terms);
             }
             tracing::info!(
                 "witness job {}: claim gate passed — fulfil {} estimated DA bytes, {fulfil_gas} gas, ~{prove_secs} s to prove \
@@ -3972,6 +4679,7 @@ impl WitnessRuntime {
                 prove_secs,
                 post_proof_secs: after_proof,
                 executed_po2s: halted_po2s(&c.record),
+                host_room,
             }))
         })
         .await
@@ -4065,9 +4773,10 @@ impl WitnessRuntime {
             let window = gate
                 .window
                 .saturating_sub(run::DEADLINE_FULFILL_MARGIN_SECS);
+            // As at the claim gate: the sessions ahead drain, and a wait for the card ends.
             if window < terms.capacity_secs {
                 return Err((
-                    SkipReason::DeadlineMargin,
+                    SkipReason::NotAdmitted,
                     format!(
                         "its {window} s window cannot hold the Keccak STARK sessions ahead of it ({} s)",
                         terms.capacity_secs
@@ -4081,7 +4790,7 @@ impl WitnessRuntime {
                 run::MIN_ATTEMPT_BUDGET_SECS,
             ) {
                 return Err((
-                    SkipReason::DeadlineMargin,
+                    SkipReason::NotAdmitted,
                     format!(
                         "about {before_stage} s to its proof's end (with any wait for its card) and {} s for the Keccak STARK stage and upload in a {} s window",
                         terms.window_secs, gate.window
@@ -4148,21 +4857,26 @@ impl WitnessRuntime {
         // an SP1 job's vkey and execute): a card switched off since is not claimed onto.
         if slots.is_empty() {
             return Some(format!(
-                "no {} card is enabled for new claims now",
+                "no {} card is enabled for new claims now with a prove worker that is up or may \
+                 start again",
                 backend_of(gate.proof_system_id)
             ));
         }
-        if self.quarantined(&slots).await.len() == slots.len() {
+        let quarantined = self.quarantined(&slots).await;
+        if quarantined.len() == slots.len() {
             return Some(format!(
                 "every {} card is quarantined for witness proofs (post-lock failures)",
                 backend_of(gate.proof_system_id)
             ));
         }
+        // Booked only on a card not quarantined: a quarantined card would refuse its proof (§16).
+        let slots = claim_cards(slots, |s| s.as_str(), &quarantined);
         let enabled = self.claim_devices(sp1, &slots).await;
         let fits = enabled_fits(&gate.fits, &enabled);
         if fits.is_empty() && !gate.fits.is_empty() {
             return Some(format!(
-                "none of the cards it was judged to fit ({}) is enabled for new claims now",
+                "none of the cards it was judged to fit ({}) is enabled for new claims, and not \
+                 quarantined for witness proofs, now",
                 gate.fits
                     .iter()
                     .map(|(d, _)| d.as_str())
@@ -4171,8 +4885,8 @@ impl WitnessRuntime {
             ));
         }
         // Not onto a card where another program holds the VRAM its proof needs: the lock would wait
-        // for that memory and, with no other card, be released. Read now (and marked, so the cards
-        // are skipped until a check finds the room).
+        // for that memory and, with no other card, be released. Read now; nothing is marked, so the
+        // next check reads the cards again.
         let fits =
             if fits.is_empty() {
                 fits
@@ -4194,15 +4908,37 @@ impl WitnessRuntime {
                 return Some(why);
             }
         }
+        // The gate's warm-worker credit, should another claim of its backend take it meanwhile: the
+        // host-memory check again without it, read now (the card is taken below with nothing
+        // awaited in between).
+        let uncredited = gate.host_room.filter(|t| t.same_backend == 0).map(|t| {
+            let without = HostRoomTerms {
+                outstanding: t.outstanding + 1,
+                same_backend: 1,
+                ..t
+            };
+            let why = zkminer_prover::engine::worker_pool()
+                .and_then(|pool| host_room_refusal(pool, &without, self.max_concurrent()));
+            (t.backend, why)
+        });
         // Last, with nothing awaited after it: the card, checked and taken at once.
-        if !self.take_card(jid, gate, &fits) {
-            return Some(
+        match self.take_card(jid, gate, &fits, uncredited) {
+            Ok(true) => None,
+            Ok(false) => Some(
                 "no card it fits is free for its proof, nor would its deadline cover waiting for one \
                  (looked at again as a card frees)"
                     .into(),
-            );
+            ),
+            Err(why) => Some(format!(
+                "{why}: another witness claim of its backend has taken the warm worker its claim \
+                 gate counted on (looked at again as a card frees)"
+            )),
         }
-        None
+    }
+
+    /// How many proofs run here at once, from the brain's latest view of the cards (1 before it).
+    fn max_concurrent(&self) -> usize {
+        lock(&self.cards).map_or(1, |(_, max)| max)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4545,12 +5281,20 @@ impl WitnessRuntime {
         // and witness alike), from its claim until its fact is read back or the lock ends: noted
         // above, with its terms.
         // 5. The claim, alone, exactly as the inline path claims (floors at a mined block, the
-        //    high-water mark, the receipt, the re-read of jobs().prover).
+        //    high-water mark, the receipt, the re-read of jobs().prover), the machine kept awake
+        //    from before it is sent, as there.
+        let awake = run::AwakeForClaim::ask();
         let outcome = with_lane(
             Lane::Lock,
             self.client.claim_job_idempotent(jid, gate.reservation),
         )
         .await;
+        // A lock won stays awake from here, not from the brain's next count of it.
+        if matches!(outcome, Ok(ClaimOutcome::Claimed(_))) {
+            awake.landed();
+        } else {
+            drop(awake);
+        }
         let lock_block = match outcome {
             Ok(ClaimOutcome::Claimed(r)) => {
                 // The claim landed: its submitter's stretch of reservations ends without a cool-off.
@@ -4822,6 +5566,7 @@ impl WitnessRuntime {
                     slot: None,
                     class: failure_class(&e),
                     caller: true,
+                    outside: false,
                 });
                 tracing::error!(
                     "witness lock {} failed after the lock ({msg}); releasing",
@@ -4864,7 +5609,9 @@ impl WitnessRuntime {
     /// is never locked again, across restarts, until the job is terminal on chain), the caller's tally
     /// when the failure counts against it, and the device's: the distinct callers with a failure of
     /// its class there (a device reaching [`POST_LOCK_DEVICE_LIMIT`] takes no new witness lock). All
-    /// kept in the store. Never fed to the host-wide program marks.
+    /// kept in the store. Never fed to the host-wide program marks. A lock is counted once: one kept
+    /// through a pause or an unreadable lock state after its failure is driven again by later
+    /// passes, and each failure counted again took its caller to the limit by itself.
     async fn record_post_lock_failure(&self, jid: B256, caller: Address, f: &LockFailure) {
         let class = f.class;
         let device = f.slot.as_deref().map(device_of_slot);
@@ -4876,6 +5623,15 @@ impl WitnessRuntime {
         )
         .await;
         let _updating = self.tally_updates.lock().await;
+        let counted_once = post_lock_counted_key(jid);
+        if self.tally(counted_once).await.0 > 0 {
+            tracing::error!(
+                "witness lock {}: post-lock failure ({class:?}) again — this lock was counted already",
+                short(jid)
+            );
+            return;
+        }
+        self.bump_tally(counted_once, true).await;
         let counted = if f.caller {
             let (n, until) = self.bump_tally(caller_tally_key(caller), true).await;
             lock(&self.post_lock_callers).insert(caller, (n, until));
@@ -4888,6 +5644,33 @@ impl WitnessRuntime {
                     ""
                 }
             )
+        } else if f.outside {
+            // Counted apart (a worker a guest took over can make a failure read as the host's):
+            // every HOST_FAILURES_PER_STRIKE of them one of the caller's.
+            let (h, _) = self
+                .bump_tally(caller_outside_tally_key(caller), true)
+                .await;
+            if h % HOST_FAILURES_PER_STRIKE == 0 {
+                let (n, until) = self.bump_tally(caller_tally_key(caller), true).await;
+                lock(&self.post_lock_callers).insert(caller, (n, until));
+                format!(
+                    "this host's by the dispatcher's account; the {h}th such of caller {caller}'s \
+                     locks in the last {} days, so counted as one of its failures (now {n}){}",
+                    POST_LOCK_TALLY_TTL_SECS / 86_400,
+                    if n >= POST_LOCK_CALLER_LIMIT {
+                        "; its witness jobs are no longer admitted"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                format!(
+                    "this host's by the dispatcher's account: not counted against caller {caller} \
+                     ({h} such in the last {} days; every {HOST_FAILURES_PER_STRIKE} count as one), \
+                     nor against the device",
+                    POST_LOCK_TALLY_TTL_SECS / 86_400
+                )
+            }
         } else {
             format!("not counted against caller {caller} (this host's, a quarantined device's or governance's)")
         };
@@ -4898,7 +5681,8 @@ impl WitnessRuntime {
                 .as_deref()
                 .map_or(String::new(), |d| format!(" on {d}")),
         );
-        if let Some(d) = device {
+        // A device is not at fault for what the host or another program did to its proof.
+        if let Some(d) = device.filter(|_| !f.outside) {
             // Each caller counts once per device and class: one caller's guest alone never
             // quarantines a device for everyone.
             let marker = device_caller_tally_key(&d, class, caller);
@@ -5108,6 +5892,7 @@ impl WitnessRuntime {
             }
         };
         card.release();
+        self.proof_over(jid);
         let proof = &proved.proof;
         tracing::info!(
             "WITNESS-LOCK {}: proved ({} cycles, {:.1} s)",
@@ -5116,6 +5901,20 @@ impl WitnessRuntime {
             proof.duration.as_secs_f64()
         );
         self.fulfil(l, proved).await
+    }
+
+    /// `jid`'s proof is over: its task holds no card from here ([`Phase::Proved`]), so a claim
+    /// waiting for one is looked at again.
+    fn proof_over(&self, jid: B256) {
+        if let Some(t) = lock(&self.tasks).get_mut(&jid) {
+            if t.phase == Phase::Locked {
+                t.phase = Phase::Proved;
+                t.card = None;
+                t.prove_secs = 0;
+                t.queued = false;
+            }
+        }
+        self.wake_card_waits();
     }
 
     /// A bundle problem on a held lock (§15.2): unavailable keeps the lock; missing or corrupt pages
@@ -5162,6 +5961,10 @@ impl WitnessRuntime {
         )
     }
 
+    /// The segment directory of the witness proof of `jid`: `<root>\<first 16 hex digits>`. The
+    /// worker takes its last component and makes it inside its own directory (`<root>\inline\<pid>-
+    /// <start>`), which on Windows every Low worker can write (`windows_sandbox::label_env_dirs`):
+    /// not one worker's alone, an accepted limit, see there.
     fn segment_dir(&self, jid: B256) -> PathBuf {
         let root = self
             .retention
@@ -5224,6 +6027,9 @@ impl WitnessRuntime {
         let mut waited_for_gpu_memory = false;
         // Whether the job's row shows the GPU-memory wait (cleared at the next dispatch).
         let mut wait_note_up = false;
+        // Whether the last attempt found no worker of its backend that can run here (see the
+        // decline arm below): a budget that runs out meanwhile is the host's.
+        let mut waiting_for_backend = false;
         // After a divergence, the re-versioned bundle is proven on the slot that diverged: it is the
         // one whose execution the new version records.
         let mut only_slot: Option<String> = None;
@@ -5266,10 +6072,17 @@ impl WitnessRuntime {
                     // waited for GPU memory (its proof started late on the host's account). An
                     // earlier attempt that ran the guest and failed stands as it was: no wait
                     // forgives it.
+                    if waiting_for_backend {
+                        run::page_host_release(run::HostCause::Declined, jid);
+                    }
                     l.failure = Some(guest_failure.take().unwrap_or(LockFailure {
                         slot: None,
                         class: PostLockFailureClass::ProveTimeEstimate,
-                        caller: ran && cutoff == l.lock_deadline && !waited_for_gpu_memory,
+                        caller: ran
+                            && cutoff == l.lock_deadline
+                            && !waited_for_gpu_memory
+                            && !waiting_for_backend,
+                        outside: false,
                     }));
                     bail!(
                         "abandoning witness lock {} before its {}: only {} s of proving budget left",
@@ -5304,67 +6117,6 @@ impl WitnessRuntime {
             let slots: Vec<String> = all.iter().map(|(s, _)| s.clone()).collect();
             let quarantined = self.quarantined(&slots).await;
             let executed = halted_po2s(&l.record);
-            let sizes = held_lock_prove_sizes(&all, &quarantined, &executed);
-            if sizes.keys().any(|s| quarantined.contains(s)) && !warned_quarantined {
-                warned_quarantined = true;
-                tracing::warn!(
-                    "witness lock {} is proven on a quarantined device ({:?}): no other card proves it at an \
-                     executed po2, and the quarantine stops new locks only",
-                    short(jid),
-                    sizes.keys().collect::<Vec<_>>()
-                );
-            }
-            if sizes.is_empty() {
-                if shutting_down() {
-                    return Err(run::HandBack(format!(
-                        "no enabled card proves at an executed po2 {executed:?}"
-                    ))
-                    .into());
-                }
-                if !warned_no_card {
-                    warned_no_card = true;
-                    tracing::warn!(
-                        "witness lock {} waits for a card at an executed po2 {executed:?}{} (it is never proven \
-                         at another size); released before its deadline otherwise",
-                        short(jid),
-                        only_slot.as_ref().map_or(String::new(), |s| format!(" on {s}, where it diverged")),
-                    );
-                }
-                attempt = attempt.saturating_sub(1);
-                tokio::time::sleep(run::no_card_wait(run::deadline_proof_budget(cutoff))).await;
-                continue;
-            }
-            let (s, b) = (store.clone(), l.bundle);
-            let input_path = match blocking(move || s.w_path(&b)).await? {
-                Ok(p) => p,
-                Err(e) => return Err(self.bundle_trouble(jid, l.lock_deadline, &e, false)),
-            };
-            let first = l
-                .record
-                .po2_results
-                .iter()
-                .find(|r| r.exit == GuestExit::Halted(0))
-                .ok_or_else(|| anyhow!("the bundle has no provable po2"))?;
-            let wp = WitnessProve {
-                input_path: input_path.to_string_lossy().into_owned(),
-                prefix: l
-                    .record
-                    .input_prefix()
-                    .map(|p| p.to_vec())
-                    .unwrap_or_default(),
-                input_sha256: l.record.input_sha256.0,
-                w_len: l.record.w_len,
-                expect_journal_sha256: first.journal_sha256.0,
-                segment_dir: segment_dir.to_string_lossy().into_owned(),
-                proof_nonce: proof_nonce.filter(|_| sp1),
-                // The cap the simulation ran under: the SP1 worker's execution before the proof
-                // stops exactly where it did (a risc0 worker ignores it).
-                max_cycles: l.record.max_guest_cycles.filter(|_| sp1),
-            };
-            run::segment_disk::reserve(
-                jid,
-                segment_need(l.record.po2_results.iter().map(|r| r.segment_bytes)),
-            );
             // The configured cap (`prover.proving_timeout_secs`), not the inline path's tightened
             // estimate: a watchdog kill costs a witness lock its proof. The claim gate admitted the
             // lock only if its realistic estimate (the CPU wrap included) fits this cap; the deadline
@@ -5420,6 +6172,77 @@ impl WitnessRuntime {
                     at(Some(1.0)),
                 )
             };
+            // A card not quarantined first, among those that finish it in the time left (the
+            // dispatcher is given only those): else a quarantined one.
+            let in_time = |slot: &str| {
+                fits.is_empty()
+                    || fits.contains(
+                        &zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot),
+                    )
+            };
+            let sizes = held_lock_prove_sizes(&all, &quarantined, &executed, in_time);
+            if sizes.keys().any(|s| quarantined.contains(s)) && !warned_quarantined {
+                warned_quarantined = true;
+                tracing::warn!(
+                    "witness lock {} is proven on a quarantined device ({:?}): no other card proves it at an \
+                     executed po2 in the time left, and the quarantine stops new locks only",
+                    short(jid),
+                    sizes.keys().collect::<Vec<_>>()
+                );
+            }
+            if sizes.is_empty() {
+                if shutting_down() {
+                    return Err(run::HandBack(format!(
+                        "no enabled card proves at an executed po2 {executed:?}"
+                    ))
+                    .into());
+                }
+                if !warned_no_card {
+                    warned_no_card = true;
+                    tracing::warn!(
+                        "witness lock {} waits for a card at an executed po2 {executed:?}{} (it is never proven \
+                         at another size); released before its deadline otherwise",
+                        short(jid),
+                        only_slot.as_ref().map_or(String::new(), |s| format!(" on {s}, where it diverged")),
+                    );
+                }
+                attempt = attempt.saturating_sub(1);
+                tokio::time::sleep(run::no_card_wait(run::deadline_proof_budget(cutoff))).await;
+                continue;
+            }
+            let (s, b) = (store.clone(), l.bundle);
+            let input_path = match blocking(move || s.w_path(&b)).await? {
+                // Absolute: a worker's current directory is not the miner's (on Windows, its own).
+                Ok(p) => std::path::absolute(&p).unwrap_or(p),
+                Err(e) => return Err(self.bundle_trouble(jid, l.lock_deadline, &e, false)),
+            };
+            let first = l
+                .record
+                .po2_results
+                .iter()
+                .find(|r| r.exit == GuestExit::Halted(0))
+                .ok_or_else(|| anyhow!("the bundle has no provable po2"))?;
+            let expect_journal = first.journal_sha256.0;
+            let wp = WitnessProve {
+                input_path: input_path.to_string_lossy().into_owned(),
+                prefix: l
+                    .record
+                    .input_prefix()
+                    .map(|p| p.to_vec())
+                    .unwrap_or_default(),
+                input_sha256: l.record.input_sha256.0,
+                w_len: l.record.w_len,
+                expect_journal_sha256: first.journal_sha256.0,
+                segment_dir: segment_dir.to_string_lossy().into_owned(),
+                proof_nonce: proof_nonce.filter(|_| sp1),
+                // The cap the simulation ran under: the SP1 worker's execution before the proof
+                // stops exactly where it did (a risc0 worker ignores it).
+                max_cycles: l.record.max_guest_cycles.filter(|_| sp1),
+            };
+            run::segment_disk::reserve(
+                jid,
+                segment_need(l.record.po2_results.iter().map(|r| r.segment_bytes)),
+            );
             // The fastest usable card's estimate (a slot it may be proven on now), without the
             // plan's margin, for the GPU-memory waits below.
             let shortest_estimate = wait_estimates
@@ -5489,12 +6312,93 @@ impl WitnessRuntime {
             })
             .await
             .map_err(|e| anyhow!("prove task panicked: {e}"))?;
-            ran |= res
-                .as_ref()
-                .map_or_else(|e| !refused_before_start(e), |_| true);
+            // An attempt the dispatcher typed as this host's, or one that a full segment volume
+            // ended (read now, as the inline lifecycle reads it): neither the caller's guest's
+            // doing nor its card's.
+            let outside = res.as_ref().err().is_some_and(|e| {
+                hosts_doing(e)
+                    || (!sp1
+                        && used.is_some()
+                        && run::segment_disk::short_under(
+                            &segment_dir,
+                            jid,
+                            segment_need(l.record.po2_results.iter().map(|r| r.segment_bytes)),
+                        ))
+            });
+            let ran_before = ran;
+            ran |= res.as_ref().map_or_else(
+                |e| !refused_before_start(e) && !dispatched_nowhere(e, used.as_ref()) && !outside,
+                |_| true,
+            );
             let on = |class| Some(LockFailure::on(used.clone(), class, &quarantined));
             match res {
+                // No card was chosen (its filters left none it may take now): nothing ran, so no
+                // attempt is spent; it waits for a card as when none proves at its sizes. Three
+                // such refusals in seconds released the lock, a penalty no card or caller earned.
+                Err(e) if dispatched_nowhere(&e, used.as_ref()) => {
+                    let msg = zkminer_chain::programs::sanitize_log(&format!("{e:#}"));
+                    if shutting_down() {
+                        return Err(run::HandBack(format!("no card takes it now ({msg})")).into());
+                    }
+                    if !warned_no_card {
+                        warned_no_card = true;
+                        tracing::warn!(
+                            "witness lock {} waits for a card it may be proven on ({msg}); released \
+                             before its deadline otherwise",
+                            short(jid)
+                        );
+                    }
+                    attempt = attempt.saturating_sub(1);
+                    tokio::time::sleep(run::no_card_wait(run::deadline_proof_budget(cutoff))).await;
+                    continue;
+                }
                 Ok(WitnessProveOutcome::Proved(p)) => {
+                    // The worker's word for its proof is checked before anything is built on it:
+                    // the journal it proved must be the bundle's (the one it was told to prove),
+                    // and a Keccak STARK output's succinct receipt one of this job's claim that
+                    // verifies. A worker a guest took over (another requester's, perhaps: it
+                    // serves up to 20 proofs) answers otherwise: it is ended, and the lock is
+                    // proven again elsewhere, never on the caller's account.
+                    let p = match worker_proof_defect(
+                        &p,
+                        expect_journal,
+                        l.descriptor.programId,
+                        output,
+                    )
+                    .await
+                    {
+                        None => p,
+                        Some(why) => {
+                            tracing::warn!(
+                                "witness lock {}: the proof from {} is refused ({why}); ending that worker",
+                                short(jid),
+                                used.as_deref().unwrap_or("its worker")
+                            );
+                            if let Some(k) = used.clone() {
+                                let pool = pool.clone();
+                                let slot = k.clone();
+                                tokio::task::spawn_blocking(move || pool.recycle_slot(&slot));
+                                if !excluded.contains(&k) {
+                                    excluded.push(k);
+                                }
+                            }
+                            // Not a run of the guest that failed.
+                            ran = ran_before;
+                            let refused = LockFailure::outside(
+                                used.clone(),
+                                PostLockFailureClass::ProverCrash,
+                            );
+                            if attempt < run::MAX_PROVE_ATTEMPTS {
+                                continue;
+                            }
+                            l.failure = Some(guest_failure.take().unwrap_or(refused));
+                            bail!(
+                                "proving witness lock {} failed after {attempt} attempt(s): the miner refused \
+                                 what its worker returned ({why})",
+                                short(jid)
+                            );
+                        }
+                    };
                     let on_quarantined = used.as_ref().is_some_and(|s| quarantined.contains(s));
                     return Ok(Proved {
                         proof: p,
@@ -5529,11 +6433,13 @@ impl WitnessRuntime {
                     continue;
                 }
                 Err(e) => {
+                    // Set again below only by a wait for the backend.
+                    waiting_for_backend = false;
                     let msg = zkminer_chain::programs::sanitize_log(&format!("{e:#}"));
                     // An attempt refunded below (a kill at a stale cutoff, a wait for GPU memory)
                     // is not the job's failure: it leaves the earlier one as it was.
                     let earlier_failure = guest_failure.clone();
-                    if !refused_before_start(&e) {
+                    if !refused_before_start(&e) && !outside {
                         guest_failure = Some(LockFailure::on(
                             used.clone(),
                             failure_class(&e),
@@ -5583,6 +6489,57 @@ impl WitnessRuntime {
                             "proving stopped for witness lock {} (deadline): {msg}",
                             short(jid)
                         );
+                    }
+                    // A worker that declined its backend here ran nothing of the job (typed, built
+                    // only for a worker that was sent no guest): never the caller's failure. With
+                    // no card of the backend left that can run it (every one declined, by the
+                    // dispatcher's own record, or none registered) the attempt does not count
+                    // either: the lock is held for one to come back, or released at its release
+                    // point by the budget check above as the host's, as in the inline loop.
+                    // A card set aside (its workers failed, died or hung in three proofs in a row)
+                    // ran nothing of the job either: the same arm, as in the inline loop.
+                    let declined_by = e
+                        .downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
+                        .map(|d| (d.to_string(), d.every_candidate))
+                        .or_else(|| {
+                            e.downcast_ref::<zkminer_prover_protocol::types::SlotSetAside>()
+                                .map(|a| (a.to_string(), a.every_candidate))
+                        });
+                    // Every card this job may be proved on declined or is set aside, though
+                    // another card of the backend may be healthy.
+                    let every_candidate = declined_by.as_ref().is_some_and(|d| d.1);
+                    let declined = declined_by.map(|d| d.0);
+                    if declined.is_some() {
+                        guest_failure = earlier_failure.clone();
+                    }
+                    if (declined.is_some()
+                        && (every_candidate || !pool.is_backend_healthy(backend)))
+                        || !pool.has_slots(backend)
+                    {
+                        if shutting_down() {
+                            return Err(run::HandBack(format!(
+                                "no {backend} worker can run here now"
+                            ))
+                            .into());
+                        }
+                        guest_failure = earlier_failure;
+                        attempt = attempt.saturating_sub(1);
+                        waiting_for_backend = true;
+                        let why = declined.unwrap_or_else(|| {
+                            "no worker of it is registered on this host".to_string()
+                        });
+                        run::page_backend_unavailable(backend, jid, &why, l.lock_deadline);
+                        self.state.write().await.set_job_note(
+                            jid,
+                            zkminer_tui::state::JobNoteKind::Wait,
+                            format!(
+                                "waiting: no {backend} worker can run here now; held until one \
+                                 starts again, released before its deadline otherwise"
+                            ),
+                        );
+                        wait_note_up = true;
+                        tokio::time::sleep(run::BACKEND_BACK_WAIT).await;
+                        continue;
                     }
                     if let Some(shortage) = e.downcast_ref::<GpuMemoryShortage>() {
                         if let Some(k) = used.clone() {
@@ -5673,6 +6630,7 @@ impl WitnessRuntime {
                                     used.clone(),
                                     &quarantined,
                                     guest_failure.take(),
+                                    outside,
                                 ));
                                 bail!(
                                     "releasing witness lock {}: another program held the GPU memory its \
@@ -5727,6 +6685,7 @@ impl WitnessRuntime {
                         used.clone(),
                         &quarantined,
                         guest_failure.take(),
+                        outside,
                     ));
                     bail!(
                         "proving witness lock {} failed after {attempt} attempt(s): {msg}",
@@ -5982,6 +6941,7 @@ impl WitnessRuntime {
             slot: proved_on.clone(),
             class: PostLockFailureClass::Gpu,
             caller: !on_quarantined,
+            outside: false,
         });
         if proof.journal.len() > MAX_JOURNAL_BYTES {
             l.failure = proof_defect;
@@ -6018,23 +6978,26 @@ impl WitnessRuntime {
         } else {
             Vec::new()
         };
-        if let Some(ps) = keccak {
-            // The hybrid's Groth16 leg goes on chain as the inline one does: any other length or
-            // prefix would revert after the fulfil's gas.
-            let selector = run::risc0_seal_selector();
-            if ps.carries_risc0_groth16()
-                && (seal.len() != run::RISC0_GROTH16_SEAL_LEN || seal[..4] != selector)
-            {
+        // A Groth16 seal (`risczero.groth16.v1`, and the hybrid's leg) goes on chain as the inline
+        // one does: any other length or prefix, or a proof that does not verify for the job's
+        // programId and this journal, would revert after the fulfil's gas. Held to all three here,
+        // in the miner, before the Keccak stage and the fulfil.
+        if keccak.is_none_or(|p| p.carries_risc0_groth16()) {
+            let defect = run::fulfil::risc0_onchain_seal_defect(
+                l.descriptor.programId,
+                &proof.journal,
+                &seal,
+            )
+            .await;
+            if let Some(why) = defect {
                 l.failure = proof_defect;
                 bail!(
-                    "the hybrid's Groth16 seal is {} bytes prefixed 0x{}, not {} bytes prefixed 0x{}; \
-                     releasing instead of publishing it",
-                    seal.len(),
-                    hex::encode(&seal[..seal.len().min(4)]),
-                    run::RISC0_GROTH16_SEAL_LEN,
-                    hex::encode(selector)
+                    "the proof's Groth16 seal would not settle the job ({why}); releasing instead \
+                     of publishing it"
                 );
             }
+        }
+        if let Some(ps) = keccak {
             // The verifier refusing the fulfil while the registry holds no fact for the claim (an
             // endpoint that answered for a fact not there, a reorg of the fact's block) is no fault
             // of the proof: the session is staged again, once, and the fulfil retried.
@@ -6095,7 +7058,12 @@ impl WitnessRuntime {
     ) -> Result<()> {
         use zkminer_chain::revert::{FulfilClass, FulfilFailure};
         let jid = l.job_id;
-        let chain = Some(LockFailure::chain());
+        // A fulfil that cannot land before the window closes (an endpoint down, fees above the
+        // ceiling, the DA throttle holding it, a send that is not mined) is the chain's or this
+        // host's: nothing of the caller's guest caused it (its levers on the fulfil, journal size,
+        // callback gas and extra data, were held to the operator's caps at the claim gate). Counted
+        // against the caller, one outage stranding three of its locks cut it off for a week.
+        let chain = Some(LockFailure::host(PostLockFailureClass::GasOrRpc));
         run::journal_update(&self.journal, |j| j.mark_fulfilling(jid));
         {
             let mut s = self.state.write().await;
@@ -6186,9 +7154,12 @@ impl WitnessRuntime {
                 Ok(()) => break,
                 Err(e) => e,
             };
+            // A fulfil of ours may still be pending (broadcast, not seen mined). Not so after a
+            // mined revert: nothing is out then, the next round is a new transaction, and the two
+            // the chain client allows on a guess are for a cause that has passed, which takes time.
             let published_unconfirmed = e
                 .downcast_ref::<FulfilFailure>()
-                .is_some_and(|f| f.published && f.class == FulfilClass::Unknown);
+                .is_some_and(FulfilFailure::pending_unconfirmed);
             let (class, reason) = match e.downcast_ref::<FulfilFailure>() {
                 Some(f) => (f.class, f.reason.clone()),
                 None => (
@@ -6342,7 +7313,24 @@ impl WitnessRuntime {
             "WITNESS-LOCK {}: fulfilled with fulfillJobHashed",
             short(jid)
         );
-        self.unpin_or_clean(jid, l.bundle, Some(l.lock_block)).await;
+        {
+            let mut f = lock(&self.fulfilled);
+            if f.len() >= PER_JOB_CAP {
+                f.clear();
+            }
+            f.insert(jid);
+        }
+        // Read at or after the head the fulfil was mined by, not the lock's block: a replica behind
+        // the fulfil shows the job still locked by us, and the pin was left to a pass that drove
+        // the job again, proof and fulfil, to a LOCK-LOST (and, behind a replica that still lagged,
+        // a reverted fulfil).
+        let mined_by = self
+            .client
+            .head_block_cached()
+            .await
+            .unwrap_or(0)
+            .max(l.lock_block);
+        self.unpin_or_clean(jid, l.bundle, Some(mined_by)).await;
         Ok(())
     }
 
@@ -6387,7 +7375,8 @@ impl WitnessRuntime {
                 budget.as_secs()
             );
         }
-        let stage_deadline = Instant::now() + (budget - reserve);
+        // As the inline lifecycle's: a deadline a sleep of the machine counts against.
+        let stage_deadline = zkminer_prover::slept::Deadline::after(budget - reserve);
         self.state.write().await.set_job_note(
             jid,
             zkminer_tui::state::JobNoteKind::Submit,
@@ -6518,6 +7507,14 @@ impl WitnessRuntime {
     /// would race its release). Until its bundle is found and pinned, eviction waits for it (§15.2).
     pub(crate) fn drive_recovered(self: &Arc<Self>, jid: B256) -> bool {
         if self.stopping() {
+            return false;
+        }
+        // Fulfilled here: a read that shows it locked by us is a replica behind the fulfil.
+        if lock(&self.fulfilled).contains(&jid) {
+            tracing::debug!(
+                "witness lock {}: fulfilled here; not driven again on a read that lags it",
+                short(jid)
+            );
             return false;
         }
         {
@@ -6771,6 +7768,12 @@ impl WitnessRuntime {
             }
             if !self.store_pass_running.swap(true, Ordering::SeqCst) {
                 self.store_pass().await;
+                // What the store holds now, for the next open ([`load_store_held`]).
+                if let (Some(s), Some(r)) = (self.store(), self.retention.as_ref()) {
+                    if !s.is_poisoned() {
+                        save_store_held(&store_held_path(), &r.store_uuid, s.usage().inodes);
+                    }
+                }
                 self.store_pass_running.store(false, Ordering::SeqCst);
             }
             tokio::time::sleep(STORE_PASS_EVERY).await;
@@ -6809,6 +7812,7 @@ impl WitnessRuntime {
                 {
                     if rec.prover == us
                         && rec.status == JOB_STATUS_LOCKED
+                        && !kept_through_pause(pin.job_id)
                         && self.drive_recovered(pin.job_id)
                     {
                         tracing::info!(
@@ -6867,7 +7871,13 @@ impl WitnessRuntime {
                 continue;
             };
             if rec.prover == us && rec.status == JOB_STATUS_LOCKED && pin.prover == us {
-                if self.drive_recovered(pin.job_id) {
+                if kept_through_pause(pin.job_id) {
+                    tracing::debug!(
+                        "witness lock {}: kept through the pause after its failure; driven again \
+                         after the lift",
+                        short(pin.job_id)
+                    );
+                } else if self.drive_recovered(pin.job_id) {
                     tracing::info!(
                         "witness lock {}: held, found by the store pass; re-driving",
                         short(pin.job_id)
@@ -7126,7 +8136,11 @@ impl PipelineHooks for Hooks {
             )
             .await;
             let elf = match fetched {
-                Ok(Ok(elf)) => elf,
+                Ok(Ok(elf)) => {
+                    // Its jobs rank as ones this miner can measure (`run::open_key`).
+                    run::note_program_fetched(self.program_id);
+                    elf
+                }
                 Ok(Err(e)) => return Err((SkipReason::ElfUnavailable, format!("{e:#}"))),
                 Err(_) => return Err((SkipReason::ElfUnavailable, "ELF fetch timed out".into())),
             };
@@ -7276,6 +8290,56 @@ fn held_sp1_limit_lowered(
 /// prove workers' limit `now`: only at least as large (a record without one is simulated again).
 fn sp1_memory_limit_holds(recorded: Option<u64>, now: u64) -> bool {
     recorded.is_some_and(|r| r <= now)
+}
+
+/// The miner's own record of what its retention store held when last open (inodes), beside its
+/// other private state (`~/.zkminer`), never in the store: the store's other writers could inflate
+/// a count kept there, and with it every walk's bound.
+const STORE_HELD_FILE: &str = "witness_store_held.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct StoreHeld {
+    store_uuid: String,
+    inodes: u64,
+}
+
+fn store_held_path() -> PathBuf {
+    run::zkminer_home().join(STORE_HELD_FILE)
+}
+
+/// The inodes the store `store_uuid` held when last open, 0 when not known (no record, another
+/// store's, unreadable): `Store::open` then bounds its walks by the quota alone, as before.
+fn load_store_held(path: &Path, store_uuid: &str) -> u64 {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<StoreHeld>(&b).ok())
+        .filter(|h| h.store_uuid == store_uuid)
+        .map_or(0, |h| h.inodes)
+}
+
+/// Records what the store holds now (best effort: a failure only leaves the last count).
+fn save_store_held(path: &Path, store_uuid: &str, inodes: u64) {
+    let held = StoreHeld {
+        store_uuid: store_uuid.to_string(),
+        inodes,
+    };
+    let Ok(content) = serde_json::to_vec(&held) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    let written = zkminer_config::replace::replace_file(path, &tmp, |tmp| {
+        #[cfg(windows)]
+        {
+            zkminer_prover::windows_sandbox::write_secret_file(tmp, &content)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::write(tmp, &content)
+        }
+    });
+    if written.is_err() {
+        tracing::debug!("witness: recording what the retention store holds failed");
+    }
 }
 
 /// The `n`-th SP1 simulation of a job that ran its builder and could not run its execute.
@@ -7463,14 +8527,34 @@ fn host_abort(r: GovAbort) -> AbortReason {
     }
 }
 
-/// [`WitnessRuntime::backend_has_nothing_outstanding`] on what it read: the prover backends of the
-/// unfinished inline jobs (a slot key such as `sp1:cuda:0`, empty before a proof starts: unknown,
-/// so counted) and how many other witness locks of `backend` hold a card.
-fn nothing_outstanding_on(backend: &str, unfinished: &[String], witness_holding: usize) -> bool {
-    witness_holding == 0
-        && unfinished
-            .iter()
-            .all(|b| !b.is_empty() && b.split(':').next() != Some(backend))
+/// [`WitnessRuntime::outstanding_besides`] on what it read: the prover backends of the unfinished
+/// inline jobs (a slot key such as `sp1:cuda:0`, empty before a proof starts: unknown, so counted as
+/// `backend`'s) and those of the other witness locks holding a card. How many jobs are outstanding,
+/// and how many of them are `backend`'s.
+fn outstanding_on(
+    backend: &str,
+    unfinished: &[String],
+    witness_holding: &[&str],
+) -> (usize, usize) {
+    let inline = unfinished
+        .iter()
+        .filter(|b| b.is_empty() || b.split(':').next() == Some(backend))
+        .count();
+    let witness = witness_holding.iter().filter(|b| **b == backend).count();
+    (unfinished.len() + witness_holding.len(), inline + witness)
+}
+
+/// Whether a witness claim other than `jid` of the backend (`of_backend`) holds a card: the claim
+/// that took it first keeps the warm-worker credit both claim gates gave
+/// ([`WitnessRuntime::take_card`]).
+fn warm_credit_taken(
+    tasks: &HashMap<B256, Task>,
+    jid: B256,
+    of_backend: impl Fn(B256) -> bool,
+) -> bool {
+    tasks
+        .iter()
+        .any(|(j, t)| *j != jid && t.phase.holds_card() && of_backend(*j))
 }
 
 /// Clears a witness claim's note (`JobNoteKind::Claim`) when its claim attempt ends, whichever way.
@@ -7497,8 +8581,16 @@ impl Drop for ClaimNote {
 /// device's tally counts.
 /// The execute peak a retained or recovered SP1 bundle is charged by: the one it recorded, else the
 /// SP1 sandbox's cap `memory_cap` (the most its execute could have used). Never 0.
+///
+/// Not clamped to `memory_cap`: the recorded peak was clamped to the cap its simulation ran under
+/// when it was measured (`pipeline::sp1_execute_peak`), and the proof's execute runs in a prove
+/// worker, under no sandbox cap. Clamped to today's, a bundle simulated before the operator lowered
+/// `[witness] sp1_execute_memory_bytes` was under-charged for its proof.
 fn sp1_bundle_peak(recorded: Option<u64>, memory_cap: u64) -> u64 {
-    zkminer_witness_host::pipeline::sp1_execute_peak(recorded.unwrap_or(0), memory_cap)
+    match recorded {
+        Some(peak) if peak > 0 => peak,
+        _ => memory_cap,
+    }
 }
 
 /// The failure a held lock's last proof attempt leaves: [`failure_class`]'s on the card it ran on,
@@ -7514,12 +8606,31 @@ fn prove_failure(
     used: Option<String>,
     quarantined: &HashSet<String>,
     guest_failure: Option<LockFailure>,
+    outside: bool,
 ) -> LockFailure {
     if refused_for_memory_before_start(e) {
         guest_failure.unwrap_or(LockFailure::host(PostLockFailureClass::ResourceLimit))
+    } else if outside {
+        // This host's by the dispatcher's typing (or its disk): an earlier attempt of the guest that
+        // failed otherwise stands.
+        guest_failure.unwrap_or(LockFailure::outside(used, failure_class(e)))
     } else {
         LockFailure::on(used, failure_class(e), quarantined)
     }
+}
+
+/// Whether the dispatcher typed a failed attempt as this host's, whatever ran: memory another
+/// program took (a proof that stayed within what it was given, `ShortageOutsideTheJob`), a proof
+/// another program's VRAM pushed off its card or that waited for it in vain (`GpuMemoryShortage`,
+/// reported only with evidence of that other program), or a worker that declined. The inline
+/// lifecycle marks no program or submitter for any of these.
+fn hosts_doing(e: &anyhow::Error) -> bool {
+    use zkminer_prover_protocol::types::{
+        GpuMemoryShortage, ShortageOutsideTheJob, WorkerDeclined,
+    };
+    e.downcast_ref::<ShortageOutsideTheJob>().is_some()
+        || e.downcast_ref::<GpuMemoryShortage>().is_some()
+        || e.downcast_ref::<WorkerDeclined>().is_some()
 }
 
 /// Whether a job's clock is held (a pause or a Disabled adapter), and the credit still coming to its
@@ -7556,6 +8667,80 @@ fn refused_before_start(e: &anyhow::Error) -> bool {
     refused_for_memory_before_start(e)
         || e.downcast_ref::<zkminer_prover_protocol::types::ProofDeadlineReached>()
             .is_some_and(|d| d.before_start)
+}
+
+/// What is wrong with the proof a witness lock's worker returned, in the miner's words, if
+/// anything: its journal is not the bundle's (`expect_journal`, the hash the worker was told its
+/// execution must reach), or (an `output` that wants one) its succinct receipt is missing, not of
+/// the job's claim, or does not verify (`run::fulfil::receipt_defect`). A worker answered with
+/// the proof of another run as this job's: published, its journal was held to none of the limits
+/// the claim was judged on.
+async fn worker_proof_defect(
+    p: &ProofOutput,
+    expect_journal: [u8; 32],
+    program_id: B256,
+    output: zkminer_prover_protocol::OutputKind,
+) -> Option<String> {
+    if <[u8; 32]>::from(Sha256::digest(&p.journal)) != expect_journal {
+        return Some(format!(
+            "its {}-byte journal is not the bundle's",
+            p.journal.len()
+        ));
+    }
+    if !output.wants_succinct() {
+        return None;
+    }
+    let proof = p.clone();
+    blocking(move || run::fulfil::receipt_defect(program_id, &proof))
+        .await
+        .unwrap_or(Some(run::fulfil::SealDefect::CheckDied))
+        .map(|d| d.to_string())
+}
+
+/// Whether an SP1 vkey derivation that ended without an answer counts against the ELF: its own
+/// end (`timed_out_or_died`: the watchdog over the whole bound, or a death while deriving), and not
+/// one this host caused (`ended_by_host`).
+fn sp1_vkey_failed(timed_out_or_died: bool, ended_by_host: bool) -> bool {
+    timed_out_or_died && !ended_by_host
+}
+
+/// Why witness jobs are not simulated at the chain clock reading `skew` (`chain_clock_skew_secs`:
+/// the chain's clock minus this host's; `None` before a header was read, which the claim gate holds
+/// for itself): the broker reads a node's head as fresh within `fresh_secs` of this host's clock,
+/// and only a host clock BEHIND the chain's makes a lagging node read fresh (one ahead makes the
+/// broker stricter). The reading is the true skew less the age of the chain's latest block when it
+/// was read (0 to a block time, plus the RPC's lag), so a hold at `skew > fresh_secs` holds only a
+/// clock that is behind by at least that much, never a correct one (review F2); it may miss one
+/// behind by up to a block's age more.
+fn freshness_skew_refusal(skew: Option<i64>, fresh_secs: u64) -> Option<String> {
+    let s = skew?;
+    (s > 0 && s.unsigned_abs() > fresh_secs).then(|| {
+        format!(
+            "this host's clock is at least {s}s behind the chain's, more than the broker's \
+             head_fresh_secs ({fresh_secs}s) against which it judges a node at the chain's head \
+             (check NTP)"
+        )
+    })
+}
+
+/// A lock kept through a pause after its lifecycle failed (`run::is_pause_kept`): the brain drives
+/// it again after the lift. Driven by the store pass meanwhile, it ran the proof that had failed
+/// again every five minutes, while the fulfil could not land until the lift anyway.
+fn kept_through_pause(job_id: B256) -> bool {
+    run::is_pause_kept(job_id)
+}
+
+/// A dispatch that ended before it chose any card (`used`: none), with none of the typed refusals
+/// (memory, the deadline): its filters left no card the lock may take now (none enabled, none at
+/// an executed size, none of those it finishes in time on). No card ran its guest.
+fn dispatched_nowhere(e: &anyhow::Error, used: Option<&String>) -> bool {
+    use zkminer_prover_protocol::types::{
+        GpuMemoryShortage, HostMemoryShortage, ProofDeadlineReached,
+    };
+    used.is_none()
+        && e.downcast_ref::<ProofDeadlineReached>().is_none()
+        && e.downcast_ref::<GpuMemoryShortage>().is_none()
+        && e.downcast_ref::<HostMemoryShortage>().is_none()
 }
 
 /// Whether a verdict of `reason` that expires at `expires_at` declines its job for good, for the
@@ -7660,8 +8845,13 @@ enum SelfTestRound {
     StartRetried,
     /// Serving had not started, and a start is running.
     Starting,
+    /// The broker had exited on its own: serving went off and a new broker is owed.
+    BrokerExited,
     Passed,
     Failed,
+    /// Failed only because an endpoint did not answer the broker's self-test: serving went off
+    /// and the self-tests run again within minutes.
+    EndpointsUnanswered,
 }
 
 /// `[witness] enabled` as the configuration file at `path` says it now; an error when the file is gone
@@ -7694,33 +8884,52 @@ async fn bounded_self_test(
 }
 
 /// The broker's self-test from inside its sandbox and its connector's in this process (both must
-/// pass).
+/// pass), bounded by [`SELF_TEST_TIMEOUT`] as [`bounded_self_test`] bounds the sandbox's. A failure
+/// says whether it was only an endpoint that did not answer ([`only_unanswered`]); one that did
+/// not finish, or that the broker could not report, never is.
 async fn broker_self_test(
     client: &BrokerClient,
     connector: &Arc<zkminer_witness_broker::connector::Connector>,
-) -> Result<(), String> {
-    match zkminer_witness_host::broker_proc::self_test(client, connector).await {
-        Ok(r) if r.ok => Ok(()),
-        Ok(r) => Err(r
-            .checks
-            .iter()
-            .filter(|(_, ok)| !ok)
-            .map(|(c, _)| format!("{c:?}"))
-            .collect::<Vec<_>>()
-            .join(", ")),
-        Err(e) => Err(format!("{e}")),
+) -> Result<(), BrokerTestFailure> {
+    let failed = |why: String, unanswered_only| BrokerTestFailure {
+        why: format!("the broker self-test failed: {why}"),
+        unanswered_only,
+    };
+    let test = zkminer_witness_host::broker_proc::self_test(client, connector);
+    match tokio::time::timeout(SELF_TEST_TIMEOUT, test).await {
+        Ok(Ok(r)) if r.ok => Ok(()),
+        Ok(Ok(r)) => Err(failed(
+            r.checks
+                .iter()
+                .filter(|(_, ok)| !ok)
+                .map(|(c, _)| format!("{c:?}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            only_unanswered(&r.checks),
+        )),
+        Ok(Err(e)) => Err(failed(e.to_string(), false)),
+        Err(_) => Err(BrokerTestFailure {
+            why: format!(
+                "the broker self-test did not finish in {} s",
+                SELF_TEST_TIMEOUT.as_secs()
+            ),
+            unanswered_only: false,
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     /// A retained or recovered SP1 bundle is charged the execute peak it recorded, or its sandbox's
-    /// cap when it recorded none or 0: never 0, which skips the check beside the warm server.
+    /// cap when it recorded none or 0: never 0, which skips the check beside the warm server. A
+    /// peak recorded under a larger cap than today's is charged in full: its proof does not run
+    /// under the sandbox's cap.
     #[test]
     fn a_retained_sp1_bundle_is_charged_its_recorded_peak_or_the_cap() {
         assert_eq!(super::sp1_bundle_peak(Some(5 << 30), 16 << 30), 5 << 30);
         assert_eq!(super::sp1_bundle_peak(None, 16 << 30), 16 << 30);
         assert_eq!(super::sp1_bundle_peak(Some(0), 16 << 30), 16 << 30);
+        assert_eq!(super::sp1_bundle_peak(Some(14 << 30), 8 << 30), 14 << 30);
     }
 
     use super::*;
@@ -8106,8 +9315,10 @@ mod tests {
 
     /// A proof refused before it started because the card's memory was held elsewhere (or host RAM
     /// the attempt never reached) is this host's: counted against the caller, three such locks in a
-    /// row left a well-behaved caller no longer admitted. One stopped part-way (Windows' eviction) and
-    /// a GPU OOM stay the card's, counted for the caller.
+    /// row left a well-behaved caller no longer admitted. One stopped part-way because another
+    /// program's memory pushed it off the card (Windows' eviction, which the dispatcher reports only
+    /// with evidence of that program) is this host's too, by the dispatcher's typing: on its slot,
+    /// but neither the caller's nor the card's (counted apart). A GPU OOM stays the card's.
     #[test]
     fn a_proof_refused_for_memory_before_it_started_is_not_the_callers() {
         use zkminer_prover_protocol::types::{GpuMemoryShortage, WorkerProofError};
@@ -8124,14 +9335,21 @@ mod tests {
                 evicted_bytes,
             })
         };
-        let refused = prove_failure(&short(0), Some("risc0:cuda:0".into()), &q, None);
+        let refused = prove_failure(
+            &short(0),
+            Some("risc0:cuda:0".into()),
+            &q,
+            None,
+            hosts_doing(&short(0)),
+        );
         assert_eq!(
             refused,
             LockFailure::host(PostLockFailureClass::ResourceLimit)
         );
         assert!(!refused.caller && refused.slot.is_none());
-        let stopped = prove_failure(&short(4 << 30), Some("risc0:cuda:0".into()), &q, None);
-        assert!(stopped.caller);
+        assert!(hosts_doing(&short(4 << 30)));
+        let stopped = prove_failure(&short(4 << 30), Some("risc0:cuda:0".into()), &q, None, true);
+        assert!(!stopped.caller && stopped.outside);
         assert_eq!(stopped.slot.as_deref(), Some("risc0:cuda:0"));
         assert_eq!(stopped.class, PostLockFailureClass::ResourceLimit);
         let crashed = anyhow::Error::new(WorkerProofError {
@@ -8139,8 +9357,9 @@ mod tests {
             slot_key: "risc0:cuda:0".into(),
             message: "boom".into(),
         });
+        assert!(!hosts_doing(&crashed));
         assert_eq!(
-            prove_failure(&crashed, Some("gpu0".into()), &q, None),
+            prove_failure(&crashed, Some("gpu0".into()), &q, None, false),
             LockFailure::on(Some("gpu0".into()), PostLockFailureClass::Gpu, &q)
         );
     }
@@ -8212,8 +9431,9 @@ mod tests {
         let arm = &arm[..arm
             .find("} else if let Some(shortage) = e.downcast_ref::<HostMemoryShortage>()")
             .unwrap()];
-        // Both refunds restore it, before they continue.
-        assert_eq!(arm.matches("guest_failure = earlier_failure;").count(), 2);
+        // Both refunds restore it, before they continue, and so does a wait for a backend that
+        // cannot run here (nothing of the job ran).
+        assert_eq!(arm.matches("guest_failure = earlier_failure;").count(), 3);
         let refund = arm.find("guest_failure = earlier_failure;").unwrap();
         assert!(arm[refund..].trim_start().starts_with(
             "guest_failure = earlier_failure;
@@ -8221,7 +9441,10 @@ mod tests {
                             continue;"
         ));
         assert!(arm.contains("f.caller &= !waited_for_gpu_memory;"));
-        assert!(src.contains("caller: ran && cutoff == l.lock_deadline && !waited_for_gpu_memory,"));
+        assert!(src.contains(
+            "caller: ran\n                            && cutoff == l.lock_deadline\n                            \
+             && !waited_for_gpu_memory\n                            && !waiting_for_backend,"
+        ));
         // The wait forgives only the overrun built for this refusal, never a carried guest
         // failure: the exemption sits in the overrun's own arm, after the carried one is taken.
         let carried = arm
@@ -8256,20 +9479,31 @@ mod tests {
         };
         let slot = || Some("sp1:cuda:0".to_string());
         assert_eq!(
-            prove_failure(&host(false), slot(), &q, None),
+            prove_failure(&host(false), slot(), &q, None, false),
             LockFailure::host(PostLockFailureClass::ResourceLimit)
         );
         assert!(refused_before_start(&host(false)));
-        let oom = prove_failure(&host(true), slot(), &q, None);
+        let oom = prove_failure(&host(true), slot(), &q, None, hosts_doing(&host(true)));
         assert!(oom.caller);
         assert_eq!(oom.slot, slot());
         assert!(!refused_before_start(&host(true)));
         let reported = host(false).context(WorkerReportedRefusal);
         assert!(!refused_before_start(&reported));
-        assert!(prove_failure(&reported, slot(), &q, None).caller);
+        assert!(prove_failure(&reported, slot(), &q, None, false).caller);
         let earlier = gpu_failure("sp1:cuda:1");
         assert_eq!(
-            prove_failure(&host(false), slot(), &q, Some(earlier.clone())),
+            prove_failure(&host(false), slot(), &q, Some(earlier.clone()), false),
+            earlier
+        );
+        // Killed while it stayed within what it was given, because the host ran short for
+        // another reason (`ShortageOutsideTheJob`): this host's, not the caller's; an earlier
+        // attempt of the guest that failed otherwise stands.
+        let outside = host(true).context(zkminer_prover_protocol::types::ShortageOutsideTheJob);
+        assert!(hosts_doing(&outside));
+        let f = prove_failure(&outside, slot(), &q, None, true);
+        assert!(!f.caller && f.outside && f.slot == slot());
+        assert_eq!(
+            prove_failure(&outside, slot(), &q, Some(earlier.clone()), true),
             earlier
         );
         // A refusal for want of time to start never ran the guest either.
@@ -8311,14 +9545,109 @@ mod tests {
     #[test]
     fn a_warm_worker_is_credited_only_when_nothing_else_of_its_backend_is_outstanding() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert!(nothing_outstanding_on("sp1", &[], 0));
-        assert!(nothing_outstanding_on("sp1", &s(&["risc0:cuda:0"]), 0));
-        assert!(!nothing_outstanding_on("sp1", &s(&["sp1:intel:0"]), 0));
-        assert!(
-            !nothing_outstanding_on("sp1", &s(&[""]), 0),
+        assert_eq!(outstanding_on("sp1", &[], &[]), (0, 0));
+        assert_eq!(outstanding_on("sp1", &s(&["risc0:cuda:0"]), &[]), (1, 0));
+        assert_eq!(outstanding_on("sp1", &s(&["sp1:intel:0"]), &[]), (1, 1));
+        assert_eq!(
+            outstanding_on("sp1", &s(&[""]), &[]),
+            (1, 1),
             "not known yet: counted"
         );
-        assert!(!nothing_outstanding_on("sp1", &[], 1));
+        assert_eq!(outstanding_on("sp1", &[], &["sp1"]), (1, 1));
+        assert_eq!(outstanding_on("sp1", &[], &["risc0"]), (1, 0));
+    }
+
+    /// A witness proof's host-memory verdict: RAM first, then, on Windows only, commit. A proof that
+    /// fits RAM but not what can be committed (an SP1 proof commits far more than it holds in RAM)
+    /// is refused there, and elsewhere commit is never asked.
+    #[test]
+    fn a_witness_claim_is_held_to_commit_on_windows_as_its_dispatch_is() {
+        const GIB: u64 = 1 << 30;
+        let reserve = zkminer_prover::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let roomy = (0, 0, 40 * GIB + reserve, 64 * GIB);
+        assert_eq!(host_room_verdict(true, 40 * GIB, roomy, || false), None);
+        let short = host_room_verdict(true, 40 * GIB, roomy, || true).expect("short of commit");
+        assert!(short.starts_with("host commit:"), "{short}");
+        assert_eq!(
+            host_room_verdict(false, 40 * GIB, roomy, || panic!(
+                "commit is Windows' alone"
+            )),
+            None
+        );
+        // RAM short: refused for RAM, commit not asked.
+        let ram = host_room_verdict(true, 41 * GIB, roomy, || panic!("RAM decided it"))
+            .expect("short of RAM");
+        assert!(ram.starts_with("host RAM:"), "{ram}");
+        // The warm worker's holding is credited against free RAM.
+        assert_eq!(
+            host_room_verdict(
+                true,
+                41 * GIB,
+                (GIB, 0, 40 * GIB + reserve, 64 * GIB),
+                || false
+            ),
+            None
+        );
+    }
+
+    /// Of two witness claims of one backend whose gates both credited its warm worker, the first to
+    /// take a card keeps the credit; the second is judged without it, and turned away when it does
+    /// not fit so. A claim of the other backend, or one that fits without the credit, is not.
+    #[tokio::test]
+    async fn two_witness_claims_of_a_backend_do_not_both_take_its_warm_worker_credit() {
+        let (rt, _) = test_runtime(false).await;
+        rt.note_cards(0, 4, vec![], vec![]);
+        let sp1_ps = zkminer_chain::auction::ProofSystem::Sp1Groth16.id();
+        let (a, b, c, d) = (
+            B256::repeat_byte(0xa1),
+            B256::repeat_byte(0xb2),
+            B256::repeat_byte(0xc3),
+            B256::repeat_byte(0xd4),
+        );
+        for j in [a, b, c, d] {
+            lock(&rt.tasks).insert(j, task(Phase::Simulating));
+        }
+        for j in [a, b, d] {
+            rt.note_job_system(j, sp1_ps);
+        }
+        let gate = |ps| GateOk {
+            proof_system_id: ps,
+            reservation: 0,
+            window: 3_600,
+            fulfil_gas: 0,
+            exposure: run::collateral::Exposure {
+                program: B256::ZERO,
+                submitter: Address::ZERO,
+                collateral: 0,
+            },
+            fits: vec![],
+            prove_secs: 60,
+            post_proof_secs: 0,
+            executed_po2s: vec![],
+            host_room: None,
+        };
+        let short = || Some(("sp1", Some("host RAM: short".to_string())));
+        assert_eq!(rt.take_card(a, &gate(sp1_ps), &[], short()), Ok(true));
+        assert_eq!(
+            rt.take_card(b, &gate(sp1_ps), &[], short()),
+            Err("host RAM: short".to_string())
+        );
+        assert!(!lock(&rt.tasks)[&b].phase.holds_card());
+        // Fits without the credit: takes its card.
+        assert_eq!(
+            rt.take_card(d, &gate(sp1_ps), &[], Some(("sp1", None))),
+            Ok(true)
+        );
+        // A risc0 claim beside them keeps its own backend's credit.
+        assert_eq!(
+            rt.take_card(
+                c,
+                &gate(B256::ZERO),
+                &[],
+                Some(("risc0", Some("host RAM: short".to_string())))
+            ),
+            Ok(true)
+        );
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {
@@ -8406,6 +9735,7 @@ mod tests {
             (Phase::Simulating, false),
             (Phase::Claiming, true),
             (Phase::Locked, true),
+            (Phase::Proved, true),
             (Phase::Releasing, true),
         ] {
             lock(&rt.tasks).insert(jid, task(phase));
@@ -8575,6 +9905,145 @@ mod tests {
         );
     }
 
+    /// A broker that exited on its own was never replaced: every hourly round found it gone and
+    /// switched serving off again, until the miner was restarted. The first one is replaced at
+    /// once; brokers that keep exiting early, after a wait that doubles up to the hourly round's;
+    /// one that had run for an hour starts the count over.
+    #[test]
+    fn a_broker_that_exited_is_replaced_with_a_growing_wait() {
+        let secs = |n: u32| broker_restart_wait(n).as_secs();
+        assert_eq!(
+            (0..9).map(secs).collect::<Vec<_>>(),
+            vec![0, 60, 120, 240, 480, 960, 1920, 3600, 3600]
+        );
+        assert_eq!(secs(u32::MAX), 3600, "never longer than the hourly round");
+
+        let t0 = Instant::now();
+        let mut r = BrokerRestarts::default();
+        assert!(r.due.is_none(), "nothing is owed while the broker runs");
+        // Ran for a day, then crashed: replaced now.
+        assert_eq!(r.exited(Duration::from_secs(86_400), t0), Duration::ZERO);
+        assert_eq!(r.due, Some(t0));
+        // Its replacement dies after five seconds, and the next ones too.
+        let early = Duration::from_secs(5);
+        assert_eq!(r.exited(early, t0), Duration::from_secs(60));
+        assert_eq!(r.due, Some(t0 + Duration::from_secs(60)));
+        assert_eq!(r.exited(early, t0), Duration::from_secs(120));
+        assert_eq!(r.exited(early, t0), Duration::from_secs(240));
+        // One that stayed up for the stable time starts over.
+        assert_eq!(r.exited(BROKER_STABLE_AFTER, t0), Duration::ZERO);
+        assert_eq!(r.exited(early, t0), Duration::from_secs(60));
+    }
+
+    /// One `eth_chainId` that an endpoint did not answer at the hourly self-test switched all
+    /// witness serving off until the next hourly round. When that is all that failed, the
+    /// self-tests run again after 5 minutes (doubling up to the hour); any other failed check, a
+    /// wrong chain id among them, waits for the hourly round as before.
+    #[tokio::test]
+    async fn a_self_test_that_only_found_an_endpoint_silent_runs_again_within_minutes() {
+        use SelfTestCheck::*;
+        let passed = [(LoopbackDenied, true), (SeccompActive, true)];
+        let with = |failed: &[SelfTestCheck]| {
+            let mut c = passed.to_vec();
+            c.extend(failed.iter().map(|f| (*f, false)));
+            c.push((ConnectorRefusesBadIndex, true));
+            c
+        };
+        assert!(only_unanswered(&with(&[EndpointsReachable])));
+        assert!(only_unanswered(&with(&[ArtifactEndpointReachable])));
+        assert!(only_unanswered(&with(&[
+            EndpointsReachable,
+            ArtifactEndpointReachable
+        ])));
+        assert!(!only_unanswered(&with(&[])), "nothing failed");
+        for other in [
+            EndpointsChainId,
+            ArtifactEndpointChainId,
+            SeccompActive,
+            LandlockActive,
+            LoopbackDenied,
+            RoleEntriesPublic,
+            ConnectedPrefixDenied,
+            SocketOptionsDenied,
+            ConnectorRefusesPrivate,
+        ] {
+            assert!(!only_unanswered(&with(&[other])), "{other:?}");
+            assert!(
+                !only_unanswered(&with(&[EndpointsReachable, other])),
+                "{other:?} beside a silent endpoint"
+            );
+        }
+        assert_eq!(
+            (0..6)
+                .map(|n| endpoint_retry_wait(n).as_secs() / 60)
+                .collect::<Vec<_>>(),
+            vec![5, 10, 20, 40, 60, 60]
+        );
+        assert_eq!(endpoint_retry_wait(u32::MAX), SELF_TEST_EVERY);
+
+        let (rt, _s) = test_runtime(false).await;
+        rt.enabled.store(true, Ordering::SeqCst);
+        let failure = |unanswered_only| BrokerTestFailure {
+            why: "the broker self-test failed: EndpointsReachable".into(),
+            unanswered_only,
+        };
+        let t0 = Instant::now();
+        rt.broker_test_failed(failure(true));
+        assert!(
+            !rt.enabled.load(Ordering::SeqCst),
+            "serving is off meanwhile"
+        );
+        let due = lock(&rt.restarts).round_due.expect("a round is owed");
+        assert!(due >= t0 + ENDPOINT_RETRY_WAIT && due < t0 + ENDPOINT_RETRY_WAIT * 2);
+        assert!(!lock(&rt.restarts).early_round(t0), "not yet");
+        assert!(lock(&rt.restarts).early_round(due), "then, once");
+        assert!(!lock(&rt.restarts).early_round(due));
+        // Still silent at the next round: twice as long.
+        rt.broker_test_failed(failure(true));
+        let due = lock(&rt.restarts).round_due.unwrap();
+        assert!(due >= t0 + ENDPOINT_RETRY_WAIT * 2);
+        // Another kind of failure, or a pass, goes back to the hourly round.
+        rt.broker_test_failed(failure(false));
+        assert!(lock(&rt.restarts).round_due.is_none());
+        assert_eq!(lock(&rt.restarts).unanswered, 0);
+    }
+
+    /// The look between rounds starts the broker that is owed once its wait is over, and not
+    /// before, not beside a start that is running, and not while serving is switched off.
+    #[tokio::test]
+    async fn the_owed_broker_is_started_when_its_wait_is_over() {
+        let (rt, _s) = test_runtime(false).await;
+        // A start that fails at once (this configuration does not validate) still is a start.
+        *lock(&rt.serve) = Some(Arc::new(ZkMinerConfig::default()));
+        let owed = |rt: &WitnessRuntime| lock(&rt.restarts).due;
+
+        rt.watch_broker().await;
+        assert!(owed(&rt).is_none(), "nothing owed, nothing started");
+
+        let later = Instant::now() + Duration::from_secs(3600);
+        lock(&rt.restarts).due = Some(later);
+        rt.watch_broker().await;
+        assert_eq!(owed(&rt), Some(later), "not before its wait is over");
+
+        lock(&rt.restarts).due = Some(Instant::now());
+        rt.switched_off.store(true, Ordering::SeqCst);
+        rt.watch_broker().await;
+        assert!(owed(&rt).is_some(), "not while serving is switched off");
+        rt.switched_off.store(false, Ordering::SeqCst);
+
+        rt.starting.store(true, Ordering::SeqCst);
+        rt.watch_broker().await;
+        assert!(owed(&rt).is_some(), "not beside a start that is running");
+        rt.starting.store(false, Ordering::SeqCst);
+
+        rt.watch_broker().await;
+        assert!(
+            owed(&rt).is_none(),
+            "started (and failed, with its own page)"
+        );
+        assert!(!rt.enabled.load(Ordering::SeqCst));
+    }
+
     /// A sandbox self-test that did not finish held the one spawner thread, so every later builder,
     /// execute and broker start queued behind it. It runs on a thread of its own, and while one that
     /// did not finish still runs, the next fails at once.
@@ -8608,6 +10077,290 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// A builder whose memory gave out while the host's commit was at its low-water mark
+    /// (`ProveResources` at the builder) is set aside like a gate's passing refusal: no attempt,
+    /// never final, never the caller's. Recorded as a backoff verdict, the eighth was final.
+    #[test]
+    fn a_builder_the_hosts_commit_ended_is_set_aside() {
+        let src = include_str!("runtime.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(code.contains("|| (step == Step::Builder && reason == SkipReason::ProveResources)"));
+        assert!(super::super::policy::passes_on_its_own(
+            SkipReason::ProveResources
+        ));
+    }
+
+    /// Witness jobs are held back while the host clock is behind the chain's by more than the
+    /// broker's freshness tolerance; ahead, within it, or before any header, they are not.
+    #[test]
+    fn a_clock_off_by_more_than_the_brokers_freshness_holds_witness_jobs() {
+        assert!(freshness_skew_refusal(Some(100), 36)
+            .unwrap()
+            .contains("behind"));
+        assert_eq!(freshness_skew_refusal(Some(36), 36), None);
+        // Ahead, or a reading that is only the latest block's age: never held (review F2).
+        assert_eq!(freshness_skew_refusal(Some(-37), 36), None);
+        assert_eq!(freshness_skew_refusal(Some(-8), 6), None);
+        assert_eq!(freshness_skew_refusal(Some(-5), 36), None);
+        assert_eq!(freshness_skew_refusal(None, 36), None);
+        let src = include_str!("runtime.rs");
+        let offer = &src[src.find("    fn offer(\n").unwrap()..];
+        let offer = &offer[..offer.find("\n    }\n").unwrap()];
+        assert!(
+            offer.contains("return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_CLOCK_SKEW);")
+        );
+    }
+
+    /// An SP1 vkey derivation that ended without an answer counts against its ELF (and caller) only
+    /// when it ended on its own: one this host ended (the machine slept through its watchdog, the
+    /// host's memory ran short, the host stopped the worker) is retried with nothing counted, as the
+    /// risc0 path treats the same ends.
+    #[test]
+    fn a_vkey_derivation_the_host_ended_is_not_the_elfs() {
+        assert!(sp1_vkey_failed(true, false));
+        assert!(!sp1_vkey_failed(true, true));
+        assert!(!sp1_vkey_failed(false, false));
+    }
+
+    /// A refusal before the claim for a condition that passes on its own (host RAM or commit in use,
+    /// a price still rising, fees, stake our own locks hold, an endpoint) sets the job aside for
+    /// ten minutes, however often: as a backoff verdict, the eighth look in about an hour was final
+    /// for 8 days. A judgement of the job's own run keeps its verdict.
+    #[tokio::test]
+    async fn a_passing_condition_before_the_claim_sets_the_job_aside_and_is_never_final() {
+        let (rt, _s) = test_runtime(true).await;
+        let jid = B256::repeat_byte(0x5a);
+        for _ in 0..20 {
+            rt.record_gate_refusal(jid, Address::ZERO, SkipReason::ProveResources, "host RAM")
+                .await;
+        }
+        let v = rt.store().unwrap().verdict(jid).unwrap().unwrap();
+        assert_eq!((v.reason, v.attempts), (SkipReason::ProveResources, 0));
+        let left = v.expires_at.saturating_sub(now_unix());
+        assert!(
+            (super::super::policy::PASSING_SET_ASIDE_SECS - 5
+                ..=super::super::policy::PASSING_SET_ASIDE_SECS)
+                .contains(&left),
+            "{left}"
+        );
+        assert!(!lock(&rt.verdict_lasting).contains(&jid), "not declined");
+        // A guest's own failure is still judged.
+        let guest = B256::repeat_byte(0x5b);
+        rt.record_gate_refusal(guest, Address::ZERO, SkipReason::GuestFailed, "x")
+            .await;
+        rt.record_gate_refusal(guest, Address::ZERO, SkipReason::GuestFailed, "x")
+            .await;
+        let v = rt.store().unwrap().verdict(guest).unwrap().unwrap();
+        assert_eq!(v.attempts, 2);
+    }
+
+    /// A fulfil that cannot land in its window (an endpoint down, fees above the ceiling, the DA
+    /// throttle, a send not mined) is not counted against the caller: nothing of its guest caused
+    /// it. Counted, one outage that stranded three of a caller's locks cut it off for a week.
+    #[test]
+    fn a_fulfil_that_cannot_land_is_not_the_callers() {
+        assert!(!LockFailure::host(PostLockFailureClass::GasOrRpc).caller);
+        let src = include_str!("runtime.rs");
+        let send = &src[src.find("    async fn send_fulfil(").unwrap()..];
+        let send = &send[..send.find("\n    }\n").unwrap()];
+        assert!(
+            send.contains("let chain = Some(LockFailure::host(PostLockFailureClass::GasOrRpc));")
+        );
+        assert!(send.matches("l.failure = chain.clone();").count() >= 3);
+    }
+
+    /// What a witness lock's worker returns is held to the bundle before anything is built on it:
+    /// the journal it proved must be the bundle's (another run's was published, held to none of the
+    /// limits the claim was judged on), and a Keccak STARK output's succinct receipt must be there
+    /// and the job's (its checks: `fulfil::a_keccak_proofs_succinct_receipt_is_checked...`). A
+    /// refusal ends that worker and proves the lock again elsewhere, never on the caller's account.
+    #[tokio::test]
+    async fn a_proof_of_another_run_from_the_worker_is_refused() {
+        use zkminer_prover_protocol::OutputKind;
+        let journal = b"the bundle's journal".to_vec();
+        let expect: [u8; 32] = Sha256::digest(&journal).into();
+        let proof = |journal: &[u8], succinct: Option<Vec<u8>>| ProofOutput {
+            journal: journal.to_vec(),
+            seal: Vec::new(),
+            duration: Duration::from_secs(1),
+            cycles: 1,
+            succinct,
+            host_peaks: None,
+        };
+        let groth16 = OutputKind::Groth16;
+        assert_eq!(
+            worker_proof_defect(&proof(&journal, None), expect, B256::ZERO, groth16).await,
+            None
+        );
+        let other =
+            worker_proof_defect(&proof(b"another run's", None), expect, B256::ZERO, groth16).await;
+        assert!(other.is_some_and(|w| w.contains("not the bundle's")));
+        let keccak = OutputKind::KeccakStark;
+        let missing = worker_proof_defect(&proof(&journal, None), expect, B256::ZERO, keccak).await;
+        assert!(missing.is_some_and(|w| w.contains("succinct receipt")));
+        let garbage = worker_proof_defect(
+            &proof(&journal, Some(vec![1, 2, 3])),
+            expect,
+            B256::ZERO,
+            keccak,
+        )
+        .await;
+        assert!(garbage.is_some_and(|w| w.contains("does not decode")));
+        // In the loop: checked before the proof is returned; a refusal recycles the worker and is
+        // this host's (counted apart), not the caller's.
+        let src = include_str!("runtime.rs");
+        let arm = &src[src.find("Ok(WitnessProveOutcome::Proved(p)) => {").unwrap()..];
+        let ok = arm.find("return Ok(Proved {").unwrap();
+        let check = arm.find("worker_proof_defect(").unwrap();
+        assert!(check < ok);
+        assert!(arm[..ok].contains("pool.recycle_slot(&slot)"));
+        assert!(arm[..ok].contains("LockFailure::outside("));
+    }
+
+    /// A failure this host's by the dispatcher's account (memory another program took, a proof
+    /// another program's VRAM pushed off its card, a declined worker, a full segment volume)
+    /// strikes neither the caller nor the card: two callers' such failures on one card quarantine
+    /// nothing, and a caller's are counted apart, every HOST_FAILURES_PER_STRIKE of them a strike
+    /// (a worker a guest took over can make a failure read so).
+    #[tokio::test]
+    async fn host_failures_strike_neither_the_caller_nor_the_card() {
+        let (rt, _s) = test_runtime(true).await;
+        let (a, b) = (Address::repeat_byte(0xa8), Address::repeat_byte(0xb8));
+        let outside =
+            || LockFailure::outside(Some("gpu0".into()), PostLockFailureClass::ResourceLimit);
+        rt.record_post_lock_failure(B256::repeat_byte(0x81), a, &outside())
+            .await;
+        rt.record_post_lock_failure(B256::repeat_byte(0x82), b, &outside())
+            .await;
+        assert_eq!(rt.caller_post_lock_failures_now(a).await, 0);
+        assert_eq!(rt.caller_post_lock_failures_now(b).await, 0);
+        assert!(
+            rt.quarantined(&["gpu0".to_string()]).await.is_empty(),
+            "two callers, and the card is not quarantined"
+        );
+        rt.record_post_lock_failure(B256::repeat_byte(0x83), a, &outside())
+            .await;
+        assert_eq!(
+            rt.caller_post_lock_failures_now(a).await,
+            1,
+            "the second such of a's locks is one strike"
+        );
+        // Its job still gets its final verdict.
+        let v = rt
+            .store()
+            .unwrap()
+            .verdict(B256::repeat_byte(0x81))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.reason, SkipReason::PostLockFailure);
+    }
+
+    /// The deadline checks before a claim judge this host as it is now (the cards enabled, their
+    /// rates, the margin, its own queued Keccak STARK sessions), not the job, whose window starts at
+    /// its lock: their refusals are looked at again, never final. `DeadlineMargin` was final at once,
+    /// for 8 days: a card switched off for a minute declined every witness job judged meanwhile.
+    #[test]
+    fn the_deadline_checks_before_a_claim_are_not_final() {
+        for reason in [SkipReason::LimitsAboveHostMaxima, SkipReason::NotAdmitted] {
+            for prior in 0..20 {
+                assert!(
+                    !verdict_plan(reason, prior, 0.0).final_verdict,
+                    "{reason:?}"
+                );
+            }
+        }
+        let src = include_str!("runtime.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests {").unwrap()];
+        assert!(!code.contains("SkipReason::DeadlineMargin"));
+    }
+
+    /// A lock counts once against its caller however often it is driven again after its failure
+    /// (kept through a pause or an unreadable lock state, re-driven every store pass): one lock alone
+    /// took its caller to the limit. And the store pass leaves a lock kept through a pause to the
+    /// brain, which drives it after the lift.
+    #[tokio::test]
+    async fn a_lock_driven_again_after_its_failure_counts_once() {
+        let (rt, _s) = test_runtime(true).await;
+        let c = Address::repeat_byte(0xc7);
+        for _ in 0..3 {
+            rt.record_post_lock_failure(B256::repeat_byte(0x71), c, &gpu_failure("gpu0"))
+                .await;
+        }
+        assert_eq!(rt.caller_post_lock_failures_now(c).await, 1);
+        rt.record_post_lock_failure(B256::repeat_byte(0x72), c, &gpu_failure("gpu0"))
+            .await;
+        assert_eq!(rt.caller_post_lock_failures_now(c).await, 2, "another lock");
+        let src = include_str!("runtime.rs");
+        let pass = &src[src
+            .find("    async fn store_pass(self: &Arc<Self>) {")
+            .unwrap()..];
+        let pass = &pass[..pass.find("\n    }\n").unwrap()];
+        assert_eq!(pass.matches("kept_through_pause(pin.job_id)").count(), 2);
+    }
+
+    /// An expired rate is paged once, then at most hourly, however many jobs ask on however many
+    /// passes: one page per open job per 5 s pass turned `pages.log` over within minutes.
+    #[test]
+    fn an_expired_rate_is_paged_once_an_hour() {
+        let last = AtomicU64::new(0);
+        let t = 1_800_000_000u64;
+        assert!(rate_page_due(&last, t), "the first time");
+        for dt in [0, 5, 60, RATE_PAGE_EVERY_SECS - 1] {
+            assert!(!rate_page_due(&last, t + dt), "again after {dt} s");
+        }
+        assert!(rate_page_due(&last, t + RATE_PAGE_EVERY_SECS));
+        assert!(!rate_page_due(&last, t + RATE_PAGE_EVERY_SECS + 5));
+    }
+
+    /// `offer` decides an expired rate before any task starts (set aside, as serving off is), and
+    /// sets a job aside, with a note, when no prove slot of its backend could name a build, instead
+    /// of routing it `Witness` (kept, never simulated) on every pass.
+    #[test]
+    fn offer_sets_aside_jobs_this_host_cannot_serve_before_a_task_starts() {
+        let src = include_str!("runtime.rs");
+        let offer = &src[src.find("    fn offer(\n").unwrap()..];
+        let offer = &offer[..offer.find("\n    }\n").unwrap()];
+        let task = offer.find("t.insert(jid, Task::new(").unwrap();
+        let rate = offer
+            .find("return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_RATE_EXPIRED);")
+            .unwrap();
+        let no_worker = offer
+            .find("return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_NO_PROVE_WORKER);")
+            .unwrap();
+        assert!(rate < task && no_worker < task);
+        assert!(offer[..rate].contains("if self.rate_expired() {"));
+        assert!(offer[..no_worker].contains("if self.no_prove_slot(sp1) {"));
+    }
+
+    /// A dispatch that chose no card (its filters left none) ran nothing: the lock waits for a card
+    /// instead of spending its three attempts in seconds and being released. One that chose a card,
+    /// or a typed refusal (the deadline, memory), is judged as before.
+    #[test]
+    fn a_dispatch_that_chose_no_card_is_no_attempt() {
+        let none = anyhow!(
+            "none of the cards this job was admitted on (gpu0) has a usable risc0 worker, and no \
+             other card can prove it in time"
+        );
+        assert!(dispatched_nowhere(&none, None));
+        assert!(!dispatched_nowhere(
+            &none,
+            Some(&"risc0:cuda:0".to_string())
+        ));
+        let deadline = anyhow::Error::new(zkminer_prover_protocol::types::ProofDeadlineReached {
+            detail: "no card finishes it in time".into(),
+            before_start: true,
+        });
+        assert!(!dispatched_nowhere(&deadline, None));
+        // The loop waits on it as on no card at an executed size, before any attempt is counted.
+        let src = include_str!("runtime.rs");
+        let arm = &src[src
+            .find("Err(e) if dispatched_nowhere(&e, used.as_ref()) => {")
+            .unwrap()..];
+        let arm = &arm[..arm.find("continue;").unwrap()];
+        assert!(arm.contains("attempt = attempt.saturating_sub(1);"));
+        assert!(arm.contains("run::no_card_wait("));
     }
 
     /// One caller whose guest reliably fails during proving quarantined a one-card host for 7 days
@@ -8745,6 +10498,20 @@ mod tests {
         assert!(rt.verdict_holds(&store, jid).await);
     }
 
+    /// What the store held is kept for its next open, per store: another store's record, none, or
+    /// an unreadable one reads as 0 (the quota alone bounds the open, as before).
+    #[test]
+    fn the_stores_held_count_is_kept_for_its_own_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STORE_HELD_FILE);
+        assert_eq!(load_store_held(&path, "a"), 0);
+        save_store_held(&path, "a", 70_000);
+        assert_eq!(load_store_held(&path, "a"), 70_000);
+        assert_eq!(load_store_held(&path, "b"), 0);
+        std::fs::write(&path, b"not json").unwrap();
+        assert_eq!(load_store_held(&path, "a"), 0);
+    }
+
     /// The job's post-lock verdict lasted 8 days, and an Open job can be locked long after: it now
     /// lasts until the job is terminal, across restarts (it is in the store).
     #[tokio::test]
@@ -8870,6 +10637,68 @@ mod tests {
         }
         assert_eq!(rt.job_backend(live), zkminer_prover_protocol::BACKEND_SP1);
         assert!(lock(&rt.job_systems).len() <= PER_JOB_CAP);
+    }
+
+    /// A witness claim is booked only on a card whose prove worker is up or may start again, the
+    /// inline claim gate's rule by slot (`is_backend_healthy` takes a slot key): a declined or
+    /// retired risc0 slot counted, and a claim was taken onto a card no worker would prove it on.
+    #[test]
+    fn a_witness_claim_needs_a_prove_worker_that_may_run() {
+        let src = include_str!("runtime.rs");
+        let f = &src[src
+            .find("    async fn claim_slots(&self, sp1: bool)")
+            .unwrap()..];
+        let f = &f[..f.find("\n    }\n").unwrap()];
+        assert!(f.contains(".filter(|s| pool.is_backend_healthy(s))"));
+        let held = &src[src.find("    async fn lock_held_back(").unwrap()..];
+        assert!(
+            held.find("self.claim_slots(sp1).await").unwrap() < held.find("take_card(").unwrap()
+        );
+    }
+
+    /// A job whose fulfil this runtime saw mined is never driven again (nor released) on a read
+    /// that still shows it locked by us: a replica behind the fulfil showed exactly that, and the
+    /// store pass proved and fulfilled the job a second time.
+    #[tokio::test]
+    async fn a_job_fulfilled_here_is_not_driven_again_on_a_lagging_read() {
+        let (rt, _s) = test_runtime(false).await;
+        let jid = B256::repeat_byte(0xe1);
+        lock(&rt.fulfilled).insert(jid);
+        assert!(!rt.drive_recovered(jid));
+        assert!(!lock(&rt.tasks).contains_key(&jid), "no task started");
+        assert!(matches!(rt.claim_release(jid), ReleaseClaim::Owned));
+        let src = include_str!("runtime.rs");
+        let send = &src[src.find("    async fn send_fulfil(").unwrap()..];
+        let send = &send[..send.find("\n    }\n").unwrap()];
+        assert!(send.contains("self.unpin_or_clean(jid, l.bundle, Some(mined_by)).await;"));
+    }
+
+    /// A held lock whose proof is over frees its card in the runtime's own book at once: kept there
+    /// through its fulfil (minutes for a Keccak STARK stage, the whole window for a held fulfil),
+    /// every other witness claim on a one-card host was refused meanwhile.
+    #[tokio::test]
+    async fn a_lock_whose_proof_is_over_frees_its_card_for_the_next_claim() {
+        let (rt, _s) = test_runtime(false).await;
+        let (held, next) = (B256::repeat_byte(0xd1), B256::repeat_byte(0xd2));
+        let one_card = Some((0, 1));
+        {
+            let mut tasks = lock(&rt.tasks);
+            let mut t = task(Phase::Locked);
+            t.card = Some("gpu0".into());
+            t.queued = true;
+            tasks.insert(held, t);
+            tasks.insert(next, task(Phase::Simulating));
+            assert!(!take_card(&mut tasks, one_card, &[], next, &[], None));
+        }
+        rt.proof_over(held);
+        let mut tasks = lock(&rt.tasks);
+        let t = &tasks[&held];
+        assert_eq!(
+            (t.phase, t.card.as_deref(), t.queued),
+            (Phase::Proved, None, false)
+        );
+        assert!(!t.phase.holds_card() && !t.phase.abortable());
+        assert!(take_card(&mut tasks, one_card, &[], next, &[], None));
     }
 
     /// Two simulations finished at once on a one-card host: both passed the advisory card check,
@@ -9458,6 +11287,53 @@ mod tests {
             check_sp1_fulfil_seal(&good[..260], None),
             Err(Sp1SealMismatch::Length(260))
         );
+    }
+
+    /// A witness fulfil that was MINED and reverted leaves nothing pending: its loop waits the
+    /// ordinary retry interval, as the inline loop does, never the one second it gives a pooled
+    /// transaction it is about to re-publish. (The chain client allows two more sends after such a
+    /// revert, for a cause that has passed: a second apart, all three would be spent within three
+    /// blocks and the lock then held unsent to its release.)
+    #[test]
+    fn a_mined_revert_waits_the_ordinary_interval() {
+        use zkminer_chain::revert::{FulfilClass, FulfilFailure};
+        let src = include_str!("runtime.rs");
+        let from = src
+            .find("\n    async fn send_fulfil(")
+            .expect("send_fulfil moved; move this with it");
+        let f = &src[from..];
+        let f = &f[..f.find("        // Settled.").expect("the loop's end")];
+        assert!(
+            f.contains(".is_some_and(FulfilFailure::pending_unconfirmed);"),
+            "the loop no longer asks the failure whether a send is pending"
+        );
+        assert!(
+            !f.contains("f.published && f.class"),
+            "published + Unknown is also what a mined revert with no readable reason looks like"
+        );
+        // The one-second arm is that flag's alone, and it comes after the release-point check.
+        let release_point = f
+            .find("Some(b) if b <= run::FULFIL_RETRY_WAIT + min => {")
+            .expect("the release-point check");
+        let at_once = f
+            .find("_ if published_unconfirmed => tokio::time::sleep(Duration::from_secs(1)).await,")
+            .expect("the resume-at-once arm");
+        let ordinary = f
+            .find("_ => tokio::time::sleep(run::FULFIL_RETRY_WAIT).await,")
+            .expect("the ordinary wait");
+        assert!(release_point < at_once && at_once < ordinary);
+        assert_eq!(f.matches("Duration::from_secs(1)").count(), 1);
+        // What the flag says of the failures the chain client returns: a mined revert with no
+        // readable reason is published and unclassified, and is not a pending send.
+        let failure = |mined_revert| FulfilFailure {
+            class: FulfilClass::Unknown,
+            error_name: String::new(),
+            reason: String::new(),
+            published: true,
+            mined_revert,
+        };
+        assert!(failure(false).pending_unconfirmed());
+        assert!(!failure(true).pending_unconfirmed());
     }
 
     #[test]

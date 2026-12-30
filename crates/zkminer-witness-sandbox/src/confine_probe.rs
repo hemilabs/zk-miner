@@ -926,6 +926,10 @@ struct ConfinedArgs {
     /// A datagram socket of the test's: what a datagram pair could reach with `sendto`, and a
     /// seqpacket pair (allowed where pairs are kept) cannot.
     dgram: Option<PathBuf>,
+    /// A directory granted as the one a worker's executable is in
+    /// ([`Confinement::allow_program_dir`]): the test's stand-in for `~/.zkminer` with a worker
+    /// installed beside the miner.
+    program_dir: Option<PathBuf>,
 }
 
 fn parse_confined(args: &[OsString]) -> Result<ConfinedArgs, String> {
@@ -938,6 +942,7 @@ fn parse_confined(args: &[OsString]) -> Result<ConfinedArgs, String> {
         leak: None,
         own_server: false,
         dgram: None,
+        program_dir: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -954,6 +959,7 @@ fn parse_confined(args: &[OsString]) -> Result<ConfinedArgs, String> {
             Some("--leak") => a.leak = Some(value()?.to_string_lossy().into_owned()),
             Some("--own-server") => a.own_server = true,
             Some("--dgram") => a.dgram = Some(value()?.into()),
+            Some("--program-dir") => a.program_dir = Some(value()?.into()),
             Some("--sockets") => {
                 a.sockets = match value()?.to_str() {
                     Some("none") => Sockets::None,
@@ -1084,6 +1090,9 @@ pub fn run_confined(args: &[OsString]) -> i32 {
     if let Some(exec) = &a.exec {
         c.allow(exec, Rights::EXEC);
     }
+    if let Some(dir) = &a.program_dir {
+        c.allow_program_dir(dir);
+    }
     match confine_all_threads(&c) {
         Ok(report) => check("confine", true, report),
         Err(e) => {
@@ -1207,6 +1216,50 @@ pub fn run_confined(args: &[OsString]) -> i32 {
             name,
             r == Err(libc::EACCES),
             format!("{} -> {r:?}", path.display()),
+        );
+    }
+    // A worker installed beside the miner: of its own directory it reads what a release ships
+    // beside a worker (a runtime through the release's link too), and nothing of the miner's
+    // there, by any name; the directory is not even listed.
+    if let Some(dir) = &a.program_dir {
+        for (name, file, readable) in [
+            ("program_dir_library", "libcudart.so.12", true),
+            (
+                "program_dir_runtime",
+                "zkminer-intel/lib/libsycl.so.8",
+                true,
+            ),
+            (
+                "program_dir_runtime_by_link",
+                "sp1-gpu-server-sycl-lib/libsycl.so.8",
+                true,
+            ),
+            ("program_dir_key", "key", false),
+            ("program_dir_config", "config.toml", false),
+            ("program_dir_journal", "job_journal.json", false),
+            ("program_dir_key_by_link", "libkey.so", false),
+            (
+                "program_dir_other_workers",
+                "provers/zkminer-prove-risc0-cuda",
+                false,
+            ),
+        ] {
+            let r = try_open(&dir.join(file), libc::O_RDONLY);
+            check(
+                name,
+                if readable {
+                    r.is_ok()
+                } else {
+                    r == Err(libc::EACCES)
+                },
+                format!("{file} -> {r:?}"),
+            );
+        }
+        let r = try_open(dir, libc::O_RDONLY | libc::O_DIRECTORY);
+        check(
+            "program_dir_list",
+            r == Err(libc::EACCES),
+            format!("{} -> {r:?}", dir.display()),
         );
     }
     let own = a.write.join("allowed");

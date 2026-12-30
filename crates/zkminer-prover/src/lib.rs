@@ -22,8 +22,13 @@ pub mod sp1_metal_state;
 #[cfg(target_os = "macos")]
 pub mod sp1_orphans;
 pub mod sp1_shard_caps;
+mod stop;
+#[cfg(test)]
+mod unix_path_scan;
 #[cfg(windows)]
 pub mod windows_account;
+#[cfg(windows)]
+mod windows_amd;
 #[cfg(windows)]
 pub mod windows_crash;
 #[cfg(windows)]

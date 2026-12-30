@@ -144,7 +144,7 @@ fn executes_under_the_sandbox() {
     let started = Instant::now();
     let resp = ok(run(&root, "fib", &w, &req));
     eprintln!(
-        "fib({n}) in {:.2}s: {} cycles, peak RSS {} MiB",
+        "fib({n}) in {:.2}s: {} cycles, cgroup memory.peak {} MiB",
         started.elapsed().as_secs_f64(),
         resp.cycles,
         resp.peak_host_bytes >> 20

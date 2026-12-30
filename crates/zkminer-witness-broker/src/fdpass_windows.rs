@@ -1,6 +1,6 @@
-//! Windows: frames that carry a handle, artifact sections, and sockets handed over by
-//! `WSADuplicateSocketW` — the counterparts of `SCM_RIGHTS`, sealed memfds and passed TCP fds
-//! (`fdpass.rs` on Linux).
+//! Windows: frames that carry a handle and artifact sections — the counterparts of `SCM_RIGHTS`
+//! and sealed memfds (`fdpass.rs` on Linux). Where Linux passes a connected TCP fd, Windows passes
+//! no socket at all: see "Connections" below.
 //!
 //! # Handles in frames
 //!
@@ -30,29 +30,22 @@
 //! later can change them (the guarantee the seals give on Linux). A section whose view is shorter
 //! than the announced length fails the pull.
 //!
-//! # Sockets
+//! # Connections
 //!
-//! The connector duplicates a connected socket for the broker's process id with
-//! `WSADuplicateSocketW` and sends the `WSAPROTOCOL_INFOW` bytes ([`share_socket`]); the broker
-//! makes its socket from them with `WSASocketW(FROM_PROTOCOL_INFO)` ([`socket_from_protocol_info`]).
-//! The broker, in an AppContainer with no network capability, can use a connection it was given
-//! but connect nothing itself.
+//! A socket handed to the broker (`WSADuplicateSocketW`) would be a full socket in its process,
+//! which it could disconnect and connect again to any address (`DisconnectEx(TF_REUSE_SOCKET)`,
+//! `ConnectEx`): its AppContainer stops only the sockets it creates. So the connector keeps every
+//! connection it makes and relays its bytes over a pipe pair; the broker gets the pipe's client
+//! end, put into its process with [`duplicate_into`] like a job channel's (`connector::relay`).
 #![cfg(windows)]
 
 use std::ffi::CStr;
 use std::io;
-use std::os::windows::io::{
-    AsRawHandle, AsRawSocket, BorrowedHandle, FromRawHandle, FromRawSocket, OwnedHandle, RawHandle,
-};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
-};
-use windows_sys::Win32::Networking::WinSock::{
-    WSADuplicateSocketW, WSAGetLastError, WSASocketW, WSAStartup, AF_INET, AF_INET6,
-    FROM_PROTOCOL_INFO, INVALID_SOCKET, IPPROTO_TCP, SOCKET, SOCK_STREAM, WSADATA,
-    WSAPROTOCOL_INFOW, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
@@ -61,15 +54,14 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use zkminer_witness::ipc::{FrameError, FRAME_HEADER_BYTES};
 
+pub use crate::frame_fds::FRAME_TIMEOUT;
 pub use crate::winpipe::is_pipe;
 use crate::winpipe::Pipe;
 
 /// The kind bit of a frame that carries a handle value (see the module doc).
 pub const HANDLE_KIND_FLAG: u8 = 0x80;
-/// The bytes of the handle value in such a frame.
+/// The bytes of the handle value in such a frame (and in a connector answer).
 pub const HANDLE_VALUE_BYTES: usize = 8;
-/// The bytes of a `WSAPROTOCOL_INFOW` (a handed socket in a connector answer).
-pub const PROTOCOL_INFO_LEN: usize = std::mem::size_of::<WSAPROTOCOL_INFOW>();
 
 /// One received frame and the handle value attached to it, if any (see the module doc for which
 /// process the value names).
@@ -121,40 +113,49 @@ pub async fn send_with_fd_async(
 }
 
 /// Reads one frame. `Ok(None)` is a clean close at a frame boundary; a frame longer than `max`
-/// (not counting an attached value) is refused before its payload is read.
+/// (not counting an attached value) is refused before its payload is read. The wait for a frame's
+/// first byte is as long as the channel idles; from that byte the frame has [`FRAME_TIMEOUT`] to
+/// be whole, or it is given up (an I/O error of kind `TimedOut`), as on Linux. Nothing is held
+/// meanwhile: a handle value names a handle in the other process.
 pub async fn recv_with_fd_async(sock: &Pipe, max: u32) -> Result<Option<FdFrame>, FrameError> {
     let mut header = [0u8; FRAME_HEADER_BYTES];
-    let mut got = 0;
-    while got < header.len() {
-        let n = sock.recv(&mut header[got..]).await?;
-        if n == 0 {
-            return if got == 0 {
-                Ok(None)
-            } else {
-                Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()))
-            };
+    let first = sock.recv(&mut header).await?;
+    if first == 0 {
+        return Ok(None);
+    }
+    let rest = async {
+        let mut got = first;
+        while got < header.len() {
+            let n = sock.recv(&mut header[got..]).await?;
+            if n == 0 {
+                return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()));
+            }
+            got += n;
         }
-        got += n;
-    }
-    let has_handle = header[0] & HANDLE_KIND_FLAG != 0;
-    let kind = header[0] & !HANDLE_KIND_FLAG;
-    let mut len = u32::from_be_bytes(header[1..].try_into().expect("4 bytes"));
-    let mut fd = None;
-    if has_handle {
-        if (len as usize) < HANDLE_VALUE_BYTES {
-            return Err(FrameError::Malformed);
+        let has_handle = header[0] & HANDLE_KIND_FLAG != 0;
+        let kind = header[0] & !HANDLE_KIND_FLAG;
+        let mut len = u32::from_be_bytes(header[1..].try_into().expect("4 bytes"));
+        let mut fd = None;
+        if has_handle {
+            if (len as usize) < HANDLE_VALUE_BYTES {
+                return Err(FrameError::Malformed);
+            }
+            let mut v = [0u8; HANDLE_VALUE_BYTES];
+            sock.recv_exact(&mut v).await?;
+            len -= HANDLE_VALUE_BYTES as u32;
+            fd = Some(u64::from_be_bytes(v));
         }
-        let mut v = [0u8; HANDLE_VALUE_BYTES];
-        sock.recv_exact(&mut v).await?;
-        len -= HANDLE_VALUE_BYTES as u32;
-        fd = Some(u64::from_be_bytes(v));
+        if len > max {
+            return Err(FrameError::TooLarge { len, max });
+        }
+        let mut payload = vec![0u8; len as usize];
+        sock.recv_exact(&mut payload).await?;
+        Ok(FdFrame { kind, payload, fd })
+    };
+    match tokio::time::timeout(FRAME_TIMEOUT, rest).await {
+        Ok(frame) => frame.map(Some),
+        Err(_) => Err(crate::frame_fds::Refused::Unfinished.into()),
     }
-    if len > max {
-        return Err(FrameError::TooLarge { len, max });
-    }
-    let mut payload = vec![0u8; len as usize];
-    sock.recv_exact(&mut payload).await?;
-    Ok(Some(FdFrame { kind, payload, fd }))
 }
 
 /// The broker process, as the miner holds it: a handle with `PROCESS_DUP_HANDLE` access (the one
@@ -623,79 +624,6 @@ pub fn is_section(h: RawHandle) -> io::Result<bool> {
     Ok(String::from_utf16_lossy(name) == "Section")
 }
 
-/// Winsock initialized for this process (std does it lazily; a socket made from protocol info
-/// needs it first).
-pub fn wsa_startup() -> io::Result<()> {
-    static DONE: OnceLock<i32> = OnceLock::new();
-    let r = *DONE.get_or_init(|| {
-        // SAFETY: an out-parameter of the right type; WSACleanup is never called.
-        let mut data: WSADATA = unsafe { std::mem::zeroed() };
-        unsafe { WSAStartup(0x202, &mut data) }
-    });
-    if r != 0 {
-        return Err(io::Error::from_raw_os_error(r));
-    }
-    Ok(())
-}
-
-/// The protocol info of a duplicate of `sock` for process `pid` (`WSADuplicateSocketW`): the
-/// bytes the broker makes its socket from. The caller's socket stays open.
-pub fn share_socket(sock: &impl AsRawSocket, pid: u32) -> io::Result<[u8; PROTOCOL_INFO_LEN]> {
-    wsa_startup()?;
-    // SAFETY: an out-parameter of the right type.
-    let mut info: WSAPROTOCOL_INFOW = unsafe { std::mem::zeroed() };
-    // SAFETY: plain FFI on a socket the caller holds.
-    if unsafe { WSADuplicateSocketW(sock.as_raw_socket() as SOCKET, pid, &mut info) } != 0 {
-        // SAFETY: plain FFI.
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-    }
-    let mut out = [0u8; PROTOCOL_INFO_LEN];
-    // SAFETY: WSAPROTOCOL_INFOW is plain data of exactly PROTOCOL_INFO_LEN bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            (&info as *const WSAPROTOCOL_INFOW).cast::<u8>(),
-            out.as_mut_ptr(),
-            PROTOCOL_INFO_LEN,
-        )
-    };
-    Ok(out)
-}
-
-/// The broker's side: a TCP stream socket from the connector's protocol info. Anything but an
-/// IPv4 or IPv6 TCP stream socket is refused before a socket is made.
-pub fn socket_from_protocol_info(
-    bytes: &[u8; PROTOCOL_INFO_LEN],
-) -> io::Result<std::net::TcpStream> {
-    wsa_startup()?;
-    // SAFETY: WSAPROTOCOL_INFOW is plain data (integers and arrays) of exactly these bytes; any
-    // bit pattern is a valid value.
-    let info: WSAPROTOCOL_INFOW = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
-    let family_ok = info.iAddressFamily == AF_INET as i32 || info.iAddressFamily == AF_INET6 as i32;
-    if !family_ok || info.iSocketType != SOCK_STREAM || info.iProtocol != IPPROTO_TCP {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the handed socket is not a TCP stream socket",
-        ));
-    }
-    // SAFETY: plain FFI; the protocol info is the connector's, for this process.
-    let s = unsafe {
-        WSASocketW(
-            FROM_PROTOCOL_INFO,
-            FROM_PROTOCOL_INFO,
-            FROM_PROTOCOL_INFO,
-            &info,
-            0,
-            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
-        )
-    };
-    if s == INVALID_SOCKET {
-        // SAFETY: plain FFI.
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-    }
-    // SAFETY: a new socket owned here.
-    Ok(unsafe { std::net::TcpStream::from_raw_socket(s as u64) })
-}
-
 /// Whether this process runs in an AppContainer (`GetTokenInformation(TokenIsAppContainer)` on
 /// its own token); `false` if that cannot be read.
 pub fn in_app_container() -> bool {
@@ -726,7 +654,7 @@ pub fn in_app_container() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::windows::io::{AsHandle, IntoRawHandle};
 
     use zkminer_witness::ipc::KIND_CONTROL;
@@ -766,6 +694,45 @@ mod tests {
             Err(FrameError::Malformed)
         ));
         assert!(frame_bytes(HANDLE_KIND_FLAG | 1, b"", None).is_err());
+    }
+
+    /// The wait for a frame's first byte is as long as the channel idles; from that byte the frame
+    /// has `FRAME_TIMEOUT` to be whole, as on Linux. One stalled in its header, its handle value or
+    /// its payload is given up then; one whose bytes come slowly but in time is read whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_begun_must_be_whole_within_its_time() {
+        let (_a, b) = pipes();
+        let idle = tokio::time::timeout(FRAME_TIMEOUT * 20, recv_with_fd_async(&b, 16)).await;
+        assert!(idle.is_err(), "an idle channel is waited on: {idle:?}");
+        for begun in [
+            &[KIND_CONTROL, 0][..],
+            &[KIND_CONTROL | HANDLE_KIND_FLAG, 0, 0, 0, 12, 1, 2][..],
+            &[KIND_CONTROL, 0, 0, 0, 8, 1, 2, 3][..],
+        ] {
+            let (a, b) = pipes();
+            a.send_all(begun).await.unwrap();
+            let started = tokio::time::Instant::now();
+            let read = tokio::time::timeout(FRAME_TIMEOUT * 2, recv_with_fd_async(&b, 16)).await;
+            let Ok(Err(FrameError::Io(e))) = read else {
+                panic!("{begun:?}: {read:?}")
+            };
+            assert_eq!(
+                crate::frame_fds::refusal(&e),
+                Some(crate::frame_fds::Refused::Unfinished),
+                "{begun:?}"
+            );
+            assert!(started.elapsed() >= FRAME_TIMEOUT, "{begun:?}");
+        }
+        let (a, b) = pipes();
+        let writer = tokio::spawn(async move {
+            a.send_all(&[KIND_CONTROL, 0, 0, 0, 3]).await.unwrap();
+            tokio::time::sleep(FRAME_TIMEOUT - std::time::Duration::from_secs(5)).await;
+            a.send_all(b"abc").await.unwrap();
+            a
+        });
+        let f = recv_with_fd_async(&b, 16).await.unwrap().unwrap();
+        assert_eq!(f.payload, b"abc");
+        drop(writer.await.unwrap());
     }
 
     #[tokio::test]
@@ -917,27 +884,5 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(n, 0);
-    }
-
-    #[test]
-    fn a_socket_round_trips_through_protocol_info() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let conn = std::net::TcpStream::connect(addr).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        // SAFETY: plain FFI.
-        let info = share_socket(&conn, unsafe { GetCurrentProcessId() }).unwrap();
-        drop(conn);
-        let mut s = socket_from_protocol_info(&info).unwrap();
-        assert_eq!(s.peer_addr().unwrap(), addr);
-        s.write_all(b"ping").unwrap();
-        let mut b = [0u8; 4];
-        server.read_exact(&mut b).unwrap();
-        assert_eq!(&b, b"ping");
-        // Protocol info of a UDP socket is refused before any socket is made.
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let info = share_socket(&udp, unsafe { GetCurrentProcessId() }).unwrap();
-        assert!(socket_from_protocol_info(&info).is_err());
-        assert!(socket_from_protocol_info(&[0u8; PROTOCOL_INFO_LEN]).is_err());
     }
 }

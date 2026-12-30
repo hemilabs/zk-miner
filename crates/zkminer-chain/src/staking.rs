@@ -130,10 +130,24 @@ impl ChainClient {
             .max_fee_per_gas(max_fee);
         let send_result = {
             let _guard = self.tx_lock.lock().await;
-            tx.send().await
+            self.sign_and_send(tx.into_transaction_request()).await
         };
+        // An answer that may have come after the node took the approve (a timeout, a reset, "already
+        // known") counts as sent: recycling its nonce would have the next reservation draw it and
+        // replace our own live approve.
+        let send_result = send_result.and_then(|s| {
+            let s = s.unless_refused()?;
+            if let Err(e) = &s.answer {
+                tracing::warn!(
+                    "the approve send did not answer cleanly ({e}); it may have reached the node, \
+                     so it is treated as sent (tx {:?})",
+                    s.hash
+                );
+            }
+            Ok(s)
+        });
         let pending = match send_result {
-            Ok(p) => {
+            Ok(s) => {
                 // Retire any stale abort record: the node ACCEPTED this send, so the nonce
                 // is legitimately in use. These paths share the job allocator but cannot
                 // record an abort, so without this a nonce
@@ -143,7 +157,8 @@ impl ChainClient {
                 // The fee pair is ours now (explicit), so record it: a later same-nonce
                 // replacement (incl. the watchdog's heal) must lift over it.
                 self.note_broadcast_fee(nonce, tip, max_fee, max_fee);
-                p
+                self.note_signed_send(nonce, &s);
+                s.hash
             }
             Err(e) => {
                 self.abort_nonce(nonce);
@@ -166,7 +181,7 @@ impl ChainClient {
                 return Err(e).context("Failed to send approve tx");
             }
         };
-        let tx_hash = *pending.tx_hash();
+        let tx_hash = pending;
         tracing::info!("approve tx sent: {:?}, waiting for receipt...", tx_hash);
         // Poll for the receipt (no heartbeat watcher). None (no receipt within budget,
         // incl. transient RPC/429) → resync + bail, WITHOUT recycling the nonce. The node
@@ -226,14 +241,14 @@ impl ChainClient {
         Ok(receipt.block_number)
     }
 
-    /// Stake HEMI tokens for a prover. The stake transaction's hash once it is confirmed.
-    pub async fn stake(&self, amount: u128) -> Result<alloy::primitives::TxHash> {
-        self.stake_after(amount, None).await
-    }
-
-    /// [`Self::stake`], with its gas estimate pinned to `approved_at` (the block an approve made
-    /// just before was mined in) when given: a load-balanced RPC's replica that has not reached
-    /// that block would refuse the stake for an allowance it does not see yet.
+    /// Stake HEMI tokens for a prover. The stake transaction's hash once it is confirmed. Its gas
+    /// estimate is pinned to `approved_at` (the block an approve made just before was mined in) when
+    /// given: a load-balanced RPC's replica that has not reached that block would refuse the stake
+    /// for an allowance it does not see yet.
+    ///
+    /// Private: only [`Self::approve_and_stake`] sends a stake, after its pre-flights (among them
+    /// that no transaction an earlier run sent is still unmined, `foreign_pending`). A public stake
+    /// beside it skipped them.
     async fn stake_after(
         &self,
         amount: u128,
@@ -303,34 +318,31 @@ impl ChainClient {
                     Ok(envelope) => {
                         // The hash is the signed envelope's: known whatever the send answers.
                         let tx_hash = *envelope.tx_hash();
-                        match self
-                            .provider
-                            .send_raw_transaction(&envelope.encoded_2718())
-                            .await
-                        {
-                            Ok(_) => Ok(tx_hash),
+                        let raw = alloy::primitives::Bytes::from(envelope.encoded_2718());
+                        match self.provider.send_raw_transaction(&raw).await {
+                            Ok(_) => Ok((tx_hash, raw)),
                             Err(e) if send_error_is_refusal(&e) => Err(Err(anyhow::Error::new(e)
                                 .context(format!(
                                     "Failed to send stake tx: the node refused it (tx \
                                      {tx_hash:?}, not sent)"
                                 )))),
-                            Err(e) => Err(Ok((tx_hash, e))),
+                            Err(e) => Err(Ok((tx_hash, raw, e))),
                         }
                     }
                 },
             }
         };
-        let tx_hash = match sent {
-            Ok(tx_hash) => tx_hash,
+        let (tx_hash, raw) = match sent {
+            Ok(sent) => sent,
             // The signed stake may have reached the node (a timeout or a reset after it took the
             // raw transaction, an answer that it already holds it): treat it as sent. Aborting
             // the nonce or reporting nothing staked could revoke or re-stake over a live stake.
-            Err(Ok((tx_hash, e))) => {
+            Err(Ok((tx_hash, raw, e))) => {
                 tracing::warn!(
                     "the stake send did not answer cleanly ({e}); it may have reached the node, \
                      so it is treated as sent (tx {tx_hash:?})"
                 );
-                tx_hash
+                (tx_hash, raw)
             }
             Err(Err(e)) => {
                 self.abort_nonce(nonce);
@@ -346,6 +358,9 @@ impl ChainClient {
         // The fee pair is ours now (explicit), so record it: a later same-nonce replacement
         // (incl. the watchdog's heal) must lift over it.
         self.note_broadcast_fee(nonce, tip, max_fee, max_fee);
+        // Its signed bytes: what the gap watchdog sends again, never replaces, should a replica's
+        // pending count not show the stake.
+        self.note_signed_raw(nonce, tx_hash, raw);
         tracing::info!("stake tx sent: {:?}, waiting for receipt...", tx_hash);
         // Poll for the receipt (no heartbeat watcher); None → resync + bail, and
         // deliberately NO abort — see the timeout branch below.
@@ -537,6 +552,31 @@ impl ChainClient {
             self.fulfill_gas_limit,
             held_locks,
         )?;
+
+        // Pre-flight: no transaction of this account that this process did not send is still
+        // unmined. One may be a stake whose receipt wait a restart (or a closed console) cut off:
+        // staking shut while a stake is pending lives in the miner's memory only, and a stake sent
+        // now would take the next nonce and land beside it, the same HEMI staked twice. Shut until
+        // it is mined or dropped; a fresh look each time.
+        if let Some((from, to)) = self
+            .foreign_pending()
+            .await
+            .context("Failed to check for transactions still pending before staking")?
+        {
+            anyhow::bail!(
+                "{} transaction(s) of {} sent before this run (nonce {from}{}) are not mined yet: \
+                 one may be a stake whose receipt was not seen, which may still land. Nothing was \
+                 sent: check `zkminer status` (the staked total) and stake again once they are \
+                 mined or dropped",
+                to - from,
+                self.address,
+                if to - from > 1 {
+                    format!(" to {}", to - 1)
+                } else {
+                    String::new()
+                }
+            );
+        }
 
         let current_allowance = self
             .get_hemi_allowance(self.address, self.hemi_prove_staking)
@@ -753,7 +793,7 @@ pub const FALLBACK_STAKE_GAS: u64 = 200_000;
 /// (a timeout, a reset connection, an HTTP error, an answer that the node already holds it or
 /// that the nonce is used, which our own earlier copy may have done) may have come after the
 /// node took it.
-fn send_error_is_refusal(e: &alloy::transports::TransportError) -> bool {
+pub(crate) fn send_error_is_refusal(e: &alloy::transports::TransportError) -> bool {
     let Some(resp) = e.as_error_resp() else {
         return false;
     };
@@ -780,7 +820,7 @@ fn send_error_is_refusal(e: &alloy::transports::TransportError) -> bool {
     .any(|r| m.contains(r))
 }
 
-/// What [`ChainClient::approve_hemi_token`] and [`ChainClient::stake`] say of a mined revert whose
+/// What [`ChainClient::approve_hemi_token`] and the stake say of a mined revert whose
 /// call succeeds when it is run again.
 const MINED_REVERT_GONE: &str = "the same call succeeds now, so what refused it has changed \
      since (another transaction of this account, or the contract's state): check `zkminer status` \

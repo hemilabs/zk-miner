@@ -336,7 +336,13 @@ reads it still needs (recovery, the chain) use reserved lanes that bypass per-ca
   - a fulfil larger than the standard size (about 600 estimated bytes) is sent only as the sender's
     highest pending nonce; if it stays unmined while the head advances, or the safe-head lag passes
     600 s, it is replaced at its nonce by a minimal self-transfer so later nonces proceed, and re-sent
-    when the throttle clears;
+    when the throttle clears (inline jobs' fulfils are sent the same way: `fulfillJobHashed`, under
+    this rule, except that for them the safe-head lag alone neither replaces a fulfil that
+    §13.5's reading shows the throttle would take, nor holds back its re-send). The estimate and
+    the reading a send waits for take at most 5 s together (`da::FULFIL_DA_WAIT`); what is not
+    read by then is unknown, which never holds a first send, and the rest of the window is read
+    in the background. A reading cut off that way is no evidence for the stuck detector either
+    (no verdict that attempt, twice in a row at most);
   - a batcher-stall fill eventually strands *any* fulfil, inline ones included; the guardian's router
     pause at a 2.75 MB backlog is what protects locks then.
 - **Ordinary blockspace.** Anyone can buy blockspace past a deadline; priced by the tip ladder and
@@ -927,7 +933,7 @@ struct BuilderContextV1 {        // the input, as abi.encode(ctx) with its 0x20 
 | Process | Holds | Network | Talks to |
 |---|---|---|---|
 | **Miner** (today's) | signing keys, the chain client, the lock journal | `chain.rpc_url` | spawns everything below; persists `W` from the builder's pipe into the retention store; writes bundles and verdicts |
-| **Broker** (one per host) | provider keys (by file or fd, never env or argv); the endpoint file | none of its own: every TCP connection is made by the miner's connector and handed over connected (`SCM_RIGHTS`, §14.2) | builders over per-job sockets; the miner (control fd, connector fd); endpoints and the artifact endpoint (`hemi-code` reads) only over sockets the connector made |
+| **Broker** (one per host) | provider keys (by file or fd, never env or argv); the endpoint file | none of its own: every TCP connection is made by the miner's connector and handed over connected (`SCM_RIGHTS`, §14.2; on Windows the miner keeps it and relays it over a pipe, §10.5) | builders over per-job sockets; the miner (control fd, connector fd); endpoints and the artifact endpoint (`hemi-code` reads) only over sockets the connector made |
 | **Builder runner** (one per job) | nothing | none (an empty network namespace) | its socket to the broker; a write-only pipe for `W` to the miner |
 | **Execute worker** (one per job) | the seed for this (image, input), by the public rule | none | reads `W` from the retention store through a read-only fd; returns journals, cycles, exit codes, segment bytes |
 | **Measure and prove workers** (today's, GPU) and `sp1-gpu-server` | nothing secret (a witness job's seed is the public rule's, derived from the input it reads) | none: confined before their first guest (§10.3) | the miner over their command pipes; a proving SP1 worker also its own server over one Unix connection; read `W` from the retention store |
@@ -954,7 +960,8 @@ Each property has a mechanism; none is assumed.
   overwrite secret environment bytes in place before `remove_var` (`/proc/<pid>/environ` serves the
   initial block).
 - Filesystem (path) Unix sockets are filesystem objects any network namespace can reach; host
-  sockets such as the SP1 server's `/tmp/...sock` are protected by the private `/tmp`, the mount
+  sockets such as the SP1 server's (in its worker's private temporary directory, by default below
+  `/tmp`) are protected by the private `/tmp`, the mount
   namespace and Landlock, not by the network namespace. The measure and prove workers cannot make or
   reach a socket of any kind once confined (§10.3).
 - A socket the connector hands over is connected by the miner, and no sandbox can point it anywhere
@@ -1116,6 +1123,10 @@ Each property has a mechanism; none is assumed.
   address (public mode) and a malformed request; `/proc/self/status` shows `Seccomp: 2` and `NoNewPrivs: 1`; the cgroup limits
   apply. Each run is bounded (120 s; one that does not finish fails) and serving starts in the
   background. Any failure disables witness serving (`PAGE: WITNESS-DISABLED`); inline jobs are unaffected.
+  The broker also asks each endpoint for its chain id, up to three times within 60 s: a wrong
+  chain id fails like any other check; when the only failure is an endpoint that did not answer,
+  serving is off too, but the self-tests run again after 5 minutes (doubling up to the hourly
+  round) instead of an hour later.
   Never run with a weaker sandbox.
 - **`[witness] enabled` defaults to false.** Enabling it requires a passing self-test, a persistent
   quota'd retention store (§15.1), at least one provisioned capability, and an unexpired
@@ -1141,10 +1152,10 @@ resumed.
 
 | Linux (§10.2, §10.3) | Windows |
 |---|---|
-| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight (2 for the runner and execute worker, on the job object's 1–9 scale where 5 is a normal process's), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing |
+| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight for every process (2 for the runner, the execute worker and the broker, on the job object's 1–9 scale where 5 is a normal process's: the job keeps to it however many threads it runs, at whatever priority), its priority class fixed (the one a child of the miner gets anyway, so it cannot raise itself to high), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing. The job object counts **private** commit only, so the miner also measures each process itself every 20 ms (its private commit, the pagefile-backed sections it holds or has mapped, and the kernel pool charged to it, `PROCESS_MEMORY_COUNTERS_EX2`) and ends its job once their sum is past the cap, or once it runs more threads or holds more handles than its role may (threads: 16 for the runner, 24 for the execute worker, 64 for the broker, where `pids.max` is 4, 8 and 32 and an honest one ran at most 7, 7 and 11; handles: 1024, 1024 and 4096, where an honest one held at most 82, 86 and 126), reported as the cap's own hit (see "The memory cap" below) |
 | `cgroup.kill`; `PR_SET_PDEATHSIG`, the reaper | `TerminateJobObject`; the job is kill-on-close, so the process dies with the miner's handle however the miner ends |
-| User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer **of its own for every process** (a profile `zkminer.<role>.<miner pid>.<n>.<random>`, made for it and deleted with it; a miner that ended without deleting them has them deleted at its next start), holding one capability, its role's (`zkminer.witness.runner`, `.worker`, `.broker`, derived from the name) and no other; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID, its role's capability or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal, nor any other job's process. The miner grants each role's capability read and execute on its own program file only; the broker's also reads its config and key files and reads and writes its `spool_dir` |
-| Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made and handed over with `WSADuplicateSocketW` |
+| User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer **of its own for every process** (a profile `zkminer.<role>.<miner pid>.<n>.<random>`, made for it and deleted with it; a miner that ended without deleting them has them deleted at its next start), holding one capability, its role's (`zkminer.witness.runner`, `.worker`, `.broker`, derived from the name) and no other; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID, its role's capability or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal, nor any other job's process. The miner grants each role's capability read and execute on its own program file only; the broker's also reads its config and key files and reads and writes its own directory inside `spool_dir` (`<spool_dir>\zkminer-witness-broker`, which the miner makes anew at each broker start with an ACL of its account alone; nothing else in `spool_dir`). What an earlier broker left in that directory (spool files of one that ran when the PC stopped without shutting down, or anything a compromised broker put there) is moved aside whole first, beside it (`zkminer-witness-broker.left-<unix time>`), and paged (`PAGE: WITNESS-BROKER-LEFTOVERS`, with both paths), so it never keeps the next broker from starting |
+| Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made, and it is handed **no socket**: the AppContainer's block covers the sockets the broker creates, and a socket the miner made could be disconnected and connected again to any address by whoever holds it (`DisconnectEx(TF_REUSE_SOCKET)`, then `ConnectEx`; measured). So the connector keeps every connection and relays its bytes over a pipe pair of its own, made like the other channels below, giving the broker only the pipe's client end (duplicated into its process). TLS stays in the broker; the miner copies ciphertext and sets the socket's options. The endpoint's bytes reach the broker in chunks of at most 8 KiB, each after its length, and the endpoint's end as an empty chunk (a pipe has no half-close); a pipe that ends without one is a connection that broke or was cut. Each side's end reaches the other after everything it sent (an endpoint that ends only its sending side still gets what the broker sends until the broker ends), and a relayed connection ends when the broker ends it or it breaks; a broker may have at most 2 × `max_concurrency` + 8 connections to an endpoint relayed at once and 1024 in all (further requests are answered `RateLimited`; a `max_concurrency` above 508 meets the total first), one whose endpoint has ended is cut when the broker has not ended it within the connector's answer bound, all of a broker's relays copy at most 64 MiB a second together, and every one ends with the broker's session |
 | `close_range`, cleared environment | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: only the listed handles are inherited; the environment is `SystemRoot` and `LOCALAPPDATA` (the miner's, which AppContainer creation requires; the process cannot write there) |
 | seccomp's system-call filter, `NO_NEW_PRIVS` | Process mitigations: no child processes (child-process policy and the one-process job), win32k system calls disabled, extension points (AppInit DLLs, hooks, IMEs) disabled, non-system fonts refused, no image loads from a remote share or with a Low label, strict handle checks, heap termination on corruption, high-entropy bottom-up ASLR, DEP, SEHOP. Dynamic code is allowed (wasmtime compiles the builder at run time, as on Linux) |
 | `AF_UNIX` socketpairs; `SCM_RIGHTS` | Connected pairs of duplex byte-mode named pipes (first instance only, remote clients rejected, one instance, nobody opens them by name), overlapped so each read and write keeps its timeout; a handle crosses as a value after `DuplicateHandle`. The runner gets its six channels as inherited handles named by `--handles` |
@@ -1152,18 +1163,27 @@ resumed.
 | Retention store: `openat` relative walks, `O_NOFOLLOW`, ext4/xfs/btrfs/zfs/f2fs | `NtCreateFile` relative to the parent's handle, one component at a time, opening every reparse point as itself and refusing it (symlinks, junctions, mount points); NTFS or ReFS on a local volume (a remote or DFS volume is refused whatever name it reports; `allow_any_filesystem` lifts the check, as on Linux); `require_dedicated_mount` means the root of a volume |
 
 Each sandboxed process and its thread get their own descriptor before they run: SYSTEM all, the
-miner's user only to see, wait for, end and duplicate a handle into them (`WSADuplicateSocketW`
-needs that to hand the broker its sockets), and a Medium label refusing read, write and execute up,
-so no Low-integrity process of the user (a GPU worker running a hostile guest) can open one, as the
-prover's own Low workers are locked down. Every thread a sandboxed process starts locks itself the
-same way first thing (`zkminer_prover_protocol::threads`, as the prover's workers do), so neither a
+miner's user only to see, wait for and end them (not to duplicate a handle into them: whoever
+may do that can duplicate a process's own handle to itself out of it, with every right; the
+miner hands the broker its pipe ends with the handle it created the broker with), and a Medium label
+refusing read, write and execute up, so no Low-integrity process of the user (a GPU worker running
+a hostile guest) can open one, as the prover's own Low workers are locked down. Every thread a
+sandboxed process starts locks itself the same way first thing (`zkminer_prover_protocol::threads`,
+as the prover's workers do), so neither a
 Low process nor another job's sandboxed process (of the same role or not) can open one; the self-test checks
 it. The named pipes take only SYSTEM and the miner's user, at Medium (the default lets every process
 connect first and fail the pair), and the module and context files live in a directory labelled
 no-read-up. The folder Windows gives each AppContainer (`%LOCALAPPDATA%\Packages\<profile>\AC`,
 writable to it) is its process's alone and is deleted with it, so nothing one job's process leaves
 there reaches another's; the miner leaves it read-only to the process before it starts, so code that
-broke out of its executor cannot fill the disk from it either (the self-test checks it).
+broke out of its executor cannot fill the disk from it either (the self-test checks it). So it does
+with the registry storage Windows gives each AppContainer beside the folder
+(`HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Storage\<profile>`,
+which `GetAppContainerRegistryLocation` opens for it, in the user's `UsrClass.dat`) and every key
+below it (Windows makes one, `Children`, with full control of its own): values written there
+would grow that hive on the system drive (and a full one fails every later profile's
+creation), and volatile keys hold kernel memory that no counter of the process shows. The self-test
+checks that the process cannot open it for writing.
 The retention store's `.lock` is labelled no-read-up too, so no Low process can hold it while the
 miner does not. The loader also searches System32 first for every image (a known system DLL is never
 taken from beside a sandboxed binary); a DLL found only beside it is refused before the spawn, by
@@ -1197,8 +1217,42 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   sandboxed processes are then open to them until the lock-down).
 - **No crash dumps of sandboxed processes** by Windows Error Reporting or a process viewer: the
   descriptor gives the user no right to read their memory.
-- **Any Medium process of the user can end a sandboxed process or duplicate a handle into it**
-  (the rights the miner needs, which the descriptor cannot give the miner alone).
+- **The memory cap is enforced in two ways, and one of them after the fact.** `memory.max` charges
+  a cgroup for every page its processes use, shared memory included. A job object's cap refuses
+  private commit (heaps, stacks, copy-on-write pages) and counts nothing else: a process can
+  create pagefile-backed sections (`CreateFileMappingW` on no file) of any size, and Windows has
+  no job limit that refuses them (measured: 2 GiB mapped and written under a 128 MiB cap). So the
+  miner watches each sandboxed process from before its first instruction: every 20 ms (a timed
+  wait, so up to about 16 ms more) it reads the process's private and shared commit and, once
+  their sum is past the cap, ends the job. The builder runner and the execute worker are then
+  judged as on a memory-limit hit (`BuilderMemoryExhausted`, the execute's out-of-memory), the
+  broker as one that exited (replaced, with the usual wait), and the log says what was held. An
+  honest process's sections count too, as its shared memory does on Linux: the broker's artifact
+  cache (up to `[cache] artifact_max_bytes`, 256 MiB, within `[broker] memory_bytes`) and the SP1
+  execute's trace chunks (about 2.2 GiB each, committed whole when they are made; the 7 GiB that
+  `[witness] sp1_execute_memory_bytes` sets aside beside the guest is for them). What the watch does not
+  bound is the moment in between: one call commits a section of any size without touching a
+  page, so a process that broke out of its executor can take what commit the host has left until
+  the next look and its own ending (measured: gone, and the commit released, about 130 ms after
+  the kill of a process with 1 GiB written; pages are written at about 4 GiB/s a thread, so little
+  of it becomes resident). Other processes' allocations can fail for that moment on a host
+  whose page file cannot grow. The watch counts sections the process holds a handle to or has
+  mapped, each whole, and the kernel pool charged to the process (paged and nonpaged: what its
+  objects hold where Windows charges it to their maker, such as data written into its pipes and
+  not read, packets queued on its completion ports, I/O it has pending; measured: 64 MiB of unread
+  pipe data and 114 MiB of packets on one port went to it under a 64 MiB cap that refused none of
+  it). Kernel memory charged to no quota is bounded by count instead: a process that runs more
+  threads than its role may (each holds a kernel stack nothing counts; under a 64 MiB cap alone
+  about 1,900 fit) or holds more handles (an object's name, up to 64 KiB, and a job object, about
+  4 KiB, are charged to no quota: measured) is ended the same way. The threads are counted at
+  every look among those the miner can open, and every second in the system's process list, which
+  also holds the ones a process made closed to the miner. What stays outside every count:
+  file-backed views (no commit), page tables, and within the bounds the part of what each handle
+  and thread holds that is charged to no quota, for as long as the process runs: at most 64 MiB of
+  object names for the runner's or the execute worker's 1024 handles and 256 MiB for the broker's
+  4096, and a few MiB of kernel stacks.
+- **Any Medium process of the user can end a sandboxed process** (the descriptor cannot give that
+  right to the miner alone); it can neither read one's memory nor duplicate a handle into one.
 - **The GPU workers' segment directories** are writable by every Low worker (they share the
   user's identity and integrity, and GPU drivers rule out an AppContainer for them): one worker
   could rewrite another's segments. A proof made from them fails its worker's own check of the
@@ -1214,16 +1268,29 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
 - **No kernel egress floor** for the miner's own connections, as in rootless mode: the connector's
   in-app floor is the only one. `[witness] sandbox_mode` and §10.3's system install do not apply;
   there is no cgroup to delegate.
+- **The miner copies every byte of the broker's connections** (the relay above): one copy each
+  way on its runtime, asynchronous, about 8 KiB at a time, at most 64 MiB a second for all of a
+  broker's relays together (a byte budget, 16 MiB of it at once). A compromised broker can make it
+  copy that much, within the relay bounds above.
 - The broker's self-test reports the AppContainer in place of Landlock and a refused `connect`; it
-  has no socket-option check: a handed socket is connected already and cannot be connected
-  elsewhere, but the broker can still set options on it (`IP_OPTIONS` among them), which the Linux
-  filter refuses. The non-local-filesystem watch of §10.3 has no counterpart beyond the store's own
-  volume check and the no-remote-image mitigation.
+  has no socket-option check, as there is no socket in the broker to set an option on or to
+  connect elsewhere (its connections are relayed, above). The non-local-filesystem watch of §10.3
+  has no counterpart beyond the store's own volume check and the no-remote-image mitigation.
 
 **Requirements:**
 
-- Windows 10 or 11, x64. The retention store on NTFS or ReFS on a local volume
-  (`zkminer witness init-store`).
+- Windows 10 22H2 or Windows 11 22H2, with the September 2023 cumulative update or later, x64: the
+  first to report a process's shared commit, which the memory cap's watch reads. On an older
+  Windows no capped process is started (the sandbox self-test fails, naming it). The retention store on NTFS or ReFS on a local volume
+  (`zkminer witness init-store`). Its files inherit the root's ACL, so the root and `[retention]
+  segment_dir` must be the miner's account's alone (with SYSTEM and Administrators): the miner
+  makes them so when it creates them, and a volume's root (`require_dedicated_mount`), whose
+  default ACL gives Authenticated Users Modify on everything below it, needs `icacls <root>
+  /inheritance:r /grant:r <account>:(OI)(CI)F SYSTEM:(OI)(CI)F Administrators:(OI)(CI)F`. At
+  every open and in `zkminer doctor` the miner reads both ACLs: while another principal can write
+  either, no new witness job is taken (`PAGE: WITNESS-DISABLED`; held locks are still proven
+  from the store, which still opens); one that can only read them is paged
+  (`PAGE: RETENTION-EXPOSED`).
 - The four sandboxed binaries beside `zkminer.exe` — `zkminer-witness-builder`,
   `zkminer-witness-broker`, `zkminer-witness-winsandbox-probe` and `zkminer-prove-risc0-cpu` —
   **built with `-C target-feature=+crt-static`**. An AppContainer may read only system DLLs and the
@@ -1233,13 +1300,34 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
 - **The self-test passes:** `zkminer-witness-winsandbox-probe` runs in each role's sandbox (memory
   cap 256 MiB) and reports from inside: an AppContainer token, Low integrity, no internet, no
   loopback (and nothing reached the test's loopback listener), no read of a user file, no write to a
-  user directory, no child process, a 512 MiB commit refused and the memory limit reported, a clean
+  user directory, no read of the miner's own secret files where they are (its configuration file,
+  its key file and `.env`; outside the broker's role also the broker's configuration and key
+  files): each must be refused for want of access, and one a sandbox can read (a file under
+  `C:\Program Files` inherits read for every AppContainer, whatever its label) fails the test,
+  naming the file and how to close it, no child process, a 512 MiB commit refused and the memory
+  limit reported, a clean
   exit, a thread started after its lock-down that names no user or package SID, its default DACL
-  narrowed, an AppContainer of its own holding its role's capability, and no write to that
-  AppContainer's folder: 15 checks in 3 roles, 45 in all. Then the broker's self-test, as on Linux. It runs at
+  narrowed, an AppContainer of its own holding its role's capability, no write to that
+  AppContainer's folder nor to its registry storage, a CPU weight on its job, and its priority
+  class held by its job (an attempt to raise it to high leaves it as it was); then it runs once
+  more under a 64 MiB cap, commits 128 MiB in sections, and must be ended by the miner's watch
+  with the memory limit reported; and a third time it starts 8 threads more than its role may
+  run, each closed to the miner, and must be ended for them (the system's process list counted
+  them): 20 checks in each of 3 roles, 60 in all, and one more for each secret file. Then the
+  broker's self-test, as on Linux. It runs at
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`
   runs the sandbox part (its "witness sandbox" line fails only when `[witness] enabled` is set).
+  A refusal passes only with the sandbox's own code: `WSAEACCES` (10013) for the internet (a
+  host that cannot reach the address, which times out or has no route, does not pass it), a
+  timeout or 10013 for loopback, `ERROR_ACCESS_DENIED` (5) for the user's file and directory,
+  `ERROR_CHILD_PROCESS_BLOCKED` (367, the child-process policy's; the job's process limit would
+  answer 1816) and `ERROR_COMMITMENT_LIMIT` (1455). The loopback listener is a port every local
+  process can reach (a Low-integrity worker, another account), so a connection to it counts
+  against the sandbox only when it comes from the probe's own socket, by the socket's owner in
+  the system's TCP table (the probe holds its sockets open until the miner has looked); one from
+  another process is noted ("… from another local process … were not counted") and the role's
+  probe runs again with a fresh listener, up to 3 times.
 - `zkminer artifact publish` takes `--password-file <path>` (the file's first line) where Linux has
   `--password-fd`; the file is left in place.
 
@@ -1353,7 +1441,9 @@ The broker treats every builder as compromised:
 
 The miner's connector, in turn, treats the broker as compromised: fixed-size strict frames, bounded
 requests in flight, paced attempts (at most `64 + 16·t` connections in any `t` seconds, and each
-endpoint's `max_concurrency`), and a cut-off on any protocol violation (§14.2).
+endpoint's `max_concurrency`), and a cut-off on any protocol violation (§14.2). On Windows it also
+bounds what the broker holds open (twice an endpoint's `max_concurrency` plus eight, and 1024
+connections in all, §10.5).
 
 ## 12. Worked example: a builder that queries an RPC
 
@@ -1513,7 +1603,12 @@ and the block at that number still has the recorded hash, and drops it if the ha
    the artifact is cached.
 4. Read the chunks in JSON-RPC batches of at most 256, each response capped at 24,576 code bytes: the
    `0x00` prefix and a body of 1–24,575 bytes; abort as soon as the running total exceeds `length`;
-   at the end require the total to equal `length`.
+   at the end require the total to equal `length`. A batch the endpoint refuses (an HTTP 4xx) is sent
+   again in halves; the size it then serves is where later reads start, for an hour (a refusal of
+   every size, as a refused key or quota answers, changes nothing). Each batch's whole answer is
+   capped at what `length` leaves for it, and at least 16 KiB, so an endpoint's error answer is read
+   as one; an answer over its cap is not judged: its chunks are read again one at a time, under the
+   cap any chunk's answer fits, and only what was parsed counts against the artifact.
 5. The broker computes `sha256` over the assembled bytes itself, requires it to equal the manifest's,
    and inserts the artifact into the cache under `(type, builderId)`; nothing a builder process
    reports is ever a cache key.
@@ -1526,7 +1621,9 @@ and the block at that number still has the recorded hash, and drops it if the ha
 - **Present but invalid** (structural failure, an empty or invalid chunk, bytes that do not hash to its
   own `sha256`): permanently bad, remembered by manifest address across jobs and callers — **only when
   read at a block at or below the safe head** (at the head, a reorg could replace the code at that
-  address, so the verdict is per job and pending until promoted as above).
+  address, so the verdict is per job and pending until promoted as above). Only answers that were
+  parsed count here: one longer than any code's answer, or naming a code longer than a contract's can
+  be, is the endpoint's failure.
 - **Valid but for another artifact** (`sha256 ≠ builderId`): bad for that `(manifest, builderId)` pair,
   so a decoy job naming someone else's good manifest cannot make it fail for others; remembered under
   the same safe-head rule.
@@ -1757,7 +1854,7 @@ rules, NAT64 prefixes, the DNS servers and the deny CIDRs, on a family whose pub
 known, confirmed by a per-destination kernel route query (with the destination port and, for IPv4,
 the source the kernel picks) — then, right before connecting, refuses an address that answers the
 near-hop probes or that they cannot show to be farther (no "time exceeded" from a router past the
-limit), connects from the probes' source address and interface (a new port), and returns the connected socket (`SCM_RIGHTS`). A malformed frame, a
+limit), connects from the probes' source address and interface (a new port), and returns the connected socket (`SCM_RIGHTS`; on Windows it keeps the socket and returns the end of a pipe it relays the connection over, §10.5). A malformed frame, a
 descriptor sent to the connector, more than 64 requests in flight (a request is in flight until its
 answer is handed to the socket, so unread answers count), a reused request id, more than 8 requests
 for missing endpoints within a minute (counted before the refusal is answered), an answer left
@@ -1769,14 +1866,17 @@ ends, every builder runner registered with the broker is killed with it, and one
 at once: the broker can pass a runner any descriptor over its job socket, and such a socket must not
 outlive it. The connector's socket has the kernel's minimum send buffer, so a broker that stops
 reading leaves at most 64 sockets with the miner and about six in its own receive queue before it is
-cut off. The broker cannot point a handed socket anywhere else (§10.2).
+cut off (on Windows the connector's pipe buffers five answers toward the broker, to the same end).
+The broker cannot point a handed socket anywhere else (§10.2). On Windows, where nothing
+like that filter exists, it is handed no socket at all: the miner relays each connection over a
+pipe (§10.5), and a pipe end cannot be connected anywhere.
 
 Role entries are held to the same rule: outside dev mode a role entry whose address or CIDR is not
 global, or overlaps the host's own addresses or connected prefixes, is refused when the configuration
 loads — by the miner, before it starts the broker, and by the broker. The broker checks every socket
 it is handed against its own copy of the floor as a second layer (by flattened prefixes: its sandbox
-denies netlink). Where the operator has root, an nftables floor around the miner's connections is a
-further layer.
+denies netlink; on Windows, the peer the connector reports for a relayed connection). Where the
+operator has root, an nftables floor around the miner's connections is a further layer.
 
 In cloud deployments, block the metadata service inside the instance with nftables as well, and set
 metadata options (IMDSv2 required, hop limit 1, or the endpoint disabled): security groups and NACLs
@@ -1835,9 +1935,11 @@ random ids, strict answer checks, fuzzed) aimed at `[dns] servers` (default: the
 query volume. **A name only ever resolves to a global address:** an endpoint configured by host name
 without explicit `cidrs` admits only answers that are global and outside the deny CIDRs, the
 connected prefixes and the host's own addresses (at startup and on every re-resolution, every
-`reresolve_secs`); a local or LAN node must be configured by IP literal or explicit `cidrs`, which
-then form its role entry. A stub at `127.0.0.53` still applies systemd-resolved's own `/etc/hosts`,
-LLMNR and mDNS handling; the global-only filter is what makes that harmless.
+`reresolve_secs`; a re-resolution that fails, also when one family's query fails and the other's
+names no address, keeps the addresses pinned before); a local or LAN node must be configured by IP
+literal or explicit `cidrs`, which then form its role entry. A stub at `127.0.0.53` still applies
+systemd-resolved's own `/etc/hosts`, LLMNR and mDNS handling; the global-only filter is what makes
+that harmless.
 
 Requester names — ProgramRegistry storage URIs, their redirects, and the fixed IPFS and Arweave
 gateway names — never reach the host's resolver, `/etc/hosts` or NSS: in public mode netguard
@@ -1889,8 +1991,10 @@ Witness serving stays disabled in code until the steps of its phase are in place
 ### 15.2 Availability, pins, revalidation, deletion
 
 - **Store states.** *Unavailable* (root absent, wrong mount or identity, any read error such as EIO,
-  EROFS or ENOENT): keep every lock, `PAGE: RETENTION-UNAVAILABLE`; the recovery room rule releases a
-  lock only as its window closes. *Missing* (an available store with no complete entry) or *corrupt*
+  EROFS or ENOENT, a tree the store did not make: deeper than its own or with more entries than its
+  quota allows, refused before it is walked): keep every lock, `PAGE: RETENTION-UNAVAILABLE`; the
+  recovery room rule releases a lock only as its window closes. *Missing* (an available store with
+  no complete entry) or *corrupt*
   (a re-read still fails verification): `PAGE: BUNDLE-MISSING` naming the lock, `D + G` and the path;
   wait until `D + G` minus the release margin; then, if every declared capability is Tier 1 and the
   builder is cached or mirrored, optionally **salvage** (rebuild `W`, execute, check the binding, and
@@ -1900,7 +2004,8 @@ Witness serving stays disabled in code until the steps of its phase are in place
   otherwise it is kept until the room rule decides. A *poisoned* store (a failed fsync) refuses every
   write but serves the version a readable pin names, or the last durable pin of a key whose re-pin
   failed, every byte re-verified; nothing is pinned,
-  unpinned, deleted or evicted until a restart reopens it.
+  unpinned, deleted or evicted until a restart reopens it. It still writes (best effort) and reads
+  the post-lock failure verdicts and tallies, so the restart does not lock a failed job again.
 - **Pins.** A pin is a record in the store, fsynced before the claim intent is journaled and before the
   lock transaction is signed. A pin records the job's reopen count, the chain time it was taken and,
   once confirmed, the lock block. It is removed only on a terminal read; a read showing a higher
@@ -1923,8 +2028,15 @@ Witness serving stays disabled in code until the steps of its phase are in place
   that pass found; the bundles of jobs that pass left undecided are spared until a later pass
   decides them. Pinned
   bundles are never evicted. Every other bundle is a cache: evicted lowest-value-first under pressure,
-  never counted against admitting new jobs. The per-caller byte cap applies only to bundles of Open
-  jobs this host may lock. Content is stored once per trust domain and refcounted.
+  never counted against admitting new jobs. A bundle that something else holds open (on Windows a
+  backup agent or a scanner keeps its directory from being renamed) is skipped and tried after every
+  other one later; a pass gives up after three such. The per-caller byte cap (`[retention]
+  per_caller_bytes`, at least `max_witness_bytes` + 1 MiB) applies only to bundles of Open jobs this
+  host may lock. The store enforces it once the runtime passes it to the store (not yet in this
+  tree: the share is unenforced until then): one caller's cached bundles hold at most that many
+  bytes, pinned ones (held locks) not counted. A new bundle that would pass it evicts the same caller's own cached bundles first (oldest first, before anything else is
+  evicted for it) and is refused (`RetentionFull`, retried later, not the caller's fault) when that
+  cannot make room. Content is stored once per trust domain and refcounted.
 - **Deletion** only when an authoritative read shows the job terminal (Fulfilled, Cancelled, or Open
   with `reopenCount ≥ MAX_REOPEN_COUNT`) and no pin exists, re-checked under the store lock. A risen
   reopen count only unpins. Lifetimes tied to another prover's lock use its pause-credited deadline
@@ -1954,8 +2066,10 @@ Witness serving stays disabled in code until the steps of its phase are in place
   size, gas) on the new journal. If all pass, it writes a new bundle version, fsyncs it, and
   re-dispatches with the new hash (budgeting a second execution); if the cycles exceed the planned
   budget it hands back; otherwise it releases. After a lock the DA check is the operator cap alone (the
-  DA nonce rule handles the backlog); a store that cannot write the new version keeps the lock; the
-  new version is proven on the slot that diverged.
+  DA nonce rule handles the backlog); a store that cannot write the new version keeps the lock (the
+  new version shares the retained `W` by a hard link and, like a pin, is never refused for the
+  store's quota or free-space floor: only a full filesystem refuses it); the new version is proven on
+  the slot that diverged.
 - `WorkerCommand::Prove` gains `expect_journal_sha256` (it already carries the po2) and a file-backed
   input: the worker receives `W` as a read-only fd and hashes it, so host RAM is not charged per
   copy. `PROTOCOL_VERSION` is bumped.
@@ -1999,15 +2113,20 @@ Witness serving stays disabled in code until the steps of its phase are in place
 | Guest ELF unavailable or image-id mismatch | today's rules for ELFs |
 | Builder artifact | per source (§13.4); permanent for the job once every source is bad |
 | Builder deterministic failure (trap, fuel, memory, non-zero return) with no status-2 fetch | permanent for the job |
+| A sleep of the machine | a builder's and an execute's time is measured on the time the machine is awake (Windows' `Instant` counts a sleep; Linux's and macOS's stop in a suspend), so a sleep spends none of it. A builder run during which the machine slept, with its time not all spent awake, is this host's when the sleep can account for how it ended: a non-zero return, a trap or the runner's INTERNAL after the start (what a builder makes of a fetch the sleep timed out: the broker's request and fetch bounds count a Windows sleep, and an answer a suspend lost comes back late on any OS), or on Windows a wall clock (the runner's own deadline counts a sleep). It is retried with nothing recorded, never the caller's; fuel, memory, a crash, the module's bytes or an oversized witness are judged as ever, since no sleep changes them. An SP1 vkey derivation the host ended (the machine slept through its watchdog, the host's memory ran short, the host stopped the worker) is not counted against the ELF or its caller |
+| A builder's memory while the host is out of commit (Windows) | a builder run that ended in a growth the system refused although the module's cap allowed it (the runner's HOST_MEMORY), or in a death, without the job's own cap hit, is the host's when the miner's own reading of free commit says the host ran out, by the prove path's rule (`HOST_SHORT_LOW_WATER_BYTES`, and for a death a fall of `HOST_SHORT_FALL_BYTES` or a Windows out-of-memory status): set aside for 10 minutes, never final, never the caller's. A HOST_MEMORY the miner saw no shortage for is the runner's (retried, never the caller's). The runner's MEMORY, a growth past the module's own cap, is always the builder's |
+| The runner's own ends | an exit before the module started is the runner's (`RunnerInternal`: retried with backoff, never the caller's) unless the pre-pass or the compile judged the module (an invalid module, an unknown import, a compile past the deadline); after the start, an exit code no runner of this protocol gives (a process another program ended, a later runner's) is the host's too, and a panic of the runner is a trap as before. The miner serves only with a builder runner that answers `zkminer-witness-builder --build` with the miner's runner protocol (`RUNNER_PROTOCOL_VERSION`) and version, asked before serving starts and in every self-test round: one of another release is refused with an install text (`WITNESS-DISABLED`), never run. Before it answers, the runner compiles a built-in trivial module with its own engine, so a runner that cannot make compiled code executable here (Arbitrary Code Guard set for `zkminer-witness-builder.exe`, error 1655) fails the handshake and serving goes off with a page that names it; a compile the operating system refuses during a run (its code memory) is the runner's, never an invalid module |
 | Builder transient (an operator-side fetch failure, or the wall clock expiring while a fetch waited on the operator side; not an unanswerable request) | one jittered retry on other endpoints, then permanent; never counted against the caller |
 | Builder source-lagging (a fetch the job's source answered as lacking the block or state, or naming a block above its head, with fewer than two independent endpoints of that chain agreeing, the one that did behind the chain's head or unreadable, and the block within the pruning horizon, §9.2; then a non-zero return or a trap — never fuel, memory or the wall clock) | retried with backoff (6 attempts, about 16 minutes), then permanent; never counted against the caller |
+| The host clock and the fresh-head test | the broker reads a node's head as the chain's when its latest block is within `head_fresh_secs` of this host's clock, so a clock behind by more would make a lagging node read fresh and its answer final against the caller. Witness jobs are therefore not simulated (set aside, `PAGE: CLOCK-SKEW`) while the claim gate's own reading of the chain's clock says this host's clock is behind it by more than the strictest `head_fresh_secs` of the broker's endpoints (only a clock behind makes a lagging node read fresh; the reading is a lower bound on that, since a block's own age only lowers it, so a correct clock is never held). Left open: one endpoint lagging by about as much as the clock, which no reading here can tell apart |
 | Guest failure or binding mismatch | one jittered rebuild on other endpoints (a stale node can cause it), then permanent |
 | Execute out of time or memory | risc0: this host's resources (its cycles and segments bound both), retried with backoff and never the caller's; SP1: a guest failure, since its cost cap bounds neither (the executor stops it only at twice the cap in instructions, and the memory it touches grows with what it runs). An SP1 guest runs under a guest-memory limit lowered to what `sp1_execute_memory_bytes` holds beside the ~7 GiB trace ring (9 GiB at the 16 GiB default, at most the prove workers' 24 GiB), so SP1 stops it in-band before the sandbox's cap and either way it is the guest's; only a cap below about 8 GiB, too small for even a 1 GiB limit and the ring, makes an out-of-memory kill this host's limit (looked at again when the host changes) |
+| Passing conditions before the claim | a refusal by the descriptor read, the chain gates or the claim gate for state that moves on its own (host RAM or commit in use, a price still rising, fees, free stake the miner's own locks hold, an endpoint, the DA backlog, the retention store's room, an internal error: `ProveResources`, `BelowReservation`, `NotClaimable`, `OperatorEndpoint`, `FulfilDaTooLarge`, `RetentionFull`, `HostInternal`) sets the job aside for 10 minutes, as the inline path does: no attempt is counted and it is never final (as a backoff verdict, the eighth look in about an hour was final for 8 days). An ELF that could not be fetched keeps its backoff and its end: each look would download it again |
 | Counting | each reason's attempts are its own: a verdict of another reason starts the count over, and a deferral or a host-change verdict leaves it as it is. Across reasons, a job's failed simulations (guest failure, binding mismatch, builder transient, source-lagging) end it at 7, a final verdict that blames no caller, and its backoff verdicts end it at 12, their wait doubling with all of them |
 | Journals differ across po2 | permanent |
 | The guest calls `sys_rand` past its runtime's own draw (`GuestUsesSysRand`, §5.4) | permanent; counted against the caller |
 | Operator-side (endpoint errors, 429s, operator budget exhaustion, artifact endpoint errors) | never counted against the caller; retried |
-| Post-lock witness failure | the job gets a verdict that lasts until it is terminal; tallies per caller and per (device, failure class) are persisted for 7 days from the latest; a failure counts against the caller only when an attempt of its guest ran on a device not quarantined then; a caller with 3 is not admitted; a device with failures of one class from ≥ 2 distinct callers is quarantined from new witness locks until they age out (`PAGE: WITNESS-DEVICE-QUARANTINED`), while locks already held keep proving, on another card when one can; every release of a witness lock (failure, the recovery room rule, shutdown) records the job's verdict; never feeds zkminer's host-wide stop on new programs; only same-device failures across ≥ 2 callers trigger a host-wide hold |
+| Post-lock witness failure | the job gets a verdict that lasts until it is terminal; tallies per caller and per (device, failure class) are persisted for 7 days from the latest; a failure counts against the caller only when an attempt of its guest ran on a device not quarantined then (a fulfil that cannot land in its window, for an endpoint, fees, the DA throttle, never does), and a lock is counted once however often it is driven again after its failure (a lock kept through a pause is driven again only after the lift); a failure the dispatcher types as this host's (a proof killed while it stayed within its memory because the host ran short, a proof another program's VRAM pushed off its card or kept from it, a worker that declined, a full segment volume) counts against neither the caller nor the device, and is counted apart for the caller: every 2nd such failure of its locks in 7 days is one of its failures (a worker a guest took over can make a failure read so); a caller with 3 is not admitted; a device with failures of one class from ≥ 2 distinct callers is quarantined from new witness locks until they age out (`PAGE: WITNESS-DEVICE-QUARANTINED`): a new claim is sized and booked only on the other cards, so a job only a quarantined card can finish is not claimed; locks already held keep proving, on another card when one finishes them in the time left, else on the quarantined one; every release of a witness lock (failure, the recovery room rule, shutdown) records the job's verdict; never feeds zkminer's host-wide stop on new programs; only same-device failures across ≥ 2 callers trigger a host-wide hold |
 | Measure workers busy (the image id cannot be derived now) | deferred; never final; never counted against the caller |
 | Collateral room taken by locks held here (§5.2) | deferred (no attempt taken), the room reserved and looked at again in 10 s, for up to 30 minutes at a stretch (an hour for all submitters together), then without a reservation every 60 s for 15 minutes; never final; never counted against the caller |
 
@@ -2260,7 +2379,7 @@ key. The rows marked *(broker file)* below are keys of that file.
 | `[witness] probation_clamps` | ≥ 1 MiB artifact, 30 s | Clamps for probation callers |
 | `[witness] fulfil_da_cap_bytes` | 2,048 | Estimated DA bytes of the fulfil (max about 8,500) |
 | `[witness] da_backlog_hold_bytes` | 2,500,000 | Above this backlog, use the live per-transaction cap or skip |
-| `[witness] hemi_per_eth`, `hemi_per_eth_expires` | required | Exchange rate and expiry (≤ 31 days) |
+| `[witness] hemi_per_eth`, `hemi_per_eth_expires` | required | Exchange rate (HEMI one ETH buys, 100 to 100,000,000, written without thousands separators: `30000` or `30_000`, never `30.000`) and expiry (≤ 31 days) |
 | `[witness] k` | 1.5 | Simulation-cost multiplier in the reservation |
 | `[witness] unit_prices` | required | HEMI per CPU-second, per GiB-hour retained, per provider overage unit |
 | `[witness] credit_c` | 0.05 | Credit per HEMI of protocol fees paid |
@@ -2280,6 +2399,7 @@ key. The rows marked *(broker file)* below are keys of that file.
 | `[broker] config` | required | The broker's config file: endpoints, roles, provider keys, DNS, egress (read by the broker, with keys, and by the miner's connector, endpoints only — never keys) |
 | `cidrs` per endpoint, `[egress] deny_cidrs`, `[dns] servers` *(broker file)* | `[]` | Explicit operator endpoint ranges (needed for local or LAN nodes); extra denied ranges; the broker's resolvers |
 | `[budget] inflight_bytes`, `held_lock_share` *(broker file)* | 256 MiB, 0.25 | Global in-flight byte budget and the share reserved for held-lock work |
+| `spool_dir` *(broker file)* | required | An absolute directory of the broker's own, where `blob/v1` bodies are spooled. The broker is granted only `<spool_dir>/zkminer-witness-broker` (0700 on Linux, a private ACL on Windows). Refused when it is or contains the directory of the broker file or of one of its key files; a running miner also refuses (`PAGE: WITNESS-DISABLED`) one that is, contains or lies inside `~/.zkminer`, `[retention] dir`, `[retention] segment_dir` or a temporary directory, or is or contains the directory of the miner's configuration or key file |
 | `chain_rpc_host` *(broker file)* | required | The host of the miner's `[chain] rpc_url` (§11.1): the broker refuses endpoints on it, and the miner refuses to start a broker whose file names another host (developer mode: a warning) |
 | `[[evm_rpc]]` *(broker file)* | — | Per endpoint: `alias`, `url`, `chain_id`, `archive`, `max_proof_age`, `method_sets`, `head_fresh_secs` (36: a head this recent is the chain's, §11.2), rates, key file |
 | `[[blob_mirror]]` *(broker file)* | — | Mirror URL templates (`{sha256}`) |
@@ -2318,7 +2438,12 @@ key. The rows marked *(broker file)* below are keys of that file.
 `RATE-UNSET` / `RATE-EXPIRED`; `WITNESS-DISABLED` (self-test failed); `RETENTION-LOW` (80% of quota —
 a full store silently stops locks); `RETENTION-UNAVAILABLE`; `BUNDLE-MISSING`; `JOURNAL-DIVERGED`;
 `ARTIFACT-ENDPOINT` (wrong chain id, lag, pruned state); `WITNESS-DEVICE-QUARANTINED`;
-`WITNESS-BROKER-CUT-OFF` (the broker broke the connector protocol); `JOURNAL-UNUSABLE` (held locks only); `PROVIDER-QUOTA`; `PROBATION-STARVED`;
+`WITNESS-BROKER-CUT-OFF` (the broker broke the connector protocol); `WITNESS-BROKER-LEFTOVERS`
+(Windows: what an earlier broker left in its own directory was moved aside, to the path it names, so
+the broker could start; look at it, then delete it); `WITNESS-BROKER-FACTS` (this
+host refuses more prefixes than the broker takes: it refuses every address until the list is
+shorter); `WITNESS-BROKER-REQUEST` (a request too long for the control channel was not sent);
+`JOURNAL-UNUSABLE` (held locks only); `PROVIDER-QUOTA`; `PROBATION-STARVED`;
 `COPY-RATE`; `CHAIN-RPC-STARVED` (held-lock read latency high while simulations run); for the
 publisher, `PENDING-UNMINED` and `BACKLOG-WAIT`.
 
@@ -2330,7 +2455,10 @@ provider units, retention bytes.
 
 ### 20.4 Runbook items
 
-- Renew `hemi_per_eth` at least monthly.
+- Renew `hemi_per_eth` at least monthly: set it and a new `hemi_per_eth_expires`, then restart
+  the miner (drain witness locks first): both are read when it starts. Once the expiry passes, no
+  witness job is admitted (`PAGE: RATE-EXPIRED`, logged once and then hourly; open witness jobs
+  are set aside meanwhile, held witness locks continue).
 - **An unusable lock journal** (unreadable, or from a newer release) is left as it is: the miner
   drives held locks only, writes its journal beside the file, and takes no new claim until restarted
   with a usable journal (`PAGE: JOURNAL-UNUSABLE`).
@@ -2338,6 +2466,11 @@ provider units, retention bytes.
   never start a new host against an old journal without its store.
 - **Sizing:** retention ≥ concurrent simulations × `max_witness_bytes` + held locks × `|W|`; segment
   disk ≥ the largest concurrent proofs' segment bytes.
+- **A broker that exited** (a crash, an out-of-memory kill: `PAGE: WITNESS-DISABLED the witness
+  broker exited …`) is replaced without a restart of the miner: at once the first time, then after
+  a wait that doubles from one minute up to an hour while brokers keep exiting within an hour of
+  their start. A broker that was cut off (`WITNESS-BROKER-CUT-OFF`) is never replaced: restart the
+  miner once the cause is known.
 - **Kill switch:** set `[witness] enabled = false` (hot: the configuration file is read again every
   15 s): no new admissions, running simulations aborted, held locks continue, serving stays off;
   `true` again resumes after the self-tests for a miner started with serving enabled, else after a

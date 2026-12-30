@@ -9,8 +9,9 @@
 //!   (or unreadable) or the safe head lags by more than 600 s.
 //! - **Price.** `cost = l1_headroom × Σ getL1FeeUpperBound(len_i) + gas_headroom × gas × P_L2` over
 //!   the claim, the session and the fulfil (uploader gas at the staked key's P_L2, as until the
-//!   cheaper uploader tip is shown to land), in HEMI at `hemi_per_eth`. It replaces the flat
-//!   `gas_cost_usd` for these jobs. A job whose claim already has a fact pays no session.
+//!   cheaper uploader tip is shown to land, or at the uploader's own tip where that is higher), in
+//!   HEMI at `hemi_per_eth`. It replaces the flat `gas_cost_usd` for these jobs. A job whose claim
+//!   already has a fact pays no session.
 //! - **Time.** The claim gate needs proving + the post-proof reserve + one more upload budget in the
 //!   window, and the window to hold the upload-capacity term; the prove path's attempt budget gives
 //!   up the reserve (never the watchdog or the fulfil's budget). The reserve: `pq_wrap_secs` (the
@@ -38,7 +39,8 @@ use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::da::{
-    batcher_view, da_bytes_upper_bound, live_tx_cap, Backlog, BacklogReader, BacklogReading,
+    batcher_view, da_bytes_upper_bound, live_tx_cap, Backlog, BacklogReading, BacklogSource,
+    FULFIL_DA_WAIT,
 };
 use zkminer_contracts::bindings::{IGasPriceOracle, GAS_PRICE_ORACLE};
 
@@ -252,18 +254,23 @@ pub(super) const HOLD_BYTES: u64 = 1_500_000;
 
 // ── time ─────────────────────────────────────────────────────────────────────────────────────
 
-/// The p95 of `xs` (`None` when empty).
-fn p95(xs: &VecDeque<f64>) -> Option<f64> {
-    if xs.is_empty() {
-        return None;
-    }
-    let mut v: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
-    if v.is_empty() {
-        return None;
-    }
-    v.sort_by(f64::total_cmp);
-    let i = ((v.len() as f64 * 0.95).ceil() as usize).clamp(1, v.len()) - 1;
-    Some(v[i])
+/// How long one of this run's stage samples counts: a sample that holds back the claims whose
+/// stages would bring new ones must not stand for good.
+const SAMPLE_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+
+/// The samples of `q` younger than [`SAMPLE_MAX_AGE`].
+fn fresh(q: &VecDeque<(Instant, f64)>) -> Vec<f64> {
+    q.iter()
+        .filter(|(at, x)| at.elapsed() <= SAMPLE_MAX_AGE && x.is_finite())
+        .map(|(_, x)| *x)
+        .collect()
+}
+
+/// The slow end of `xs` that one sample does not decide: the second largest, or the only one.
+fn second_slowest(xs: &[f64]) -> Option<f64> {
+    let mut v = xs.to_vec();
+    v.sort_by(|a, b| b.total_cmp(a));
+    v.get(1).or(v.first()).copied()
 }
 
 /// App. E.3's upload budget for `t` sequential transactions: `max(t × 24 s + 300 s, t × p95)`.
@@ -285,19 +292,25 @@ pub(super) fn key_time_secs(uploader_txs: usize, p95_latency: Option<f64>) -> u6
 }
 
 /// `pq_wrap_secs`: the stage with the CPU grinder's p99 on `cores` (a card grinds only while
-/// idle), or the slowest of this run's stages when that is longer.
+/// idle), or this run's slow end of its stages when that is longer ([`Seen::slowest_wall`]).
 pub(super) fn pq_wrap_secs(
     cores: usize,
     stage_secs: Option<f64>,
     slowest_wall: Option<f64>,
 ) -> u64 {
+    let modelled = modelled_wrap_secs(cores, stage_secs);
+    let seen = slowest_wall.filter(|s| s.is_finite()).unwrap_or(0.0);
+    modelled.max(seen).ceil() as u64
+}
+
+/// The Rewrap as modelled: the stage (at least [`STAGE_DEFAULT_SECS`]) and the CPU grinder's p99
+/// on `cores`.
+fn modelled_wrap_secs(cores: usize, stage_secs: Option<f64>) -> f64 {
     let stage = stage_secs
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or(STAGE_DEFAULT_SECS)
         .max(STAGE_DEFAULT_SECS);
-    let modelled = stage + CPU_GRIND_P99_CORE_SECS / cores.max(1) as f64;
-    let seen = slowest_wall.filter(|s| s.is_finite()).unwrap_or(0.0);
-    modelled.max(seen).ceil() as u64
+    stage + CPU_GRIND_P99_CORE_SECS / cores.max(1) as f64
 }
 
 /// The post-proof reserve: this job's stage and those of the `ahead` claims before it on the CPU
@@ -346,18 +359,24 @@ pub(super) struct Cost {
     pub hemi_wei: u128,
 }
 
-/// `l1_headroom × Σ L1 fee + gas_headroom × Σ gas × p_l2`, in ETH wei, and that × `hemi_per_eth`.
+/// `l1_headroom × Σ L1 fee + gas_headroom × Σ gas × p`, in ETH wei, and that × `hemi_per_eth`, with
+/// `p` = `p_upload_wei` for a transaction an uploader key sends, else `p_l2_wei`.
 pub(super) fn cost(
     txs: &[Tx],
     l1: &L1FeeLine,
     p_l2_wei: u128,
+    p_upload_wei: u128,
     gas_headroom: f64,
     l1_headroom: f64,
     hemi_per_eth: f64,
 ) -> Cost {
     let gas: u64 = txs.iter().map(|t| t.gas).sum();
     let l1_fee_wei: u128 = txs.iter().map(|t| l1.fee(t.bytes)).sum();
-    let eth = l1_headroom * l1_fee_wei as f64 + gas_headroom * gas as f64 * p_l2_wei as f64;
+    let gas_wei: f64 = txs
+        .iter()
+        .map(|t| t.gas as f64 * if t.uploader { p_upload_wei } else { p_l2_wei } as f64)
+        .sum();
+    let eth = l1_headroom * l1_fee_wei as f64 + gas_headroom * gas_wei;
     let sat = |v: f64| {
         if !v.is_finite() || v <= 0.0 {
             0
@@ -396,48 +415,142 @@ pub(super) fn max_base_fee(samples: &VecDeque<u128>) -> u128 {
 pub(super) struct GateConfig {
     pub hemi_per_eth: Option<f64>,
     pub rate_expires: Option<i64>,
+    /// Why the configured rate pair cannot price hash jobs (`zkminer_config::witness::rate_pair`,
+    /// checked at start): every hash claim is held with it.
+    pub rate_error: Option<String>,
+    /// The tip the session's transactions go out at (wei): `[prover] pq_upload_tip_wei` or
+    /// `pq_upload_fixed_tip_wei`, whichever is more, held to the fee ceiling as the uploader holds
+    /// it. A session is priced at no less than it.
+    pub upload_tip_wei: u128,
     pub gas_headroom: f64,
     pub l1_headroom: f64,
     pub claim_hold_bytes: u64,
     pub fulfil_da_cap_bytes: u64,
+    /// `[witness] fulfil_da_cap_bytes`, for `fulfil::inline_fulfil_da_cap`: the cap an ordinary
+    /// (inline) job's fulfil would be held to at the claim. The claim gate does not apply it yet.
+    pub inline_fulfil_da_cap_bytes: u64,
     /// `[dev] da_backlog_bytes`: a fixed reading for a node that cannot serve one.
     pub dev_backlog: Option<u64>,
+    /// `[prover] pq_final_chunk_margin_secs` (0: the default margin).
+    pub final_chunk_margin_secs: u64,
+    /// Why sessions cannot go out at the configured starting tip ([`tip_error`]): every hash claim
+    /// is held with it.
+    pub tip_error: Option<String>,
 }
 
 impl GateConfig {
     pub(super) fn from_config(c: &zkminer_config::ZkMinerConfig) -> Self {
+        Self::from_config_at(c, chrono::Utc::now().timestamp())
+    }
+
+    /// [`Self::from_config`] with the rate pair checked at `now_unix`.
+    pub(super) fn from_config_at(c: &zkminer_config::ZkMinerConfig, now_unix: i64) -> Self {
+        let (hemi_per_eth, rate_expires, rate_error) =
+            match zkminer_config::witness::rate_pair(&c.witness, now_unix) {
+                Ok(Some((rate, expires))) => (Some(rate), Some(expires), None),
+                Ok(None) => (None, None, None),
+                Err(e) => (None, None, Some(e)),
+            };
+        // The ceiling as the chain client computes it (`ChainClient::fee_ceiling`), from the same
+        // two settings.
+        let ceiling = zkminer_chain::client::fee_ceiling_wei(
+            c.chain.fee_ceiling_gwei,
+            c.chain.gas_price_gwei.map(|g| (g * 1e9).round() as u128),
+        );
+        let pq = &c.prover.pq;
         Self {
-            hemi_per_eth: c.witness.hemi_per_eth,
-            rate_expires: c
-                .witness
-                .hemi_per_eth_expires
-                .as_deref()
-                .and_then(|e| zkminer_config::witness::rate_expiry(e).ok()),
+            hemi_per_eth,
+            rate_expires,
+            rate_error,
+            upload_tip_wei: u128::from(pq.upload_tip_wei().max(pq.upload_fixed_tip_wei()))
+                .min(ceiling),
             gas_headroom: c.prover.pq.gas_headroom(),
             l1_headroom: c.prover.pq.l1_fee_headroom(),
             claim_hold_bytes: c.prover.pq.claim_hold_bytes(),
             fulfil_da_cap_bytes: c.prover.pq.fulfil_da_cap_bytes(),
+            inline_fulfil_da_cap_bytes: c.witness.fulfil_da_cap_bytes,
             dev_backlog: c.dev_da_backlog_bytes(),
+            final_chunk_margin_secs: pq.final_chunk_margin_secs(),
+            tip_error: tip_error(u128::from(pq.upload_tip_wei()), ceiling),
         }
     }
 }
 
 static CONFIG: OnceLock<GateConfig> = OnceLock::new();
 
-/// Set the gate's configuration (once, at startup).
+/// Set the gate's configuration (once, at startup). A rate pair that cannot price hash jobs is
+/// paged now, not only at the first hash job it holds.
 pub(super) fn configure(c: GateConfig) {
+    if let Some(e) = &c.rate_error {
+        tracing::error!(
+            "PAGE: RATE-INVALID — {e}. No Keccak STARK job is claimed until it is fixed; the rate is \
+             read when the miner starts"
+        );
+    }
+    if let Some(e) = &c.tip_error {
+        tracing::error!(
+            "PAGE: PQ-TIP-ABOVE-CEILING — {e}. No Keccak STARK job is claimed until it is fixed"
+        );
+    }
+    if let Some(rate) = c.hemi_per_eth {
+        // Said in figures, so that a rate typed on the wrong scale shows.
+        let p_wei = BASE_FEE_FLOOR_WEI.saturating_add(c.upload_tip_wei);
+        let (gas, hemi) = implied_job_cost(rate, p_wei, c.gas_headroom);
+        tracing::info!(
+            "Keccak STARK: priced at 1 ETH = {rate} HEMI ([witness] hemi_per_eth; 1 HEMI = {:.3e} \
+             ETH): a hash job's modelled {gas} gas (claim, session, fulfil; {}x headroom) at {:.2} \
+             gwei comes to about {hemi:.2} HEMI before its L1 data fee. If that is not the scale you \
+             meant, check the rate",
+            1.0 / rate,
+            c.gas_headroom,
+            p_wei as f64 / 1e9,
+        );
+    }
     let _ = CONFIG.set(c);
+}
+
+/// Why a session cannot start at `start_tip` (`[prover] pq_upload_tip_wei`, by default the testnet
+/// RPC's floor) under the fee ceiling `ceiling`: the uploader holds every tip to the ceiling, so a
+/// ceiling below the starting tip sends each session transaction under it, where the node refuses
+/// it as underpriced and the lock is released at the penalty. Claims are held instead.
+fn tip_error(start_tip: u128, ceiling: u128) -> Option<String> {
+    (start_tip > ceiling).then(|| {
+        format!(
+            "[chain] fee_ceiling_gwei ({} gwei) is below the session's starting tip \
+             ([prover] pq_upload_tip_wei, {} gwei; the default {} gwei is the lowest tip the Hemi \
+             testnet's public RPC accepts): its transactions would be refused as underpriced. \
+             Raise the ceiling, or lower pq_upload_tip_wei on a node that accepts less",
+            ceiling as f64 / 1e9,
+            start_tip as f64 / 1e9,
+            zkminer_config::pq::TESTNET_RPC_MIN_TIP_WEI as f64 / 1e9,
+        )
+    })
+}
+
+/// A hash job's modelled gas (its claim, a session below the hold, its fulfil with the default
+/// callback) and what it comes to in HEMI at `rate`, `p_wei` per gas and `gas_headroom`, without
+/// the L1 data fee: the start log's figure, in which a rate off by 1,000x shows.
+fn implied_job_cost(rate: f64, p_wei: u128, gas_headroom: f64) -> (u64, f64) {
+    /// The callback gas of a job that set none.
+    const DEFAULT_CALLBACK_GAS: u64 = 200_000;
+    let gas = CLAIM_GAS
+        + fulfil_tx(false, 8).gas
+        + DEFAULT_CALLBACK_GAS
+        + session_txs(Band::BelowHold, false)
+            .iter()
+            .map(|t| t.gas)
+            .sum::<u64>();
+    let eth = gas_headroom * gas as f64 * p_wei as f64 / 1e18;
+    (gas, eth * rate)
 }
 
 /// What this run observed.
 #[derive(Default)]
 struct Observed {
-    /// Seconds from broadcast to receipt of the last session transactions.
-    tx_secs: VecDeque<f64>,
-    /// The unit's stage seconds without the grind, and each `Rewrap`'s wall seconds, of the last
-    /// stages.
-    stage_secs: VecDeque<f64>,
-    rewrap_wall: VecDeque<f64>,
+    /// The unit's stage seconds without the grind, and the host's awake seconds, of each of the
+    /// last `Rewrap`s the machine did not sleep through, with when each was noted.
+    stage_secs: VecDeque<(Instant, f64)>,
+    rewrap_wall: VecDeque<(Instant, f64)>,
     base_fees: VecDeque<u128>,
 }
 
@@ -454,19 +567,23 @@ fn observed() -> std::sync::MutexGuard<'static, Observed> {
     OBSERVED.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Record a finished stage: its unit and wall seconds, and its session transactions' latencies.
+/// Record a finished stage: each of its `Rewrap`s' unit and awake seconds, each held to three
+/// times the modelled Rewrap (more is no Rewrap of this machine's: a stall). Its session
+/// transactions' latencies are the uploader's own record ([`super::pq::uploader_latency_p95`]).
 pub(super) fn note_stage(report: &super::pq::StageReport) {
-    let mut o = observed();
-    if report.rewraps > 0 {
-        push(
-            &mut o.stage_secs,
-            (report.unit_stage_secs - report.unit_grind_secs).max(0.0),
-            LAST_N,
-        );
-        push(&mut o.rewrap_wall, report.rewrap_wall_secs, LAST_N);
-    }
-    for t in &report.txs {
-        push(&mut o.tx_secs, t.secs, LAST_N);
+    note_rewraps(
+        &mut observed(),
+        &report.rewrap_samples,
+        cores(),
+        Instant::now(),
+    );
+}
+
+fn note_rewraps(o: &mut Observed, samples: &[(f64, f64)], cores: usize, at: Instant) {
+    let most = 3.0 * modelled_wrap_secs(cores, None);
+    for (stage, wall) in samples {
+        push(&mut o.stage_secs, (at, stage.min(most)), LAST_N);
+        push(&mut o.rewrap_wall, (at, wall.min(most)), LAST_N);
     }
 }
 
@@ -475,7 +592,9 @@ pub(super) fn note_stage(report: &super::pq::StageReport) {
 pub(super) struct Seen {
     /// The p95 latency of the last session transactions.
     pub p95_tx: Option<f64>,
-    /// The p95 of the last stages without their grind, and the slowest `Rewrap`.
+    /// The p95 of the last stages without their grind (`rules::p95`: none until there are a few),
+    /// and the second-slowest of the last `Rewrap`s (the slowest while there is one): the slow end
+    /// that one stage does not decide. Each from the last six hours.
     pub stage: Option<f64>,
     pub slowest_wall: Option<f64>,
     /// The base-fee hold's level.
@@ -497,15 +616,10 @@ impl Default for Seen {
 pub(super) fn seen() -> Seen {
     let o = observed();
     Seen {
-        // The uploader's own record of its transactions, or this gate's of the stages' reports.
-        p95_tx: super::pq::uploader_latency_p95().or_else(|| p95(&o.tx_secs)),
-        stage: p95(&o.stage_secs),
-        slowest_wall: o
-            .rewrap_wall
-            .iter()
-            .copied()
-            .filter(|x| x.is_finite())
-            .reduce(f64::max),
+        // The uploader's own record of its transactions: chain blocks, aged, and robust.
+        p95_tx: super::pq::uploader_latency_p95(),
+        stage: zkminer_chain::pq_session::rules::p95(&fresh(&o.stage_secs)),
+        slowest_wall: second_slowest(&fresh(&o.rewrap_wall)),
         max_base_fee: max_base_fee(&o.base_fees),
     }
 }
@@ -689,7 +803,6 @@ static CACHE: LazyLock<tokio::sync::Mutex<Cache>> = LazyLock::new(|| {
         readings: Readings::default(),
     })
 });
-static BACKLOG_READER: LazyLock<BacklogReader> = LazyLock::new(BacklogReader::default);
 
 /// The gate's readings: the chain's (read again at most once a minute) and the uploader keys'
 /// balances as the uploader last read them.
@@ -745,7 +858,17 @@ async fn chain_readings(client: &ChainClient) -> Readings {
     let dev = CONFIG.get().and_then(|c| c.dev_backlog);
     r.backlog = Some(match dev {
         Some(b) => BacklogReading::fixed(Backlog::Known(b), Some(0)),
-        None => BACKLOG_READER.read(client).await,
+        // The miner's one reader (the witness runtime's, the uploader's and every fulfil's), read
+        // for planning: in the default lane whatever the caller's (the brain's tick, a witness
+        // candidate's pre-claim gate at one request a second, a held lock), and a few seconds at
+        // most, since each of them waits for this. A reading cut off gives way to the reader's
+        // latest complete one (the background reading's too) while that is recent, else it is
+        // unknown (claims held until the next refresh).
+        None => {
+            BacklogSource::Reader(client.backlog_reader())
+                .read_for_planning(client, FULFIL_DA_WAIT)
+                .await
+        }
     });
     cache.at = Some(Instant::now());
     cache.readings.clone()
@@ -816,6 +939,12 @@ pub(super) fn claim_terms(
     cores: usize,
     keys: usize,
 ) -> Result<ClaimTerms, Hold> {
+    if let Some(e) = &cfg.rate_error {
+        return Err(hold(CLAIMS_HELD, format!("Keccak STARK: {e}")));
+    }
+    if let Some(e) = &cfg.tip_error {
+        return Err(hold(CLAIMS_HELD, format!("Keccak STARK: {e}")));
+    }
     let (rate, expires) =
         match (cfg.hemi_per_eth, cfg.rate_expires) {
             (Some(r), Some(e)) if r.is_finite() && r > 0.0 => (r, e),
@@ -828,7 +957,12 @@ pub(super) fn claim_terms(
     if expires <= now_unix {
         return Err(hold(
             CLAIMS_HELD,
-            "Keccak STARK: [witness] hemi_per_eth has expired",
+            format!(
+                "Keccak STARK: [witness] hemi_per_eth expired at {}: set both keys again (an \
+                 expiry at most 31 days ahead) and restart the miner",
+                chrono::DateTime::from_timestamp(expires, 0)
+                    .map_or_else(|| expires.to_string(), |t| t.to_rfc3339())
+            ),
         ));
     }
     let base = readings
@@ -909,10 +1043,25 @@ pub(super) fn claim_terms(
         },
     ];
     if !job.fact_exists {
-        txs.extend(session.iter().copied());
+        // Every session transaction goes from an uploader key (the withheld final chunk too), at
+        // its tip.
+        txs.extend(session.iter().map(|t| Tx {
+            uploader: true,
+            ..*t
+        }));
     }
     let p_l2 = base.saturating_add(readings.tip);
-    let cost = cost(&txs, &l1, p_l2, cfg.gas_headroom, cfg.l1_headroom, rate);
+    // The uploader's tip where it is above the staked key's: what the session pays.
+    let p_upload = base.saturating_add(readings.tip.max(cfg.upload_tip_wei));
+    let cost = cost(
+        &txs,
+        &l1,
+        p_l2,
+        p_upload,
+        cfg.gas_headroom,
+        cfg.l1_headroom,
+        rate,
+    );
     if job.fact_exists {
         return Ok(ClaimTerms {
             cost,
@@ -924,6 +1073,18 @@ pub(super) fn claim_terms(
     // A session needs an uploader key that can pay for it (plan App. E.2 *Uploader keys*).
     match readings.uploaders {
         Some(f) if f.ready > 0 => {}
+        // The staked key refills none of them now: said, as waiting changes nothing.
+        Some(f) if f.stopped == f.keys => {
+            return Err(hold(
+                CLAIMS_HELD,
+                format!(
+                    "Keccak STARK: no uploader key can pay for a session ({} wei; the least \
+                     holds {} wei) and the staked key's top-ups are stopped: see the PQ-TOPUP \
+                     page for what to do",
+                    f.session_wei, f.least_wei
+                ),
+            ))
+        }
         Some(f) => {
             return Err(hold(
                 CLAIMS_HELD,
@@ -948,9 +1109,14 @@ pub(super) fn claim_terms(
     let sessions = job.ahead + usize::from(!job.own_claim_in_flight);
     let capacity_secs = (sessions.div_ceil(keys.max(1)) as u64)
         .saturating_mul(key_time_secs(uploader_txs, seen.p95_tx));
+    // A margin set above the default holds the final chunk back from that much more of the
+    // window: the spare upload budget covers the default's only.
+    let margin =
+        |configured| zkminer_chain::pq_session::rules::final_chunk_margin(configured, seen.p95_tx);
+    let extra_margin = margin(cfg.final_chunk_margin_secs).saturating_sub(margin(0));
     Ok(ClaimTerms {
         cost,
-        window_secs: reserve.saturating_add(budget),
+        window_secs: reserve.saturating_add(budget).saturating_add(extra_margin),
         capacity_secs,
         band,
     })
@@ -988,22 +1154,54 @@ pub(super) fn log_hold(h: &Hold) {
 }
 
 /// The post-proof reserve of a hash job being proven now (`bound`: nothing withheld), with
-/// `ahead` stages running on the CPU unit, at the last backlog reading's band.
+/// `ahead` stages running on the CPU unit, at the last backlog reading's band ([`reserve_band`]).
 pub(super) fn prove_reserve_secs(bound: bool, ahead: usize, cores: usize) -> u64 {
-    let band = CACHE
-        .try_lock()
-        .ok()
-        .and_then(|c| {
-            c.readings
-                .backlog
-                .as_ref()
-                .and_then(|r| live_band(r.backlog))
-        })
-        .unwrap_or(Band::BelowHold);
+    let band = reserve_band_now();
     let seen = seen();
     let wrap = pq_wrap_secs(cores, seen.stage, seen.slowest_wall);
     let budget = upload_budget_secs(session_txs(band, bound).len(), seen.p95_tx);
     post_proof_reserve_secs(wrap, ahead, budget)
+}
+
+/// The upload budget of the session a hash job would send now ([`reserve_band_now`]'s band).
+pub(super) fn session_budget_secs(bound: bool) -> u64 {
+    upload_budget_secs(session_txs(reserve_band_now(), bound).len(), seen().p95_tx)
+}
+
+/// How long the last band read stands for when there is none to go by now.
+const LAST_BAND_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// [`reserve_band`] at the readings now, the last band read remembered.
+fn reserve_band_now() -> Band {
+    static LAST: Mutex<Option<(Band, Instant)>> = Mutex::new(None);
+    let read = CACHE.try_lock().ok().map(|c| {
+        c.readings
+            .backlog
+            .as_ref()
+            .and_then(|r| live_band(r.backlog))
+    });
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(Some(b)) = read {
+        *last = Some((b, Instant::now()));
+    }
+    reserve_band(read, last.map(|(b, at)| (b, at.elapsed())))
+}
+
+/// The band the post-proof reserve plans the upload at: `read` is the live band at the last
+/// backlog reading (`Some(None)`: none to go by), `None` while a refresh holds the readings;
+/// `last` is the last band read and its age. With no live band (a refresh under way, no reading,
+/// an unknown one, a backlog above every band's) the last band stands while it is under
+/// [`LAST_BAND_MAX_AGE`] old; after that, or with none, it is the deepest band, the longest
+/// session: a proof's budget then leaves room for the upload the DA may come to need, and a proof
+/// that runs long is given up while its release is on time, not after the proof with too little
+/// left to upload it.
+fn reserve_band(read: Option<Option<Band>>, last: Option<(Band, Duration)>) -> Band {
+    match read {
+        Some(Some(band)) => band,
+        _ => last
+            .filter(|(_, age)| *age <= LAST_BAND_MAX_AGE)
+            .map_or(Band::SplitTwo, |(band, _)| band),
+    }
 }
 
 /// The cores the CPU unit grinds on (this process's, which it inherits).
@@ -1231,7 +1429,7 @@ mod tests {
             small: (1_000, 5_000),
             large: (40_000, 50_000),
         };
-        let c = cost(&txs, &l1, 100, 3.0, 2.0, 30_000.0);
+        let c = cost(&txs, &l1, 100, 100, 3.0, 2.0, 30_000.0);
         assert_eq!(c.gas, 3_000_000);
         assert_eq!(c.l1_fee_wei, 10_000);
         assert_eq!(c.eth_wei, 2 * 10_000 + 3 * 3_000_000 * 100);
@@ -1249,7 +1447,7 @@ mod tests {
             small: (1_000, 0),
             large: (40_000, 0),
         };
-        let c = cost(&all, &zero, 100_000_000, 3.0, 3.0, 1.0);
+        let c = cost(&all, &zero, 100_000_000, 100_000_000, 3.0, 3.0, 1.0);
         assert!(
             (2.1e15..2.3e15).contains(&(c.eth_wei as f64)),
             "{}",
@@ -1272,11 +1470,17 @@ mod tests {
         GateConfig {
             hemi_per_eth: Some(10.0),
             rate_expires: Some(2_000_000_000),
+            rate_error: None,
+            // At or under the staked key's quote (`readings`): the session is priced at that.
+            upload_tip_wei: 0,
             gas_headroom: 3.0,
             l1_headroom: 3.0,
             claim_hold_bytes: 1_500_000,
             fulfil_da_cap_bytes: 7_113,
+            inline_fulfil_da_cap_bytes: 2_048,
             dev_backlog: None,
+            final_chunk_margin_secs: 0,
+            tip_error: None,
         }
     }
 
@@ -1307,6 +1511,7 @@ mod tests {
             } else {
                 10_000_000_000_000_000
             },
+            stopped: 0,
         }
     }
 
@@ -1319,6 +1524,257 @@ mod tests {
             own_claim_in_flight: false,
             callback_gas: callback_gas(0),
         }
+    }
+
+    /// The Rewrap's slow end is the second-slowest of the last six hours' (the slowest while there
+    /// is one), each held to three times the model: one stage, or a stall or sleep the measure
+    /// missed, does not set the reserve for good, as the slowest of the run used to.
+    #[test]
+    fn one_slow_rewrap_does_not_decide_the_reserve() {
+        let mut o = Observed::default();
+        let now = Instant::now();
+        let model = modelled_wrap_secs(16, None);
+        let slow_end = |o: &Observed| second_slowest(&fresh(&o.rewrap_wall));
+        note_rewraps(&mut o, &[(5.0, 36_000.0)], 16, now);
+        assert_eq!(slow_end(&o), Some(3.0 * model), "alone it counts, held");
+        note_rewraps(&mut o, &[(5.0, 200.0)], 16, now);
+        assert_eq!(slow_end(&o), Some(200.0));
+        assert_eq!(pq_wrap_secs(16, None, slow_end(&o)), model.ceil() as u64);
+        // Two slow ones are this machine's, and count.
+        note_rewraps(&mut o, &[(5.0, 400.0), (5.0, 450.0)], 16, now);
+        assert_eq!(slow_end(&o), Some(450.0));
+        // The stage time without the grind: no figure from four.
+        assert_eq!(
+            zkminer_chain::pq_session::rules::p95(&fresh(&o.stage_secs)),
+            None
+        );
+        // Over six hours old, a sample no longer counts.
+        if let Some(then) = now.checked_sub(SAMPLE_MAX_AGE + Duration::from_secs(1)) {
+            let mut old = Observed::default();
+            note_rewraps(&mut old, &[(5.0, 600.0)], 16, then);
+            assert_eq!(slow_end(&old), None);
+        }
+    }
+
+    /// The reserve a proof's budget gives up plans the upload at the live band; with none to go by
+    /// at the band last read while it is under ten minutes old, then at the deepest band, the
+    /// longest session (it used to plan the shortest).
+    #[test]
+    fn the_reserve_plans_the_longest_session_when_the_band_is_not_known() {
+        let fresh = Some((Band::Four, Duration::from_secs(120)));
+        let stale = Some((Band::Four, LAST_BAND_MAX_AGE + Duration::from_secs(1)));
+        assert_eq!(reserve_band(Some(Some(Band::Three)), stale), Band::Three);
+        // No live band: the last one while it is recent (right after a short cut-off reading, or
+        // a restart's first look), else the deepest.
+        assert_eq!(reserve_band(Some(None), fresh), Band::Four);
+        assert_eq!(reserve_band(None, fresh), Band::Four);
+        assert_eq!(reserve_band(Some(None), stale), Band::SplitTwo);
+        assert_eq!(reserve_band(None, None), Band::SplitTwo);
+        assert_eq!(live_band(Backlog::Unknown), None);
+        // The deepest band is the longest session, and its budget the largest.
+        for bound in [false, true] {
+            let len = |b: Band| session_txs(b, bound).len();
+            for b in [Band::BelowHold, Band::Four, Band::Three, Band::SplitThree] {
+                assert!(len(b) <= len(Band::SplitTwo), "{b:?}");
+            }
+            assert!(
+                upload_budget_secs(len(Band::SplitTwo), None)
+                    > upload_budget_secs(len(Band::BelowHold), None)
+            );
+        }
+    }
+
+    /// The rate pair is checked at start with witness serving off (the default), as the hash ids
+    /// price with it: an expiry more than 31 days ahead, or one that does not parse, holds every
+    /// hash claim with a message naming the key (not "unset"); a passed one names the expiry.
+    #[test]
+    fn the_rate_pair_is_checked_at_start_with_witness_serving_off() {
+        let now = 1_900_000_000;
+        let gate = |rate: Option<f64>, expires: Option<&str>| {
+            let mut c = zkminer_config::ZkMinerConfig::default();
+            assert!(!c.witness.enabled);
+            c.witness.hemi_per_eth = rate;
+            c.witness.hemi_per_eth_expires = expires.map(str::to_string);
+            GateConfig::from_config_at(&c, now)
+        };
+        let rfc = |secs: i64| {
+            chrono::DateTime::from_timestamp(now + secs, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let held = |g: &GateConfig, at: i64| {
+            claim_terms(
+                job(),
+                &readings(Backlog::Known(0)),
+                g,
+                &Seen::default(),
+                at,
+                16,
+                1,
+            )
+            .expect_err("held")
+            .detail
+        };
+        let fine = gate(Some(30_000.0), Some(&rfc(7 * 86_400)));
+        assert!(fine.rate_error.is_none());
+        assert!(claim_terms(
+            job(),
+            &readings(Backlog::Known(0)),
+            &fine,
+            &Seen::default(),
+            now,
+            16,
+            1
+        )
+        .is_ok());
+        let far = gate(Some(30_000.0), Some(&rfc(60 * 86_400)));
+        assert!(held(&far, now).contains("more than 31 days ahead"));
+        let bad = gate(Some(30_000.0), Some("2027-01-31"));
+        let why = held(&bad, now);
+        assert!(why.contains("not an RFC 3339 timestamp"), "{why}");
+        assert!(!why.contains("unset"), "{why}");
+        // Passed since the start: held, naming when.
+        let why = held(&fine, now + 8 * 86_400);
+        assert!(why.contains("expired at 2030-03-24"), "{why}");
+        assert!(held(&gate(None, None), now).contains("unset"));
+    }
+
+    /// A session is priced at the uploader's own tip where it is above the staked key's quote (it
+    /// was always priced at the staked key's), held to the fee ceiling as the uploader holds it;
+    /// at or under the quote nothing changes.
+    #[test]
+    fn a_session_is_priced_at_the_tip_it_goes_out_at() {
+        let now = 1_900_000_000;
+        let price = |c: &GateConfig| {
+            claim_terms(
+                job(),
+                &readings(Backlog::Known(0)),
+                c,
+                &Seen::default(),
+                now,
+                16,
+                1,
+            )
+            .unwrap()
+            .cost
+        };
+        let quoted = price(&cfg());
+        let same = price(&GateConfig {
+            upload_tip_wei: readings(Backlog::Known(0)).tip,
+            ..cfg()
+        });
+        assert_eq!(same, quoted);
+        // 100x the staked key's tip on the session's ~6.4M gas.
+        let high = price(&GateConfig {
+            upload_tip_wei: 100 * readings(Backlog::Known(0)).tip,
+            ..cfg()
+        });
+        assert!(high.eth_wei > quoted.eth_wei + 3 * 6_000_000 * 99 * 10_000_000);
+        // From the config: the larger of the two tips, never above the ceiling.
+        let mut c = zkminer_config::ZkMinerConfig::default();
+        c.prover.pq.pq_upload_tip_wei = Some(10_000_000_000);
+        assert_eq!(
+            GateConfig::from_config_at(&c, now).upload_tip_wei,
+            4_000_000_000,
+            "the default 4-gwei ceiling"
+        );
+        c.chain.fee_ceiling_gwei = Some(20.0);
+        assert_eq!(
+            GateConfig::from_config_at(&c, now).upload_tip_wei,
+            10_000_000_000
+        );
+        c.prover.pq.pq_upload_tip_wei = None;
+        assert_eq!(
+            GateConfig::from_config_at(&c, now).upload_tip_wei,
+            u128::from(zkminer_config::pq::DEFAULT_PQ_UPLOAD_TIP_WEI)
+        );
+    }
+
+    /// The start log's figure for a hash job's gas at the configured rate: a rate written with a
+    /// thousands separator (30.000 for thirty thousand) shows 1,000x too small. The pair itself is
+    /// refused at that scale.
+    #[test]
+    fn the_implied_price_shows_the_rates_scale() {
+        let (gas, right) = implied_job_cost(30_000.0, 110_000_000, 3.0);
+        let (_, typed) = implied_job_cost(30.0, 110_000_000, 3.0);
+        assert!(gas > 6_000_000 && gas < 9_000_000, "{gas}");
+        assert!((right / typed - 1_000.0).abs() < 1e-6, "{right} {typed}");
+        // 3 x the gas x 0.11 gwei, at 30,000 HEMI per ETH.
+        let expected = 3.0 * gas as f64 * 110_000_000.0 / 1e18 * 30_000.0;
+        assert!((right - expected).abs() < 1e-9, "{right} {expected}");
+        let mut c = zkminer_config::ZkMinerConfig::default();
+        c.witness.hemi_per_eth = Some(30.0);
+        c.witness.hemi_per_eth_expires = Some(
+            chrono::DateTime::from_timestamp(1_900_000_000 + 86_400, 0)
+                .unwrap()
+                .to_rfc3339(),
+        );
+        let g = GateConfig::from_config_at(&c, 1_900_000_000);
+        assert!(g.hemi_per_eth.is_none());
+        assert!(g.rate_error.unwrap().contains("thousands separator"));
+    }
+
+    /// A final-chunk margin set above the default lengthens the window a claim needs by as much:
+    /// the gate used to budget the default's 240 s only, and a job claimed on that paid its session
+    /// and then reached its deadline exit with the final chunk held back.
+    #[test]
+    fn a_raised_final_chunk_margin_is_in_the_window() {
+        let now = 1_900_000_000;
+        let window = |margin: u64| {
+            claim_terms(
+                job(),
+                &readings(Backlog::Known(0)),
+                &GateConfig {
+                    final_chunk_margin_secs: margin,
+                    ..cfg()
+                },
+                &Seen::default(),
+                now,
+                16,
+                1,
+            )
+            .unwrap()
+            .window_secs
+        };
+        let default = window(0);
+        assert_eq!(window(900), default + 900 - 240);
+        // At or below the default's own margin it adds nothing (the default is 240 s).
+        assert_eq!(window(200), default);
+    }
+
+    /// A fee ceiling below the session's starting tip holds every hash claim: the uploader would
+    /// send each session transaction under the tip the node accepts, and release the lock when it
+    /// is refused.
+    #[test]
+    fn a_ceiling_below_the_session_tip_holds_hash_claims() {
+        let now = 1_900_000_000;
+        let mut c = zkminer_config::ZkMinerConfig::default();
+        c.chain.fee_ceiling_gwei = Some(0.05);
+        let g = GateConfig::from_config_at(&c, now);
+        let e = g.tip_error.clone().expect("held");
+        assert!(e.contains("0.05 gwei") && e.contains("0.1 gwei"), "{e}");
+        let held = claim_terms(
+            job(),
+            &readings(Backlog::Known(0)),
+            &GateConfig {
+                tip_error: g.tip_error,
+                ..cfg()
+            },
+            &Seen::default(),
+            now,
+            16,
+            1,
+        )
+        .expect_err("held");
+        assert!(held.detail.contains("fee_ceiling_gwei"), "{}", held.detail);
+        // At the default ceiling, or with a lower starting tip, nothing is held.
+        assert!(
+            GateConfig::from_config_at(&zkminer_config::ZkMinerConfig::default(), now)
+                .tip_error
+                .is_none()
+        );
+        c.prover.pq.pq_upload_tip_wei = Some(10_000_000);
+        assert!(GateConfig::from_config_at(&c, now).tip_error.is_none());
     }
 
     /// The callback gas the requester set is priced on the fulfil: a larger limit costs more.

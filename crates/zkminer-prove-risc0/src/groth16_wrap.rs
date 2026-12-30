@@ -580,7 +580,8 @@ fn docker_wrap(dir: &Path, prover_input: &str) -> Result<Vec<u8>> {
             if readonly { ",readonly" } else { "" }
         )
     };
-    let result = Command::new("docker")
+    // By name off Windows; there the first on PATH that no one else could replace.
+    let result = zkminer_prover_protocol::trust::path_tool("docker")
         .args(["run", "--rm", "--network", "none", "--mount"])
         .arg(mount(&input, "/mnt", true))
         .arg("--mount")

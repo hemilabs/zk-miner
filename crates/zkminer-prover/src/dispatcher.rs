@@ -464,6 +464,235 @@ fn whole_journal(journal: Option<Vec<u8>>, journal_len: u64) -> Option<Vec<u8>> 
     })
 }
 
+/// What a proof's worker held at most while it ran (Windows, read whole by its job): what its card
+/// is taught once the proof has settled (`WorkerPool::learn_from_settled_proof`), and not before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofHostPeaks {
+    key: String,
+    po2: Option<u8>,
+    ram: Option<u64>,
+    commit: Option<u64>,
+}
+
+/// How often at most a measurement that its job's commit limit refused memory pages the operator
+/// ([`note_measure_limit_hit`]): a requester can make one happen at will, for free, and each one
+/// is logged anyway.
+const MEASURE_LIMIT_PAGE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// How often at most a proof that failed while the host was short of commit for something other
+/// than the miner's own processes pages the operator ([`note_host_commit_short`]).
+const HOST_COMMIT_SHORT_PAGE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Windows: a proof on `key` failed while free commit was at the low-water mark (`lowest` at the
+/// lowest), and by the miner's own reading what had been taken was not held by its processes
+/// (`memory::LowWater::foreign_shortage`): the host itself is short of commit. The attempt counts
+/// against the job all the same (a worker can hold commit where the miner does not see it, so its
+/// reading cannot excuse one). Logged each time, paged at most every
+/// [`HOST_COMMIT_SHORT_PAGE_EVERY`].
+fn note_host_commit_short(key: &str, lowest: Option<u64>) {
+    static LAST_PAGE: Mutex<Option<Instant>> = Mutex::new(None);
+    let free = lowest.map_or_else(
+        || "unknown".to_string(),
+        |b| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64),
+    );
+    let now = Instant::now();
+    let mut last = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if page_due(*last, now, HOST_COMMIT_SHORT_PAGE_EVERY) {
+        *last = Some(now);
+        tracing::error!(
+            "PAGE: HOST-COMMIT-SHORT — a proof on {key} failed while the host was out of commit \
+             ({free} free at the lowest), and the miner's own processes did not hold what was \
+             taken: another program, or a page file that could not grow. Each such failure counts \
+             as one of its job's attempts. Commit is RAM plus the page file: close what holds it \
+             (Task Manager, Details, the \"Commit size\" column), or let the page file grow (system \
+             managed, on a disk with free space). (Paged at most once an hour; each one is logged.)"
+        );
+    } else {
+        tracing::warn!(
+            "a proof on {key} failed while the host was out of commit ({free} free at the lowest) \
+             that the miner's own processes do not hold"
+        );
+    }
+}
+
+/// How often at most the miner says that a backend's proofs can never be admitted on this host
+/// ([`note_host_too_small`]).
+const HOST_TOO_SMALL_PAGE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Windows: no card of `backend` here can ever be admitted for its proofs (`short`,
+/// `WorkerPool::host_never_holds`): its jobs are not claimed, and one already held waits for the
+/// host to change. Paged at most every [`HOST_TOO_SMALL_PAGE_EVERY`] per backend and kind, with
+/// what would change it; logged at debug between pages (a claim check asks for every job).
+fn note_host_too_small(backend: &str, short: &crate::memory::HostTooSmall) {
+    use zkminer_prover_protocol::types::HostMemoryKind;
+    static LAST_PAGE: Mutex<Vec<(String, HostMemoryKind, Instant)>> = Mutex::new(Vec::new());
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let now = Instant::now();
+    let mut pages = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let last = pages
+        .iter()
+        .find(|(b, k, _)| b == backend && *k == short.kind)
+        .map(|(_, _, at)| *at);
+    if !page_due(last, now, HOST_TOO_SMALL_PAGE_EVERY) {
+        tracing::debug!(
+            "{backend}: its proofs take {:.1} GiB of {}, more than this host can admit ({:.1} GiB)",
+            gib(short.need),
+            short.kind.name(),
+            gib(short.total)
+        );
+        return;
+    }
+    pages.retain(|(b, k, _)| !(b == backend && *k == short.kind));
+    pages.push((backend.to_string(), short.kind, now));
+    drop(pages);
+    let held = "its jobs are not claimed here, and one already held waits, not counted against \
+                its attempts, until its release point";
+    // A learned figure is this card's own: if the PC ran the zkVM before, the figure is what
+    // changed, and the remedy is to start it from the default again.
+    let learned = if short.learned {
+        " The figure was learned from this card's proofs here: if this PC proved it before, stop the \
+         miner and remove the card's entry from ~/.zkminer/host_peaks.json to start it from the \
+         default."
+    } else {
+        ""
+    };
+    match short.kind {
+        HostMemoryKind::Commit => {
+            // What the PC's other programs commit now, for the page file that would hold a proof
+            // beside them.
+            #[cfg(windows)]
+            let others = crate::memory::commit_figures().map_or(0, |c| {
+                c.limit
+                    .saturating_sub(c.free_now)
+                    .saturating_sub(crate::memory::ours_now().commit())
+            });
+            #[cfg(not(windows))]
+            let others = 0;
+            let page_file = crate::memory::page_file_to_hold(
+                short.need,
+                others,
+                crate::memory::mem_total_bytes().unwrap_or(0),
+            );
+            tracing::error!(
+                "PAGE: HOST-COMMIT-TOO-SMALL — a {backend} proof commits about {:.0} GiB at once \
+                 here (RAM plus page file; Windows counts a card's memory in it), more than this PC \
+                 can ever commit ({:.0} GiB, keeping {:.0} GiB for Windows): {held}. A page file of \
+                 at least {:.0} GB lets it run beside what this PC commits now (System Properties, \
+                 Advanced, Performance, Virtual memory: system managed on a disk with that much \
+                 free, or a custom size).{learned} (Paged at most once an hour.)",
+                gib(short.need),
+                gib(short.total),
+                gib(crate::memory::DEFAULT_HOST_RESERVE_BYTES),
+                (page_file as f64 / 1e9).ceil(),
+            );
+        }
+        HostMemoryKind::Ram => tracing::error!(
+            "PAGE: HOST-RAM-TOO-SMALL — a {backend} proof takes about {:.0} GiB of RAM at once \
+             here, more than this {:.0} GiB PC can give one proof beside Windows and its programs \
+             ({:.0} GiB): on Windows such a proof would page the whole PC rather than fail, so \
+             {held}. Mine another zkVM here, or add RAM.{learned} (Paged at most once an hour.)",
+            gib(short.need),
+            gib(short.total),
+            gib(crate::memory::max_admissible_budget(short.total)),
+        ),
+    }
+}
+
+/// Windows: a measurement of `backend` is charged `need` bytes of commit
+/// (`memory::measure_commit_charge`), more than this host can ever commit (`total`): no job of the
+/// backend is measured here, so none is claimed. Paged at most every [`HOST_TOO_SMALL_PAGE_EVERY`]
+/// per backend, with the page file that would let it run.
+fn note_measurement_too_large(backend: &str, need: u64, total: u64) {
+    static LAST_PAGE: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    let now = Instant::now();
+    {
+        let mut pages = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let last = pages.iter().find(|(b, _)| b == backend).map(|(_, at)| *at);
+        if !page_due(last, now, HOST_TOO_SMALL_PAGE_EVERY) {
+            return;
+        }
+        pages.retain(|(b, _)| b != backend);
+        pages.push((backend.to_string(), now));
+    }
+    #[cfg(windows)]
+    let others = crate::memory::commit_figures().map_or(0, |c| {
+        c.limit
+            .saturating_sub(c.free_now)
+            .saturating_sub(crate::memory::ours_now().commit())
+    });
+    #[cfg(not(windows))]
+    let others = 0;
+    let page_file = crate::memory::page_file_to_hold(
+        need,
+        others,
+        crate::memory::mem_total_bytes().unwrap_or(0),
+    );
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    tracing::error!(
+        "PAGE: HOST-COMMIT-TOO-SMALL — a {backend} measurement may commit up to {:.0} GiB (what \
+         its worker's limit lets a guest take), more than this PC can ever commit ({:.0} GiB, \
+         keeping {:.0} GiB for Windows): no {backend} job is measured here, so none is claimed. A \
+         page file of at least {:.0} GB lets it run beside what this PC commits now (System \
+         Properties, Advanced, Performance, Virtual memory). (Paged at most once an hour.)",
+        gib(need),
+        gib(total),
+        gib(crate::memory::DEFAULT_HOST_RESERVE_BYTES),
+        (page_file as f64 / 1e9).ceil(),
+    );
+}
+
+/// How far the page files may be grown at once (`memory::grow_commit`): their growth left, less
+/// the pinned margin, so that ordinary allocations made while the growth takes commit to the limit
+/// can still grow it rather than fail.
+fn growth_left_to_ask(figures: &crate::memory::CommitFigures) -> u64 {
+    figures
+        .available
+        .saturating_sub(figures.free_now)
+        .saturating_sub(crate::memory::pinned_commit_margin(figures.limit))
+}
+
+/// Whether a page is due at `now` when the last one went out at `last` (`None`: never).
+fn page_due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= every)
+}
+
+/// What a measurement that its job's commit limit (`limit` bytes) refused memory adds to its
+/// failure: why the worker ended, in the operator's words.
+fn measure_limit_context(key: &str, limit: u64) -> String {
+    format!(
+        "{key}: the measurement asked for more than its worker's memory limit ({:.1} GiB of \
+         commit) and was ended",
+        limit as f64 / (1u64 << 30) as f64
+    )
+}
+
+/// Windows: a measurement on `key` whose worker the commit limit on its job (`limit` bytes,
+/// `memory::measure_job_commit_limit`) refused memory. Logged each time, and paged at most every
+/// [`MEASURE_LIMIT_PAGE_EVERY`]: the guest's doing, counted against its (program, input) by the
+/// caller, as Linux counts a measure worker its cgroup ended; a limit that honest jobs reach would
+/// show here first.
+fn note_measure_limit_hit(key: &str, limit: u64) {
+    static LAST_PAGE: Mutex<Option<Instant>> = Mutex::new(None);
+    let gib = limit as f64 / (1u64 << 30) as f64;
+    let now = Instant::now();
+    let mut last = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if page_due(*last, now, MEASURE_LIMIT_PAGE_EVERY) {
+        *last = Some(now);
+        tracing::error!(
+            "PAGE: MEASURE-MEMORY-LIMIT — a measurement on {key} asked for more memory than its \
+             worker may commit ({gib:.1} GiB) and was ended. Its job is counted as failing to \
+             measure, and after three such failures it is not measured again. A guest that does \
+             this on purpose costs only its own job; if honest jobs reach the limit, report it \
+             with this line. (Paged at most once an hour; each one is logged.)"
+        );
+    } else {
+        tracing::warn!(
+            "a measurement on {key} asked for more memory than its worker may commit ({gib:.1} \
+             GiB) and was ended"
+        );
+    }
+}
+
 use anyhow::{bail, Result};
 use zkminer_prover_protocol::types::{Sp1Config, Sp1Gpu};
 use zkminer_prover_protocol::{BenchmarkEntry, ErrorKind, WorkerCommand, WorkerResponse};
@@ -480,6 +709,9 @@ const MAX_RESPAWN_FAILURES: u32 = 3;
 /// ~36s respawn-backoff window) would otherwise sideline an otherwise-healthy GPU
 /// for the whole process, with no self-heal until a manual restart.
 const RETIRE_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// The longest a slot is set aside (`retire_cooldown`).
+const RETIRE_COOLDOWN_MAX: Duration = Duration::from_secs(2 * 3600);
 
 /// Backoff durations for respawn attempts.
 const RESPAWN_BACKOFF: [Duration; 3] = [
@@ -1308,6 +1540,16 @@ struct WorkerSlot {
     /// worker starts fine and dies in every proof never reached `MAX_RESPAWN_FAILURES`, and was
     /// sent job after job.
     deaths_without_proof: u32,
+    /// Proofs in a row on this slot that its worker never finished nor answered, ended by the
+    /// watchdog at the time such a proof can take (not at the job's deadline), since its last
+    /// completed proof. Each also counts in `deaths_without_proof`, so a card that hangs is set
+    /// aside as one whose worker dies; this count only says when to page (`note_hang`).
+    hangs_without_proof: u32,
+    /// How many times in a row this slot was set aside for deaths or hangs mid-proof with no proof
+    /// completed since (`note_death_mid_proof`): each doubles its cooldown (`retire_cooldown`), so a
+    /// card whose worker starts but fails every proof is not handed three jobs every five minutes
+    /// for ever.
+    set_asides_without_proof: u32,
     /// When this slot's last exchange with its worker (a proof, benchmark, warm-up or
     /// measurement) ended: M9's growth net tells a settled idle footprint by it.
     last_use: Option<LastUse>,
@@ -1348,8 +1590,9 @@ const DECLINE_RETRY_POLL: Duration = Duration::from_secs(30);
 /// the miner: a condition of the host that has since passed (a worker's executor that could not
 /// run its canary while the host was short of something, a server that could not be installed)
 /// must not take the backend off the slot for good. A worker that is still unable declines again
-/// at once, at its handshake (an old server) or before its first guest runs (the canary), so a
-/// retry never puts a claim on a slot that cannot prove it.
+/// at its handshake (an old server) or on a command of the miner's own (an SP1 measure worker's
+/// set-up, which runs its executor's canary; a benchmark). An exit on a request that carries a guest
+/// is never a decline (`WorkerHandle::exited_declined`).
 #[derive(Clone, Copy, Debug, Default)]
 struct DeclineRetry {
     /// When the slot may be tried again; `None` while it is not declined.
@@ -1394,7 +1637,7 @@ struct WorkerEntry {
     /// Kernel start time of the process named by `pid`, so a signal can prove the number is still
     /// that process. 0 when there is no live worker.
     ///
-    /// A pid alone is not an identity. The parent-and-group check in `pid_is_our_worker` cannot tell
+    /// A pid alone is not an identity. By the number nothing can tell
     /// our worker from our NEXT worker, and the likeliest recipient of a pid this process just freed
     /// is another worker this same process forks seconds later — so a stale signal would land on a
     /// different, healthy, mid-proof worker's group. A start time cannot be inherited.
@@ -1407,6 +1650,9 @@ struct WorkerEntry {
     /// slot mutex like the pid, so it can be read while the slot proves.
     build: WorkerBuild,
 }
+
+/// A worker process as the pool knows it: its pid and its kernel start time (0 when unknown).
+type WorkerId = (u32, u64);
 
 /// A worker's build as its `Hello` names it: `(sdk_version, worker_version)`, `None` until a worker of
 /// the slot has completed its handshake (or when it named neither).
@@ -1469,6 +1715,9 @@ struct InflightMeasure {
     preempt: Arc<AtomicBool>,
     /// Host-RAM bytes this measurement reserved against the ledger (0 if it reserved none).
     host_bytes: u64,
+    /// Commit bytes it reserved against the commit ledger (Windows: a sandboxed witness execute,
+    /// whose job caps its commit; 0 for a measurement on a worker, which reserves none).
+    commit_bytes: u64,
     /// How to stop work that runs in no pool worker (a sandboxed witness execute, which the
     /// launcher kills when its simulation is aborted): called by the preemptor instead of a kill
     /// by pid. `None` for a measurement on a worker.
@@ -1545,7 +1794,9 @@ impl WorkerEntry {
     /// with a stale identity. Paired helpers exist because the pid is published from a dozen places
     /// and the two values must never drift apart.
     fn publish_pid(&self, pid: u32) {
-        let st = crate::memory::pid_starttime(pid).unwrap_or(0);
+        // As recorded when the worker was spawned (`crate::stop`), which is what ends it by pid
+        // later: not asked of the system now, when a guest may have run in it.
+        let st = crate::stop::start_of(pid).unwrap_or(0);
         self.pid_starttime.store(st, Ordering::Release);
         // SeqCst, as is `signal_target`'s load and `WorkerPool::closing`: a dispatch publishes then
         // checks `closing`, while `close` sets `closing` then reads the pids. Any weaker ordering lets
@@ -1600,6 +1851,26 @@ const SPILL_CONFIRM: usize = 3;
 /// before the run is taken again (`SpillWatch::disturbed`): more than a browser tab or a desktop
 /// window's growth, well under what halved a risc0 benchmark on an RTX 4070 (6 GB).
 const DISTURBED_GROWTH_MIB: u64 = 512;
+
+/// What other programs must have held of a card when a proof was admitted for a spill of that proof
+/// to count as their doing without their memory having grown since ([`spill_is_anothers`]): more
+/// than a desktop's own windows hold, what a game, a render or a model does.
+const SPILL_FOREIGN_NOTABLE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Whether a spill that stopped a proof was another program's doing, as far as the miner can tell
+/// from what it measured: other processes' memory on the card rose by more than
+/// [`DISTURBED_GROWTH_MIB`] while the proof ran (`others_grew_mib`), or other programs already held
+/// [`SPILL_FOREIGN_NOTABLE_BYTES`] of the card when it was admitted (`foreign_at_admission`, `None`
+/// for a card that could not be read then).
+///
+/// Otherwise the proof's own memory did not fit its card, and that is a failure of the attempt like
+/// any other. A worker decides how much device memory it asks for, so a spill by itself is no
+/// evidence of anybody else: taken for one, a worker that a guest took over had its failure read
+/// as the card being short for a moment, which costs the job no attempt and is held against nobody.
+fn spill_is_anothers(others_grew_mib: u64, foreign_at_admission: Option<u64>) -> bool {
+    others_grew_mib > DISTURBED_GROWTH_MIB
+        || foreign_at_admission.is_some_and(|held| held >= SPILL_FOREIGN_NOTABLE_BYTES)
+}
 
 /// What one evicted-memory sample makes of a running proof (`SpillDetector::observe`).
 #[cfg(any(windows, test))]
@@ -1832,10 +2103,22 @@ impl SpillWatch {
                         others_grew_mib: others_grew_mib.clone(),
                         spills: spills.clone(),
                     };
-                    std::thread::Builder::new()
-                        .name(format!("spill-watch-{slot_key}"))
-                        .spawn(move || watched.watch())
-                        .ok()
+                    // Not fatal to the proof, which its proving watchdog still ends at its
+                    // deadline; but not silent.
+                    crate::worker::guard_thread(format!("spill-watch-{slot_key}"), move || {
+                        watched.watch()
+                    })
+                    .map_err(|e| {
+                        crate::worker::guard_thread_refused(
+                            &format!(
+                                "the watch on {slot_key}'s memory on its card, so that proof runs \
+                                 on if Windows moves its memory off the card (it is still ended \
+                                 at its deadline)"
+                            ),
+                            &e,
+                        )
+                    })
+                    .ok()
                 }
                 _ => None,
             }
@@ -1861,6 +2144,16 @@ impl SpillWatch {
             mib if mib > DISTURBED_GROWTH_MIB => Some(mib),
             _ => None,
         }
+    }
+
+    /// Whether the spill the watch stopped the proof for was another program's doing
+    /// ([`spill_is_anothers`]), given what other programs held of the card when the proof was
+    /// admitted.
+    fn anothers_doing(&self, foreign_at_admission: Option<u64>) -> bool {
+        spill_is_anothers(
+            self.others_grew_mib.load(Ordering::Acquire),
+            foreign_at_admission,
+        )
     }
 
     /// The MiB that were off the card when the watch stopped the proof, if it did.
@@ -1920,11 +2213,20 @@ impl Watched {
                 return;
             }
             let started = starttime_ref.load(Ordering::Acquire);
-            let tree: Vec<u32> =
+            let mut tree: Vec<u32> =
                 crate::memory::process_tree(pid, (started != 0).then_some(started))
                     .into_iter()
                     .map(|(p, _)| p)
                     .collect();
+            // And every process in the worker's job, which the walk above (by recorded parent and
+            // creation time, each read by opening the process) need not find: a child whose parent
+            // has exited, or one that lets nobody open it. Left out, such a process's memory on the
+            // card would count as another program's.
+            for p in crate::netwatch::job_pids_of(pid) {
+                if !tree.contains(&p) {
+                    tree.push(p);
+                }
+            }
             // No reading is no opinion: the proof goes on.
             let Some(card) = crate::windows_gpu_memory::proof_card_use(&tree, &pci) else {
                 continue;
@@ -1976,10 +2278,7 @@ impl Watched {
                     );
                     stopped_mib.store(evicted.max(1), Ordering::Release);
                     intentional_kill.store(true, Ordering::Release);
-                    if !crate::memory::terminate_if_our_worker(
-                        pid,
-                        (started != 0).then_some(started),
-                    ) {
+                    if !crate::stop::end(&key, pid, (started != 0).then_some(started)) {
                         tracing::warn!(
                             "not stopping PID {pid} for {key}: it is no longer our worker (exited, \
                              and the number may have been reused)"
@@ -2020,42 +2319,57 @@ fn sp1_circuit_installed() -> bool {
 /// soon.
 ///
 /// It may also carry a job's deadline, and the mark from which a sleep of the machine counts
-/// against it ([`crate::slept`]): the timeout runs on `Instant` (a proof paused by a closed lid is
-/// not wedged), the deadline does not.
+/// against it ([`crate::slept`]): the timeout runs on awake time ([`crate::slept::AwakeMark`]: a
+/// proof paused by a closed lid or a sleep is not wedged, on Windows too, where `Instant` counts
+/// the sleep and a healthy proof was killed at the wake), the deadline does not.
 #[derive(Clone)]
 struct WatchdogClock {
-    last: Arc<Mutex<Instant>>,
+    last: Arc<Mutex<crate::slept::AwakeMark>>,
     deadline: Option<(Instant, crate::slept::SleepMark)>,
+    /// Set by the caller when the job's release point has passed on the chain's clock
+    /// ([`ReleasePointScope`]): what `Instant` misses while a virtual machine is paused.
+    passed: Option<Arc<AtomicBool>>,
 }
 
 impl WatchdogClock {
     fn new() -> Self {
         Self {
-            last: Arc::new(Mutex::new(Instant::now())),
+            last: Arc::new(Mutex::new(crate::slept::AwakeMark::now())),
             deadline: None,
+            passed: None,
         }
     }
 
-    /// Also run out at `deadline` (see the type's docs).
+    /// Also run out at `deadline` (see the type's docs), or once the caller says the job's release
+    /// point has passed on the chain's clock (a [`ReleasePointScope`] on this thread).
     fn with_deadline(mut self, deadline: Option<(Instant, crate::slept::SleepMark)>) -> Self {
+        self.passed = deadline
+            .is_some()
+            .then(|| RELEASE_POINT_PASSED.with(|p| p.borrow().clone()))
+            .flatten();
         self.deadline = deadline;
         self
     }
 
     fn touch(&self) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = crate::slept::AwakeMark::now();
     }
 
-    fn last(&self) -> Instant {
+    fn last(&self) -> crate::slept::AwakeMark {
         *self.last.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether `timeout` has passed since the last touch, or the deadline (sleep counted) is here.
+    /// Whether `timeout` of awake time has passed since the last touch, or the deadline (sleep
+    /// counted) is here.
     fn ran_out(&self, timeout: Duration) -> bool {
-        Instant::now() >= self.last() + timeout
+        self.last().elapsed() >= timeout
             || self
                 .deadline
                 .is_some_and(|(at, mark)| mark.now_counting_sleep() >= at)
+            || self
+                .passed
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::SeqCst))
     }
 }
 
@@ -2063,11 +2377,17 @@ impl WatchdogClock {
 /// Drop cancels the watchdog thread.
 struct ProvingWatchdog {
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when this watchdog ran out and ended the worker (not a cancel, a spill stop or a
+    /// recycle, which set `intentional_kill` too).
+    fired: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ProvingWatchdog {
-    /// Spawn a watchdog that SIGKILLs the worker after `timeout`.
+    /// Spawn a watchdog that ends the worker after `timeout` (`crate::stop::end`: the request
+    /// waiting on it returns even if something of the worker outlives the kill). Arm it BEFORE the
+    /// request's command is written: a worker that does not read would otherwise hold that write
+    /// for good, with nothing yet to end it.
     /// Re-reads the PID from the shared atomic before killing to avoid hitting
     /// a stale/recycled PID. Sets `intentional_kill` before killing so the error
     /// handler knows not to count it as a consecutive failure.
@@ -2154,8 +2474,7 @@ impl ProvingWatchdog {
     /// `as_timeout`, else at debug.
     fn with_clock_logged(
         pid_ref: Arc<AtomicU32>,
-        // Only the identity-checked group kill reads it, and that is Unix-only.
-        #[cfg_attr(not(unix), allow(unused_variables))] starttime_ref: Arc<AtomicU64>,
+        starttime_ref: Arc<AtomicU64>,
         timeout: Duration,
         slot_key: String,
         intentional_kill: Arc<AtomicBool>,
@@ -2164,16 +2483,17 @@ impl ProvingWatchdog {
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = cancel.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = fired.clone();
         let original_pid = pid_ref.load(Ordering::Acquire);
         // Don't spawn a watchdog thread if there's no process to watch.
         // pid == 0 means no live worker; libc::kill(0, SIGKILL) would kill
         // the entire process group, which is catastrophic.
+        let named = slot_key.clone();
         let thread = if original_pid == 0 {
             None
         } else {
-            std::thread::Builder::new()
-                .name(format!("prove-watchdog-{slot_key}"))
-                .spawn(move || {
+            crate::worker::guard_thread(format!("prove-watchdog-{slot_key}"), move || {
                     while !clock.ran_out(timeout) {
                         std::thread::sleep(Duration::from_secs(1));
                         if cancel_clone.load(Ordering::Relaxed) {
@@ -2201,60 +2521,46 @@ impl ProvingWatchdog {
                             );
                         }
                         intentional_kill.store(true, Ordering::Release);
-                        // Kill the worker's ENTIRE process group (the worker calls
-                        // setpgid(0,0) at spawn) so forked GPU/helper children die
-                        // too and release the stdout pipe. Killing only the main PID
-                        // leaves such a child holding the pipe's write end, so the
-                        // dispatcher's recv_proof read never sees EOF and hangs.
-                        // current_pid is guaranteed non-zero here (guarded above), so
-                        // kill(-pid) can never degenerate into kill(0)/kill(-1).
-                        // IDENTITY-CHECKED. The load above and this kill are not atomic with
-                        // respect to the reap, so the number could already belong to a stranger —
-                        // and the next statement signals an entire process GROUP. See
-                        // `memory::pid_is_our_worker`.
-                        //
-                        // Unix-only as a WHOLE, as the unchecked kill it replaced was: there are no
-                        // process groups to signal elsewhere. The `cfg` once sat on the first
-                        // statement alone, which compiled `libc::kill` into the Windows build.
-                        #[cfg(unix)]
-                        {
-                            let expected_start = starttime_ref.load(Ordering::Acquire);
-                            if crate::memory::pid_is_our_worker(
-                                current_pid,
-                                (expected_start != 0).then_some(expected_start),
-                            ) {
-                                crate::worker::unlink_group_sp1_shm(&slot_key, current_pid);
-                                unsafe {
-                                    libc::kill(-(current_pid as i32), libc::SIGKILL);
-                                    libc::kill(current_pid as i32, libc::SIGKILL);
-                                }
-                            } else {
-                                tracing::warn!(
-                                    "not killing PID {current_pid} for {slot_key}: it is no longer \
-                                     our worker (reaped, and the number may have been reused)"
-                                );
-                            }
-                        }
-                        // Windows has no process groups; the worker itself is terminated, under the
-                        // same identity check (see `memory::terminate_if_our_worker`).
-                        #[cfg(windows)]
-                        {
-                            let expected_start = starttime_ref.load(Ordering::Acquire);
-                            if !crate::memory::terminate_if_our_worker(
-                                current_pid,
-                                (expected_start != 0).then_some(expected_start),
-                            ) {
-                                tracing::warn!(
-                                    "not killing PID {current_pid} for {slot_key}: it is no longer \
-                                     our worker (exited, and the number may have been reused)"
-                                );
-                            }
+                        fired_clone.store(true, Ordering::Release);
+                        // Ended by what the miner holds of it (`crate::stop::end`), never by what
+                        // the system says of the pid now, which a worker that a guest took over
+                        // can make lie: first its pipes, so the request waiting on it returns
+                        // whatever becomes of its processes, then its cgroup or job and its process
+                        // group, so nothing it started keeps the card or the pipe. A pid the
+                        // registry no longer holds under this start time was reaped (the load above
+                        // and this are not atomic with the reap), and the number may be a
+                        // stranger's: nothing is signalled.
+                        let expected_start = starttime_ref.load(Ordering::Acquire);
+                        if !crate::stop::end(
+                            &slot_key,
+                            current_pid,
+                            (expected_start != 0).then_some(expected_start),
+                        ) {
+                            tracing::warn!(
+                                "not killing PID {current_pid} for {slot_key}: it is no longer our \
+                                 worker (reaped, and the number may have been reused)"
+                            );
                         }
                     }
                 })
+                .map_err(|e| {
+                    crate::worker::guard_thread_refused(
+                        &format!("the watchdog of {named}'s request, which runs without it"),
+                        &e,
+                    )
+                })
                 .ok()
         };
-        Self { cancel, thread }
+        Self {
+            cancel,
+            fired,
+            thread,
+        }
+    }
+
+    /// Whether this watchdog ran out and ended the worker.
+    fn fired(&self) -> bool {
+        self.fired.load(Ordering::Acquire)
     }
 }
 
@@ -2287,7 +2593,12 @@ fn slot_gpu_tag(key: &str) -> &str {
 /// refused against a floor, and no worker is re-sized, because no table measures what an Intel
 /// server needs against Windows' counters.
 fn reads_for_room_only(key: &str) -> bool {
-    cfg!(windows) && slot_gpu_tag(key) == "intel"
+    card_read_for_room_only(slot_gpu_tag(key))
+}
+
+/// [`reads_for_room_only`] for a card of `gpu_tag`.
+fn card_read_for_room_only(gpu_tag: &str) -> bool {
+    cfg!(windows) && gpu_tag == "intel"
 }
 
 /// The physical-GPU identity of a slot key, for the per-GPU proving guard.
@@ -2459,7 +2770,8 @@ fn spawn_refusal(
     // A card with UNKNOWN VRAM is allowed through: `nvidia-smi` failing is not evidence that
     // the card is too small, and refusing on a missing reading would be the same fail-closed
     // mistake the host-memory gate made. If it turns out to be too small, the worker declines
-    // on first use and the slot retires.
+    // on first use and the slot retires. (Not SP1 on an Intel card under Windows, which no
+    // reading before a proof would refuse: see below.)
     // A backend that FAULTS on this card's architecture, whatever its size.
     //
     // Separate from the VRAM floor because the two are different facts. SP1's CUDA kernels
@@ -2587,6 +2899,26 @@ fn spawn_refusal(
         }
     }
 
+    // A card of UNKNOWN size that nothing reads before a proof: an Intel card under Windows is read
+    // only to make room on it (`reads_for_room_only`), so the floors here are all that keeps SP1 off
+    // one too small, and they need its size. Let through, a 12 GB card whose size Windows did not
+    // report took SP1 claims. Unknown is refused for it instead, unless the operator turned the
+    // free-VRAM checks off.
+    if vram_bytes.is_none()
+        && backend == zkminer_prover_protocol::BACKEND_SP1
+        && card_read_for_room_only(gpu_tag)
+        && crate::discovery::min_available_vram_bytes_for_backend(backend, gpu_tag, None).is_some()
+    {
+        return Some(format!(
+            "{backend} needs to know how much memory this Intel card has, and Windows reported \
+             none (neither its driver's registry key nor the kernel's adapter list), so the slot is \
+             not advertised and {backend} jobs will be routed to another card. Updating the Intel \
+             graphics driver usually restores the figure; {} lifts this check, at the risk of \
+             proofs that run out of memory part-way.",
+            crate::discovery::MIN_AVAILABLE_VRAM_MB_ENV,
+        ));
+    }
+
     // A card whose whole VRAM is under the free VRAM its backend needs before every proof
     // (`check_vram_budget`) would be advertised, take claims, and refuse each one: SP1 on a 12 GB
     // AMD or Intel card, or on a 12 GB NVIDIA one with the server's memory savers switched off,
@@ -2645,12 +2977,12 @@ fn gpu_vram_bytes(
     // thread, and it does so AFTER `detect_nvidia_via_smi` has already bounded out and logged
     // "nvidia-smi did not answer". That misleading line would be the last thing in the log.
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("nvidia-smi")
+        zkminer_prover_protocol::trust::nvidia_smi()
             .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
             .args([
                 "--query-gpu=memory.total",
                 "--format=csv,noheader,nounits",
-                &format!("--id={idx}"),
+                &format!("--id={}", smi_card_id(idx, pci_bus_id)),
             ]),
         VRAM_QUERY_TIMEOUT,
         16 * 1024,
@@ -2751,13 +3083,16 @@ fn rocm_scratch_limit(vram: Option<u64>, max_scratch: Option<u64>) -> u64 {
 /// An AMD card's total VRAM in bytes, from the amdgpu driver's sysfs entry for its PCI bus id.
 fn amd_vram_bytes(pci_bus_id: &str) -> Option<u64> {
     // Windows has no amdgpu sysfs: the size the HIP runtime reported at discovery.
-    if cfg!(windows) {
-        return crate::discovery::amd_hip_vram_bytes(pci_bus_id);
-    }
+    #[cfg(windows)]
+    return crate::discovery::amd_hip_vram_bytes(pci_bus_id);
+    #[cfg(not(windows))]
     amd_mem_info(pci_bus_id, "vram_total").filter(|v| *v > 0)
 }
 
-/// One of the amdgpu driver's `mem_info_<what>` sysfs figures for a card, in bytes.
+/// One of the amdgpu driver's `mem_info_<what>` sysfs figures for a card, in bytes. Not built for
+/// Windows, which has no sysfs: there a path rooted at `/` is relative to the current drive, whose
+/// root any local account may create folders in.
+#[cfg(any(not(windows), test))]
 fn amd_mem_info(pci_bus_id: &str, what: &str) -> Option<u64> {
     let path = format!(
         "/sys/bus/pci/devices/{}/mem_info_{what}",
@@ -2789,31 +3124,44 @@ fn slot_cuda_index(key: &str) -> Option<u32> {
     parts.next()?.trim().parse().ok()
 }
 
-/// One bounded `nvidia-smi` query against one device. `None` on any failure, which callers treat as
-/// "unknown" and NOT as "zero".
-fn nvidia_smi_query(query: &str, device_index: u32) -> Option<String> {
-    nvidia_smi_query_outcome(query, device_index).ok()
+/// What `nvidia-smi --id` names the card at `device_index` by: its PCI address when the slot knows it,
+/// else the index. An index names another card once one has fallen off the bus (NVML numbers the
+/// cards left again), where an address names that card or, once it is gone, none (`nvidia-smi` then
+/// exits non-zero, an unknown reading).
+fn smi_card_id(device_index: u32, pci_bus_id: Option<&str>) -> String {
+    pci_bus_id
+        .map(crate::discovery::normalize_pci_bus_id)
+        .filter(|pci| !pci.is_empty())
+        .unwrap_or_else(|| device_index.to_string())
+}
+
+/// One bounded `nvidia-smi` query against one card (`card`, [`smi_card_id`]). `None` on any failure,
+/// which callers treat as "unknown" and NOT as "zero".
+fn nvidia_smi_query(query: &str, card: &str) -> Option<String> {
+    nvidia_smi_query_outcome(query, card).ok()
 }
 
 /// As `nvidia_smi_query`, but saying whether a failure was the tool hanging (`Err(true)`) rather than
 /// refusing (`Err(false)`). A hang is not worth a second query: `nvidia-smi` blocks while a large CUDA
 /// context is torn down, which is exactly when the reclaim waits poll it, and a fallback query would
 /// spend a second timeout on the same stall.
-fn nvidia_smi_query_outcome(query: &str, device_index: u32) -> Result<String, bool> {
+fn nvidia_smi_query_outcome(query: &str, card: &str) -> Result<String, bool> {
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("nvidia-smi")
+        zkminer_prover_protocol::trust::nvidia_smi()
             .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
             .args([
                 query,
                 "--format=csv,noheader,nounits",
-                &format!("--id={device_index}"),
+                &format!("--id={card}"),
             ]),
         FOREIGN_VRAM_QUERY_TIMEOUT,
         64 * 1024,
     );
     match outcome {
         zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. } => Ok(stdout),
-        zkminer_prover_protocol::proc::Outcome::TimedOut { .. } => Err(true),
+        // Output that did not all arrive took the whole timeout too: the same stall.
+        zkminer_prover_protocol::proc::Outcome::TimedOut { .. }
+        | zkminer_prover_protocol::proc::Outcome::Incomplete { .. } => Err(true),
         _ => Err(false),
     }
 }
@@ -2918,12 +3266,24 @@ fn boot_ticks_now() -> Option<u64> {
 }
 
 /// Process group of `pid` from `/proc`, or `None` when it is gone or there is no `/proc`.
+#[cfg(not(windows))]
 fn proc_group(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    match crate::memory::group_of_stat(&stat)? {
+    // As bytes: the line carries the process's name, which need not be UTF-8
+    // (`memory::identity_of_stat`).
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    match crate::memory::group_of_stat(&String::from_utf8_lossy(&stat))? {
         pgid if pgid > 0 => Some(pgid as u32),
         _ => None,
     }
+}
+
+/// Windows has no process groups and no `/proc`: `None`, and a retired worker's processes are
+/// recognised by `in_retired_tree` alone. Not read: there `/proc/<pid>/stat` is a file at the
+/// current drive's root, which any local account may create, naming a retired worker's group
+/// for a process of its own.
+#[cfg(windows)]
+fn proc_group(_pid: u32) -> Option<u32> {
+    None
 }
 
 /// Whose a process holding VRAM is, as far as making room on a card goes.
@@ -2948,8 +3308,9 @@ enum PidOwner {
 /// Parent pid of `pid` from `/proc`, or `None` when the process is gone or there is no `/proc`.
 #[cfg(not(windows))]
 fn proc_parent(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    match crate::memory::parent_of_stat(&stat)? {
+    // As bytes, as in `proc_group`.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    match crate::memory::parent_of_stat(&String::from_utf8_lossy(&stat))? {
         ppid if ppid > 0 => Some(ppid as u32),
         _ => None,
     }
@@ -3224,6 +3585,10 @@ fn apps_we_can_attribute(
 /// Read one card and attribute its compute contexts. `None` when the card cannot be read, which every
 /// caller treats as "no opinion" and NOT as "full" or "empty".
 ///
+/// The card is the one at `pci_bus_id` where the slot has it, else the one at `device_index`
+/// (`smi_card_id`): a card that has left the bus then reads as unknown, not as the card that took
+/// its index.
+///
 /// `slot_pids` maps each live worker's PUBLISHED pid to its slot key. With an empty map, everything of
 /// ours reads as `unattributed` (or `draining`) — still ours, never foreign.
 ///
@@ -3232,35 +3597,43 @@ fn apps_we_can_attribute(
 /// as somebody else's and its slot would refuse its own next proof, indefinitely, telling the operator
 /// to close a process that is ours. No opinion is the honest answer, as for any other unreadable card.
 /// Windows' WDDM reports "[N/A]" for every process, so there the figures come from Windows' own
-/// per-process accounting instead (`windows_gpu_memory`).
+/// per-process accounting instead (`windows_gpu_memory`), and so do the processes `nvidia-smi` does
+/// not list at all (a worker at Low integrity in a job): read as unlisted, our own warm workers'
+/// memory was another program's, and SP1 claims were held for it for as long as they stayed warm.
 fn read_card_occupancy(
     device_index: u32,
+    pci_bus_id: Option<&str>,
     slot_pids: &HashMap<u32, String>,
 ) -> Option<CardOccupancy> {
+    let card_id = smi_card_id(device_index, pci_bus_id);
     // `memory.reserved` is not known to every driver, and an unknown field fails the whole query — so
     // ask without it before giving up on the card. But not after a HANG: see `nvidia_smi_query_outcome`.
     let (used_mib, total_mib, reserved_mib) = match nvidia_smi_query_outcome(
         "--query-gpu=memory.used,memory.total,memory.reserved",
-        device_index,
+        &card_id,
     ) {
         Ok(out) => parse_memory_row(&out)?,
         Err(true) => return None,
         Err(false) => parse_memory_row(&nvidia_smi_query(
             "--query-gpu=memory.used,memory.total",
-            device_index,
+            &card_id,
         )?)?,
     };
     // Unreadable compute apps attribute nothing to anyone, so everything in `used` reads as foreign:
     // the conservative direction. An empty list is also the normal answer for an idle card, so the
     // two cannot be told apart here and must be safe either way.
-    let apps = nvidia_smi_query("--query-compute-apps=pid,used_gpu_memory", device_index)
+    let apps = nvidia_smi_query("--query-compute-apps=pid,used_gpu_memory", &card_id)
         .map(|out| parse_compute_apps(&out));
     let apps_unread = apps.is_none();
     let apps = apps.unwrap_or_default();
     #[cfg(windows)]
     let apps = crate::windows_gpu_memory::fill_unreported(
         apps,
-        card_pci_bus_id(device_index).as_deref(),
+        pci_bus_id
+            .map(crate::discovery::normalize_pci_bus_id)
+            .filter(|pci| !pci.is_empty())
+            .or_else(|| card_pci_bus_id(device_index))
+            .as_deref(),
         used_mib,
     );
     let miner = std::process::id();
@@ -3354,7 +3727,7 @@ fn card_pci_bus_id(device_index: u32) -> Option<String> {
     {
         return Some(pci.clone());
     }
-    let pci = nvidia_smi_query("--query-gpu=pci.bus_id", device_index)
+    let pci = nvidia_smi_query("--query-gpu=pci.bus_id", &device_index.to_string())
         .map(|out| crate::discovery::normalize_pci_bus_id(out.trim()))
         .filter(|pci| !pci.is_empty())?;
     KNOWN
@@ -3744,6 +4117,10 @@ struct PendingSp1Cap {
     /// Record it for later runs once the program proves at `cap`: false when another program's
     /// memory grew while it ran out.
     record: bool,
+    /// The program is this miner's own (the benchmark suite), not a job's. Only then is a cap
+    /// written for later runs: a job's guest is the requester's, and could run the card out of
+    /// memory on purpose to lower it for good. A job's lowering holds for this run only.
+    own_program: bool,
     /// The slot's cap before, to undo it if the smaller size does not help.
     previous: Option<String>,
     previous_cap: Option<SlotSp1Cap>,
@@ -3835,11 +4212,6 @@ fn unix_now() -> u64 {
 /// More than this of growth in another program's memory, between a proof's admission and its
 /// running out, means the growth may be what ran out.
 const FOREIGN_GROWTH_TOLERANCE: u64 = 256 * 1024 * 1024;
-
-/// SP1 proofs in a row that may fail on a slot (`WorkerPool::sp1_prove_errors`) before its worker,
-/// and so its GPU server, is restarted. Two: one bad program costs no restart, and a server that
-/// can no longer prove costs two jobs rather than every job until the miner restarts.
-const SP1_PROVE_ERRORS_BEFORE_RECYCLE: u32 = 2;
 
 /// Whether an SP1 out-of-memory may be recorded as the card's (`PendingSp1Cap::record`): only when
 /// what another program held is known both when the proof was admitted and when it ran out, and did
@@ -4468,6 +4840,52 @@ fn is_intel_slot(key: &str) -> bool {
     key.split(':').nth(1) == Some("intel")
 }
 
+/// A risc0 GPU worker answered its warm-up (`warm_up_slot`) with a failure: its Groth16 proof on
+/// its card was admitted, ran, and did not give a receipt that verifies.
+#[derive(Debug)]
+struct WarmUpProofFailed {
+    key: String,
+    message: String,
+}
+
+impl std::fmt::Display for WarmUpProofFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "warm-up of {} failed: {}", self.key, self.message)
+    }
+}
+
+impl std::error::Error for WarmUpProofFailed {}
+
+/// Whether the failed warm-up `e` of `key` declines its slot (`WorkerPool::warm_up`): a risc0 CUDA
+/// or ROCm card whose own warm-up proof ran and failed ([`WarmUpProofFailed`]). Nothing else is held
+/// against the card: not a wait for it, a shortage of host or card memory, nor an install.
+fn declined_by_failed_warm_up(key: &str, e: &anyhow::Error) -> bool {
+    let mut parts = key.split(':');
+    parts.next() == Some(zkminer_prover_protocol::BACKEND_RISC0)
+        && matches!(parts.next(), Some("cuda" | "rocm"))
+        && e.is::<WarmUpProofFailed>()
+}
+
+/// Whether a failed proof's answer (`kind`, `message`) from a worker of `backend` says its SP1 server
+/// cannot run here (`SP1_SERVER_CANNOT_RUN`): what `WorkerPool::sp1_server_declined` checks with a
+/// fresh worker.
+fn says_sp1_server_cannot_run(backend: &str, kind: &ErrorKind, message: &str) -> bool {
+    backend == zkminer_prover_protocol::BACKEND_SP1
+        && matches!(kind, ErrorKind::Internal)
+        && message.contains(zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN)
+}
+
+/// Whether `key`'s warm-up proves on its card: every risc0 GPU worker's but Metal's proves one
+/// verified Groth16 receipt (`zkminer-prove-risc0`'s `warm_up`), and an Intel card's compiles its
+/// kernels doing so. Such a warm-up takes the card's guard like any other work on it.
+fn warm_up_proves_on_card(key: &str) -> bool {
+    let mut parts = key.split(':');
+    let (backend, tag) = (parts.next(), parts.next());
+    is_intel_slot(key)
+        || (backend == Some(zkminer_prover_protocol::BACKEND_RISC0)
+            && matches!(tag, Some("cuda" | "rocm")))
+}
+
 /// How long a backend's warm-up may take: SP1's circuit artifacts are ~8 GB to download, risc0's
 /// Groth16 component (v0.3.0, risc0 3.2) 2.6 GB (6.5 GB installed).
 pub const WARMUP_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -4480,6 +4898,76 @@ pub const WARMUP_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// host's setup would kill every setup there and never measure SP1 at all. `zkminer simulate` turns
 /// this off and sets its workers up itself (`WorkerPool::measure_setup_bound`).
 pub const SP1_MEASURE_SETUP_BOUND: Duration = Duration::from_secs(600);
+
+/// What the host-memory ledger is charged while a replacement SP1 measure worker is set up in the
+/// background (`WorkerPool::replace_measure_worker`): the set-up's measured 7.4 GB peak, rounded
+/// up. Less than a measurement's charge, which also covers the guest; here no guest runs.
+const SP1_MEASURE_SETUP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// How long the replacement of a measure worker waits for its slot: the request that ended the
+/// last worker lets the slot go as it returns, so a slot still held after this is in use (a
+/// request that started its own worker there, as one may when no replacement is under way).
+const MEASURE_REPLACE_SLOT_WAIT: Duration = Duration::from_secs(2);
+
+/// What replacing a used-up measure worker is taken to cost before one has been timed here
+/// ([`WorkerPool::measure_rebuild`]): an SP1 one builds its CPU prover again (38 s with five free
+/// cores, 160-173 s with one, see [`SP1_MEASURE_SETUP_BOUND`]); any other is a process start.
+const SP1_MEASURE_REBUILD_UNTIMED: Duration = Duration::from_secs(60);
+const MEASURE_RESPAWN_UNTIMED: Duration = Duration::from_secs(1);
+
+/// What the requests a thread made to dedicated measure workers cost beyond their own run, as
+/// [`take_measure_cost`] reads it: whose request used a worker up, and who waited for the set-up
+/// of a worker another request had used up. A measurement's submitter is charged the first and
+/// not the second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeasureCost {
+    /// Dedicated measure workers these requests were sent to. Each answers one request and is
+    /// then replaced, which for SP1 is its CPU prover built again ([`WorkerPool::measure_rebuild`]).
+    pub workers_used: u32,
+    /// Time these requests spent starting or setting up the worker they ran on: the replacement of
+    /// one an earlier request used up, which was not ready in time (no memory for its set-up in
+    /// the background, or no replacement under way).
+    pub set_up_inside: Duration,
+}
+
+impl MeasureCost {
+    /// Both costs added up.
+    pub fn add(&mut self, other: MeasureCost) {
+        self.workers_used = self.workers_used.saturating_add(other.workers_used);
+        self.set_up_inside = self.set_up_inside.saturating_add(other.set_up_inside);
+    }
+}
+
+thread_local! {
+    static MEASURE_COST: std::cell::Cell<MeasureCost> = const {
+        std::cell::Cell::new(MeasureCost {
+            workers_used: 0,
+            set_up_inside: Duration::ZERO,
+        })
+    };
+}
+
+/// The [`MeasureCost`] of the measure requests (`execute_cycles`, `derive_program_id`) this thread
+/// made since the last call, which counts from zero again. Read on the thread that made them,
+/// right after.
+pub fn take_measure_cost() -> MeasureCost {
+    MEASURE_COST.with(|c| c.take())
+}
+
+fn note_measure_cost(f: impl FnOnce(&mut MeasureCost)) {
+    MEASURE_COST.with(|c| {
+        let mut cost = c.get();
+        f(&mut cost);
+        c.set(cost);
+    });
+}
+
+/// Whether the set-up mark `mark` of a measure slot names the worker `pid` that started at
+/// `start` (as recorded at its spawn): a worker that got the pid of the one set up before it is
+/// another process, and is set up again.
+fn set_up_mark_is(mark: Option<&(u32, Option<u64>)>, pid: u32, start: Option<u64>) -> bool {
+    mark.is_some_and(|(p, s)| *p == pid && *s == start)
+}
 
 /// `~/.zkminer/locks` (`sp1_groth16_queue_dir`): on disk, owned by the miner, and the same for
 /// every worker it starts.
@@ -4744,9 +5232,16 @@ pub struct WorkerPool {
     memory_ledger: crate::memory::MemoryLedger,
     /// Backends whose one-time setup has completed on this host; see `warm_up`.
     warmed: Mutex<HashSet<String>>,
-    /// Measure slot key -> the pid of the worker in it whose setup has run; see
-    /// `set_up_measure_slot`. A respawned worker has another pid, so it is set up again.
-    measure_warm_pids: Mutex<HashMap<String, u32>>,
+    /// Measure slot key -> the worker in it whose setup has run, by pid and the start time recorded
+    /// at its spawn; see `set_up_measure_slot`. A respawned worker is another process, so it is set
+    /// up again, even when it got the pid of the last one.
+    measure_warm_pids: Mutex<HashMap<String, (u32, Option<u64>)>>,
+    /// Measure slots whose next worker is being started in the background
+    /// (`replace_measure_worker`): no request starts one of its own there meanwhile.
+    measure_replacing: Mutex<HashSet<String>>,
+    /// Per backend, how long its measure workers last took to start and to set up: what one used
+    /// up costs to replace ([`Self::measure_rebuild`]).
+    measure_rebuild_took: Mutex<HashMap<String, (Duration, Duration)>>,
     /// The bound on that setup inside a sizing request, or `None` for no setup there; see
     /// [`Self::measure_setup_bound`].
     measure_setup_bound: Option<Duration>,
@@ -4808,12 +5303,6 @@ pub struct WorkerPool {
     /// By slot key, since when the card has had room for a larger SP1 configuration than its worker
     /// runs at (`regrow_sp1_slots` acts once that has lasted [`SP1_REGROW_SETTLE`]).
     sp1_regrow_fits_since: Mutex<HashMap<String, Instant>>,
-    /// SP1 proofs in a row that failed on each slot, other than for its memory or its program
-    /// (`note_sp1_prove_error`). A proof's failure reaches the worker as its server's bare
-    /// "controller task failed", whatever went wrong inside, so a server left unable to prove (an
-    /// out-of-memory its fork did not report, say) failed every proof it was given while the
-    /// worker, which answered, was kept.
-    sp1_prove_errors: Mutex<HashMap<String, u32>>,
     /// Slots whose running proof Windows is paging off its card (`SpillWatch`), for the dashboard.
     /// Shared with each proof's watch thread; read without a slot's lock (`gpu_spills`).
     gpu_spills: Arc<Mutex<HashMap<String, GpuSpill>>>,
@@ -4832,9 +5321,10 @@ pub struct WorkerPool {
     /// making room and recycling both wait for VRAM to come back with the slot's pid already cleared.
     /// That respawned worker's `sp1-gpu-server` then outlives the miner, holding its VRAM.
     closing: AtomicBool,
-    /// Slot key -> the pid of the worker the outage recycle stopped there (`stop_slots`), until its
+    /// Slot key -> the worker the outage recycle stopped there (`stop_slots`), by its pid and its
+    /// start time (a pid alone is reused: on Windows within a few hundred starts), until its
     /// proof's death is reported as [`WorkerRecycled`] (`take_recycled`).
-    recycled: Mutex<HashMap<String, u32>>,
+    recycled: Mutex<HashMap<String, WorkerId>>,
     /// Last time `make_measure_room` recycled an idle same-backend prove worker to fit a measurement.
     /// The standalone global cooldown behind L5: consumed AT KILL TIME so concurrent measurements do
     /// not each evict, and a measurement flood cannot thrash the warm prover with re-warm churn. See
@@ -4910,16 +5400,23 @@ static ROUND_ROBIN: AtomicUsize = AtomicUsize::new(0);
 
 /// Why `WorkerPool::set_up_measure_slot` left a measure worker not set up. `gone`: the worker was
 /// already dead when asked, so nothing was attempted (a request maps that to `MeasureWorkerGone`,
-/// as a failed send of its own would be); otherwise `MeasureSetupFailed`.
+/// as a failed send of its own would be); `declined`: it exited saying it cannot run its backend on
+/// this host, and its slot is declined (`WorkerDeclined`); otherwise `MeasureSetupFailed`.
 struct MeasureSetupError {
     gone: bool,
+    declined: bool,
     message: String,
 }
 
 impl MeasureSetupError {
     /// The typed error a sizing request on `slot_key` returns for it.
     fn into_request_error(self, slot_key: &str) -> anyhow::Error {
-        if self.gone {
+        if self.declined {
+            anyhow::Error::new(zkminer_prover_protocol::types::WorkerDeclined {
+                slot_key: slot_key.to_string(),
+                every_candidate: false,
+            })
+        } else if self.gone {
             anyhow::Error::new(zkminer_prover_protocol::types::MeasureWorkerGone {
                 slot_key: slot_key.to_string(),
                 message: self.message,
@@ -5749,6 +6246,14 @@ impl WorkerPool {
     }
 }
 
+/// The longest estimate the card line takes for a job on a slot (`with_slot_estimates`), and the
+/// furthest ahead a proof's stage reports put its end (`eta_from_progress`): thirty days, which no
+/// deadline admits. A longer one is held to it, so that adding estimates to the clock
+/// (`finishes_in_time`, `better_card_soon_by`, a card's expected free time) stays far from what an
+/// `Instant` holds on every platform, whatever figure an estimate was made from: an estimate
+/// past it panicked the dispatch of every proof it was made for.
+pub const MAX_SLOT_ESTIMATE: Duration = Duration::from_secs(30 * 24 * 3600);
+
 thread_local! {
     /// How long the job being dispatched on this thread would take on each slot (by slot key), for
     /// `prove_min_vram`: set by `with_slot_estimates` around the call.
@@ -5759,7 +6264,14 @@ thread_local! {
 /// Run `f` (a `prove_min_vram` call) with `estimates`, how long the job would take on each slot by
 /// slot key: it is then started only on a slot where it can finish before its `abort_at`, and waits
 /// in the card line by its latest possible start. Without them every slot counts as fast enough.
-pub fn with_slot_estimates<R>(estimates: HashMap<String, Duration>, f: impl FnOnce() -> R) -> R {
+pub fn with_slot_estimates<R>(
+    mut estimates: HashMap<String, Duration>,
+    f: impl FnOnce() -> R,
+) -> R {
+    // Held to a time the clock can carry (`MAX_SLOT_ESTIMATE`).
+    for takes in estimates.values_mut() {
+        *takes = (*takes).min(MAX_SLOT_ESTIMATE);
+    }
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -5817,6 +6329,33 @@ pub fn with_job_tag<R>(tag: u64, f: impl FnOnce() -> R) -> R {
     JOB_TAG.with(|t| t.set(Some(tag)));
     let _clear = Clear;
     f()
+}
+
+thread_local! {
+    /// The flag of the job being dispatched on this thread that says its release point has passed
+    /// on the chain's clock (`ReleasePointScope`).
+    static RELEASE_POINT_PASSED: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, the job being dispatched on this thread (a `prove_min_vram` call) is cut, as at
+/// its `abort_at`, once `passed` is set. `abort_at` is an `Instant`, and the clock behind it stops
+/// while a virtual machine is paused or saved: a proof resumed after that would run on past the
+/// job's release point, to a slash instead of a release. The caller watches the chain's clock and
+/// sets `passed`.
+pub struct ReleasePointScope(());
+
+impl ReleasePointScope {
+    pub fn enter(passed: Arc<AtomicBool>) -> Self {
+        RELEASE_POINT_PASSED.with(|p| *p.borrow_mut() = Some(passed));
+        Self(())
+    }
+}
+
+impl Drop for ReleasePointScope {
+    fn drop(&mut self) {
+        RELEASE_POINT_PASSED.with(|p| p.borrow_mut().take());
+    }
 }
 
 thread_local! {
@@ -5894,6 +6433,8 @@ struct MemoryWaiter {
     commit: u64,
     /// Its whole RAM charge, `ram` plus what its worker holds: what the ledger reserves for it.
     peak: u64,
+    /// Its whole commit charge (Windows), `commit` plus what its worker has committed; 0 elsewhere.
+    commit_peak: u64,
 }
 
 impl MemoryWaiter {
@@ -5977,7 +6518,10 @@ fn slot_estimate(key: &str) -> Option<Duration> {
 /// either is unknown.
 fn finishes_in_time(key: &str, abort_at: Option<Instant>) -> bool {
     match (abort_at, slot_estimate(key)) {
-        (Some(abort), Some(takes)) => Instant::now() + takes <= abort,
+        // An end the clock cannot carry is after every deadline.
+        (Some(abort), Some(takes)) => Instant::now()
+            .checked_add(takes)
+            .is_some_and(|end| end <= abort),
         _ => true,
     }
 }
@@ -6020,7 +6564,10 @@ impl CardWaiter {
 fn affords_first(takes: Option<Duration>, latest_start: Option<Instant>, now: Instant) -> bool {
     match (takes, latest_start) {
         (_, None) => true,
-        (Some(takes), Some(latest)) => now + WORKER_SWITCH_COST + takes <= latest,
+        (Some(takes), Some(latest)) => now
+            .checked_add(WORKER_SWITCH_COST)
+            .and_then(|at| at.checked_add(takes))
+            .is_some_and(|end| end <= latest),
         (None, Some(_)) => false,
     }
 }
@@ -6165,16 +6712,23 @@ fn eta_from_progress(
             let counted = report.done.checked_sub(first).filter(|n| *n > 0)?;
             let spent = now.saturating_duration_since(began);
             let per_unit = spent.as_secs_f64() / f64::from(counted);
-            track.stark_secs = Some(Duration::from_secs_f64(per_unit * f64::from(report.done)));
+            // The counts are the worker's: what they extrapolate to is held to a time the clock
+            // can carry (`MAX_SLOT_ESTIMATE`).
+            let held = |secs: f64| {
+                Duration::try_from_secs_f64(secs)
+                    .map_or(MAX_SLOT_ESTIMATE, |d| d.min(MAX_SLOT_ESTIMATE))
+            };
+            track.stark_secs = Some(held(per_unit * f64::from(report.done)));
             if !report.total_final || report.total < report.done {
                 return None;
             }
-            let left = Duration::from_secs_f64(per_unit * f64::from(report.total - report.done));
-            Some(now + left + tail(track.stark_secs))
+            let left = held(per_unit * f64::from(report.total - report.done));
+            now.checked_add(left)?
+                .checked_add(tail(track.stark_secs).min(MAX_SLOT_ESTIMATE))
         }
         ProveStage::Finish => {
             let began = *track.finish_began.get_or_insert(now);
-            Some(began + tail(track.stark_secs))
+            began.checked_add(tail(track.stark_secs).min(MAX_SLOT_ESTIMATE))
         }
         _ => None,
     }
@@ -6234,6 +6788,8 @@ impl WorkerPool {
             memory_ledger: crate::memory::MemoryLedger::default(),
             warmed: Mutex::new(HashSet::new()),
             measure_warm_pids: Mutex::new(HashMap::new()),
+            measure_replacing: Mutex::new(HashSet::new()),
+            measure_rebuild_took: Mutex::new(HashMap::new()),
             measure_setup_bound: Some(SP1_MEASURE_SETUP_BOUND),
             sp1_groth16_helper: AtomicBool::new(false),
             workers: HashMap::new(),
@@ -6252,7 +6808,6 @@ impl WorkerPool {
             sp1_run_caps: Mutex::new(HashMap::new()),
             sp1_regrow_waits: Mutex::new(HashMap::new()),
             sp1_regrow_fits_since: Mutex::new(HashMap::new()),
-            sp1_prove_errors: Mutex::new(HashMap::new()),
             gpu_spills: Arc::new(Mutex::new(HashMap::new())),
             admitted_foreign: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "testing"))]
@@ -6284,6 +6839,27 @@ impl WorkerPool {
     /// Keep the learned host-memory figures in `path` (`host_peaks`): loaded now, so a restart
     /// charges each card what its proofs took, and written whenever one changes.
     pub fn use_host_peaks(&mut self, path: PathBuf) {
+        let (ram, commit) = Self::host_ceilings();
+        self.use_host_peaks_within(path, ram, commit);
+    }
+
+    /// What the host can admit of one proof: RAM (`memory::max_admissible_budget`) and commit (what
+    /// it can ever commit less the reserve), `u64::MAX` where not read. The bound learned figures
+    /// keep to (`raise_learned_after_shortage`, `use_host_peaks`).
+    fn host_ceilings() -> (u64, u64) {
+        let ram =
+            crate::memory::mem_total_bytes().map_or(u64::MAX, crate::memory::max_admissible_budget);
+        let commit = crate::memory::commit_figures().map_or(u64::MAX, |c| {
+            c.total
+                .saturating_sub(crate::memory::DEFAULT_HOST_RESERVE_BYTES)
+        });
+        (ram, commit)
+    }
+
+    /// `use_host_peaks` against host ceilings already read: a figure on record past what the host
+    /// can admit of one proof (an older build raised them without a bound) is capped there, said,
+    /// and the file rewritten, so it does not refuse its zkVM here for good.
+    fn use_host_peaks_within(&mut self, path: PathBuf, ram_ceiling: u64, commit_ceiling: u64) {
         // Each card's model now, by key: read before any proof holds a slot.
         let models: HashMap<String, String> = self
             .workers
@@ -6317,13 +6893,25 @@ impl WorkerPool {
             false
         });
         *self.card_models.lock().unwrap_or_else(|e| e.into_inner()) = models;
+        let mut capped = false;
         {
             let mut ram = self.learned_peaks.lock().unwrap_or_else(|e| e.into_inner());
             let mut commit = self
                 .learned_commit
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (card, figures) in cards {
+            for (card, mut figures) in cards {
+                let ram_capped = crate::memory::cap_learned(&mut figures.ram, ram_ceiling);
+                let commit_capped = crate::memory::cap_learned(&mut figures.commit, commit_ceiling);
+                if ram_capped || commit_capped {
+                    capped = true;
+                    tracing::info!(
+                        "{card}: host-memory figures on record were past what this host can give \
+                         one proof ({:.1} GiB of RAM, {:.1} GiB of commit): capped there",
+                        ram_ceiling as f64 / (1u64 << 30) as f64,
+                        commit_ceiling as f64 / (1u64 << 30) as f64,
+                    );
+                }
                 if !figures.ram.is_empty() {
                     ram.insert(card.clone(), figures.ram);
                 }
@@ -6333,6 +6921,9 @@ impl WorkerPool {
             }
         }
         self.host_peaks_path = Some(path);
+        if capped {
+            self.save_host_peaks();
+        }
     }
 
     /// The key a slot's learned figures are kept under: its zkVM and its card's PCI bus id
@@ -6350,6 +6941,11 @@ impl WorkerPool {
         let Some(path) = &self.host_peaks_path else {
             return;
         };
+        // One save at a time, the snapshot taken inside it: two proofs ending together (or a learn
+        // beside a raise) each wrote the file, and the one that finished last could carry the older
+        // snapshot.
+        static SAVING: Mutex<()> = Mutex::new(());
+        let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         let mut cards: HashMap<String, crate::host_peaks::Card> = HashMap::new();
         for (card, ram) in self
             .learned_peaks
@@ -6420,6 +7016,8 @@ impl WorkerPool {
     ///
     /// `record` is false when another program's memory on the card grew while the proof ran: the
     /// size was then not what ran out, so the card is lowered for this run but nothing is recorded.
+    /// `own_program` is true only for this miner's own benchmark suite: a job's program, which its
+    /// requester wrote, lowers the card for this run but is never recorded (`PendingSp1Cap`).
     fn lower_sp1_shard_cap(
         &self,
         key: &str,
@@ -6427,6 +7025,7 @@ impl WorkerPool {
         total: Option<u64>,
         program: u64,
         record: bool,
+        own_program: bool,
     ) -> bool {
         use zkminer_prover_protocol::types as t;
         if !matches!(slot.gpu_tag.as_str(), "cuda" | "rocm" | "intel") {
@@ -6526,6 +7125,7 @@ impl WorkerPool {
                     // elsewhere.
                     retry_here: record,
                     record,
+                    own_program,
                     previous,
                     previous_cap,
                 },
@@ -6540,10 +7140,15 @@ impl WorkerPool {
         let card = slot.gpu_name.as_deref().unwrap_or(key);
         let ran_at = ran_at.map_or_else(|| "the server's own".to_string(), |r| r.to_string());
         match run_only_for {
-            None => tracing::warn!(
+            None if own_program => tracing::warn!(
                 "{key}: SP1 ran out of GPU memory on {card} at a shard size of {ran_at}; retrying at \
                  {lower}, the card's shard size for the rest of this run (recorded for later runs if \
-                 the job proves there)"
+                 the benchmark completes there)"
+            ),
+            None => tracing::warn!(
+                "{key}: SP1 ran out of GPU memory on {card} at a shard size of {ran_at}; retrying at \
+                 {lower}, the card's shard size for the rest of this run (a job's program, so not \
+                 recorded for later runs)"
             ),
             Some(wait) => tracing::warn!(
                 "{key}: SP1 ran out of GPU memory on {card} at a shard size of {ran_at}; retrying at \
@@ -6610,7 +7215,8 @@ impl WorkerPool {
 
     /// An SP1 proof of `program` succeeded on `key`: if the slot was lowered a tier when that
     /// program ran out of GPU memory there, the smaller size is what it needed, so record it for
-    /// later runs (unless another program's memory was what ran out, see `lower_sp1_shard_cap`).
+    /// later runs (unless another program's memory was what ran out, or the program was a job's
+    /// rather than this miner's own benchmark, see `lower_sp1_shard_cap`).
     fn confirm_sp1_shard_cap(
         &self,
         key: &str,
@@ -6637,6 +7243,15 @@ impl WorkerPool {
                 "{key}: the job that ran out of GPU memory on {card} proved at a shard size of {}; \
                  not recorded for later runs, since what other programs hold on the card grew while \
                  it ran out, or could not be read",
+                pending.cap
+            );
+            return;
+        }
+        if !pending.own_program {
+            tracing::warn!(
+                "{key}: the job that ran out of GPU memory on {card} proved at a shard size of {}; \
+                 kept for this run only: a job's program is its requester's, so it never lowers the \
+                 card for later runs (a benchmark that runs out there records it)",
                 pending.cap
             );
             return;
@@ -7135,7 +7750,9 @@ impl WorkerPool {
                         // Our OTHER workers on the card are counted as free here, deliberately: see
                         // `CardOccupancy::available_if_ours_made_room`.
                         if let Some(idx) = device_index {
-                            if let Some(card) = read_card_occupancy(idx, &HashMap::new()) {
+                            if let Some(card) =
+                                read_card_occupancy(idx, pci_bus_id, &HashMap::new())
+                            {
                                 env.insert(
                                     zkminer_prover_protocol::types::CUDA_VRAM_AVAILABLE_BYTES_ENV
                                         .into(),
@@ -7419,6 +8036,18 @@ impl WorkerPool {
                 }
             }
         }
+        // The card the pin above selects today: every spawn checks that the worker sees it alone
+        // (`WorkerHandle::check_devices`), since a pin is an index and the cards are renumbered
+        // when one leaves the device list. An Apple GPU is not on PCI.
+        if let (Some(_), Some(pci)) = (device_index, pci_bus_id) {
+            let pci = crate::discovery::normalize_pci_bus_id(pci);
+            if matches!(gpu_tag, "cuda" | "rocm" | "intel") && !pci.is_empty() {
+                env.insert(
+                    zkminer_prover_protocol::types::GPU_PCI_BUS_ID_ENV.into(),
+                    pci,
+                );
+            }
+        }
         env
     }
 
@@ -7576,8 +8205,8 @@ impl WorkerPool {
             // at all, unlike the spawn-FAILURE path below which registers one with `handle: None`
             // precisely so `ensure_alive` can retry. So a transient dip — a `cargo build`, a
             // browser — silently cost that backend for the whole process lifetime, with no
-            // re-discovery; and with every backend refused, `backend_sources` reports Simulated,
-            // `sim_mode` turns on, and the miner claims jobs it has no prover for.
+            // re-discovery; and with every backend refused, the miner proves (and claims) nothing
+            // for the rest of the run.
             //
             // Concurrent PROOFS are what froze this box, and the ledger in `prove_on_slot` is the
             // layer that bounds them, with the PSI brake ahead of it and `oom_score_adj` plus the
@@ -7610,6 +8239,8 @@ impl WorkerPool {
                                 decline_retry: DeclineRetry::default(),
                                 proofs_since_spawn: 0,
                                 deaths_without_proof: 0,
+                                hangs_without_proof: 0,
+                                set_asides_without_proof: 0,
                                 last_use: None,
                             }),
                             vram_bytes: gpu_vram_bytes(
@@ -7620,7 +8251,7 @@ impl WorkerPool {
                             pci_bus_id: pci_bus_id.clone().filter(|b| !b.is_empty()),
                             pid: Arc::new(AtomicU32::new(worker_pid)),
                             pid_starttime: Arc::new(AtomicU64::new(
-                                crate::memory::pid_starttime(worker_pid).unwrap_or(0),
+                                crate::stop::start_of(worker_pid).unwrap_or(0),
                             )),
                             intentional_kill: Arc::new(AtomicBool::new(false)),
                             build,
@@ -7667,6 +8298,8 @@ impl WorkerPool {
                         last_spawn_error: Some(msg),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_use: None,
                     };
                     if let Some(reason) = declined {
@@ -7729,6 +8362,20 @@ impl WorkerPool {
                     "ZKMINER_RISC0_EXECUTE_MAX_RSS_BYTES".to_string(),
                     risc0_measure_rss.to_string(),
                 );
+                // It proves no job: no retention store to read, no segment directory to write.
+                menv.insert(crate::worker::NO_WITNESS_DIRS.to_string(), "1".to_string());
+                // Windows: its job's commit limit (`memory::measure_job_commit_limit`), which the
+                // RSS self-guard above does not give: a guest's allocation that is committed and
+                // not yet touched is in no working set. Carried across respawns.
+                #[cfg(windows)]
+                menv.insert(
+                    crate::worker::JOB_COMMIT_LIMIT.to_string(),
+                    crate::memory::measure_job_commit_limit(
+                        &backend,
+                        crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
+                    )
+                    .to_string(),
+                );
                 // A guest can see the keccak proof size (`sys_keccak` reports full by it), and the SDK
                 // reads it from the environment. A simulation measures the one run every reader can
                 // reproduce, whatever this host's environment says; a miner keeps its own setting.
@@ -7747,7 +8394,7 @@ impl WorkerPool {
                                 "Measure worker {mkey} ready (pid {worker_pid}, binary {})",
                                 path.display()
                             );
-                            let st = crate::memory::pid_starttime(worker_pid).unwrap_or(0);
+                            let st = crate::stop::start_of(worker_pid).unwrap_or(0);
                             (Some(h), worker_pid, st, 0, None)
                         }
                         Err(e) => {
@@ -7778,6 +8425,8 @@ impl WorkerPool {
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -7863,6 +8512,17 @@ impl WorkerPool {
                     )
                     .to_string(),
                 );
+                // Windows, for the same host buffers: its job's commit limit
+                // (`memory::measure_job_commit_limit`). Carried across respawns.
+                #[cfg(windows)]
+                menv.insert(
+                    crate::worker::JOB_COMMIT_LIMIT.to_string(),
+                    crate::memory::measure_job_commit_limit(
+                        &backend,
+                        crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
+                    )
+                    .to_string(),
+                );
                 let mkey = format!("{backend}:measure:{i}");
                 let (handle, pid, starttime, failures, last_failure) =
                     match WorkerHandle::spawn(&backend, &path, &menv) {
@@ -7872,7 +8532,7 @@ impl WorkerPool {
                                 "Measure worker {mkey} ready (pid {worker_pid}, binary {})",
                                 path.display()
                             );
-                            let st = crate::memory::pid_starttime(worker_pid).unwrap_or(0);
+                            let st = crate::stop::start_of(worker_pid).unwrap_or(0);
                             (Some(h), worker_pid, st, 0, None)
                         }
                         Err(e) => {
@@ -7901,6 +8561,8 @@ impl WorkerPool {
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -8129,7 +8791,10 @@ impl WorkerPool {
             .or_else(|| {
                 pool.iter().enumerate().find_map(|(i, e)| {
                     let sl = e.slot.try_lock().ok()?;
-                    (sl.handle.is_none() && Self::slot_dispatchable(&sl)).then_some((i, e, sl))
+                    (sl.handle.is_none()
+                        && Self::slot_dispatchable(&sl)
+                        && !self.measure_replacing(&format!("{backend}:measure:{i}")))
+                    .then_some((i, e, sl))
                 })
             });
         let Some((i, entry, mut slot)) = chosen else {
@@ -8141,11 +8806,11 @@ impl WorkerPool {
             tracing::debug!("{key}: could not start it to set it up: {e:#}");
             return false;
         }
-        let Some(pid) = slot.handle.as_ref().map(|h| h.pid()) else {
+        let Some(handle) = slot.handle.as_ref() else {
             return false;
         };
-        entry.publish_pid(pid);
-        if self.measure_slot_set_up(&key, pid) {
+        entry.publish_pid(handle.pid());
+        if self.measure_slot_set_up(&key, handle) {
             return true;
         }
         let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
@@ -8161,13 +8826,60 @@ impl WorkerPool {
             .is_ok()
     }
 
-    /// Whether the worker `pid` in measure slot `key` has run its setup (`set_up_measure_slot`).
-    fn measure_slot_set_up(&self, key: &str, pid: u32) -> bool {
-        self.measure_warm_pids
+    /// Whether the worker `handle` in measure slot `key` has run its setup (`set_up_measure_slot`).
+    fn measure_slot_set_up(&self, key: &str, handle: &WorkerHandle) -> bool {
+        set_up_mark_is(
+            self.measure_warm_pids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key),
+            handle.pid(),
+            handle.start_time(),
+        )
+    }
+
+    /// A worker of measure slot `key` took `spawn` to start, or `set_up` to set up: what the next
+    /// one costs ([`Self::measure_rebuild`]).
+    fn note_measure_rebuild(&self, key: &str, spawn: Option<Duration>, set_up: Option<Duration>) {
+        let backend = key.split(':').next().unwrap_or(key);
+        let untimed_set_up = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            SP1_MEASURE_REBUILD_UNTIMED
+        } else {
+            Duration::ZERO
+        };
+        let mut took = self
+            .measure_rebuild_took
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            == Some(&pid)
+            .unwrap_or_else(|e| e.into_inner());
+        let e = took
+            .entry(backend.to_string())
+            .or_insert((MEASURE_RESPAWN_UNTIMED, untimed_set_up));
+        if let Some(spawn) = spawn {
+            e.0 = spawn;
+        }
+        if let Some(set_up) = set_up {
+            e.1 = set_up;
+        }
+    }
+
+    /// What replacing a measure worker of `backend` that a request used up costs this host: how
+    /// long the last one took to start, and (SP1) to build its CPU prover; until one has been timed,
+    /// [`SP1_MEASURE_REBUILD_UNTIMED`] for SP1 and a second otherwise. A measurement's submitter is
+    /// charged this for each worker its requests used up ([`MeasureCost::workers_used`]): the
+    /// replacement runs after the request has returned, on nobody's clock, and a requester whose
+    /// guests end at once otherwise looked free while it kept the workers being rebuilt.
+    pub fn measure_rebuild(&self, backend: &str) -> Duration {
+        let took = self
+            .measure_rebuild_took
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match took.get(backend) {
+            Some((spawn, set_up)) => spawn.saturating_add(*set_up),
+            None if backend == zkminer_prover_protocol::BACKEND_SP1 => {
+                MEASURE_RESPAWN_UNTIMED.saturating_add(SP1_MEASURE_REBUILD_UNTIMED)
+            }
+            None => MEASURE_RESPAWN_UNTIMED,
+        }
     }
 
     /// Runs the one-time setup of the SP1 measure worker in `slot` (`WorkerCommand::Warmup`, which
@@ -8192,15 +8904,21 @@ impl WorkerPool {
         timeout: Duration,
         preempted: Option<&AtomicBool>,
     ) -> Result<(), MeasureSetupError> {
-        let Some(pid) = slot.handle.as_ref().map(|h| h.pid()) else {
+        let Some(identity) = slot.handle.as_ref().map(|h| (h.pid(), h.start_time())) else {
             return Err(MeasureSetupError {
                 gone: true,
+                declined: false,
                 message: "no live worker".to_string(),
             });
         };
-        if self.measure_slot_set_up(key, pid) {
+        if slot
+            .handle
+            .as_ref()
+            .is_some_and(|h| self.measure_slot_set_up(key, h))
+        {
             return Ok(());
         }
+        let started = Instant::now();
         static MEASURE_WARMUP_REQUEST: AtomicU64 = AtomicU64::new(1);
         // Disjoint from the other request ids (execute ids set the top bit, program-id ones the next).
         let request_id =
@@ -8209,16 +8927,11 @@ impl WorkerPool {
         let Some(handle) = slot.handle.as_mut() else {
             return Err(MeasureSetupError {
                 gone: true,
+                declined: false,
                 message: "no live worker".to_string(),
             });
         };
-        if let Err(e) = handle.send(&WorkerCommand::Warmup { request_id }) {
-            Self::mark_slot_dead(slot, entry);
-            return Err(MeasureSetupError {
-                gone: true,
-                message: format!("{e:#}"),
-            });
-        }
+        // Armed before the command is written, as every request's is.
         let watchdog = ProvingWatchdog::new(
             entry.pid.clone(),
             entry.pid_starttime.clone(),
@@ -8226,6 +8939,15 @@ impl WorkerPool {
             key.to_string(),
             entry.intentional_kill.clone(),
         );
+        if let Err(e) = handle.send(&WorkerCommand::Warmup { request_id }) {
+            drop(watchdog);
+            Self::mark_slot_dead(slot, entry);
+            return Err(MeasureSetupError {
+                gone: true,
+                declined: false,
+                message: format!("{e:#}"),
+            });
+        }
         let response = handle.recv();
         drop(watchdog);
         match response {
@@ -8234,23 +8956,33 @@ impl WorkerPool {
                 self.measure_warm_pids
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(key.to_string(), pid);
+                    .insert(key.to_string(), identity);
+                self.note_measure_rebuild(key, None, Some(started.elapsed()));
                 Ok(())
             }
             Ok(other) => {
-                tracing::warn!("{key}: its set-up answered {other:?}");
+                tracing::warn!("{key}: its set-up answered {}", other.describe());
                 Err(MeasureSetupError {
                     gone: false,
+                    declined: false,
                     message: "the worker refused to set up".to_string(),
                 })
             }
             Err(e) => {
+                let mut declined = false;
                 let message = if preempted.is_some_and(|p| p.load(Ordering::Acquire)) {
                     Self::mark_slot_dead(slot, entry);
                     "killed to free its memory for a claimed proof".to_string()
                 } else if entry.intentional_kill.load(Ordering::Acquire) {
                     Self::mark_slot_dead(slot, entry);
                     format!("not set up within {} s", timeout.as_secs())
+                } else if Self::worker_exited_declined(slot) {
+                    // Its own check failed (an SP1 measure worker runs its executor's canary here,
+                    // before any requester's guest reaches it): it cannot run its backend on this
+                    // host, which is nothing about the program that was waiting to be measured.
+                    Self::decline_slot(slot, entry, key);
+                    declined = true;
+                    "it cannot run its backend here".to_string()
                 } else {
                     Self::mark_slot_failed(slot, entry);
                     format!("died setting up: {e:#}")
@@ -8258,10 +8990,30 @@ impl WorkerPool {
                 tracing::warn!("{key}: {message}");
                 Err(MeasureSetupError {
                     gone: false,
+                    declined,
                     message,
                 })
             }
         }
+    }
+
+    /// [`Self::set_up_measure_slot`] inside a request, its time noted as the request's
+    /// [`MeasureCost::set_up_inside`]: setting up a worker that another request used up, whose
+    /// replacement could not be set up in the background, is that request's cost and not this
+    /// one's. (Nothing to do, for a worker set up already.)
+    fn set_up_measure_slot_noting(
+        &self,
+        key: &str,
+        slot: &mut WorkerSlot,
+        entry: &WorkerEntry,
+        timeout: Duration,
+        preempted: &AtomicBool,
+    ) -> Result<(), MeasureSetupError> {
+        let started = Instant::now();
+        let set_up = self.set_up_measure_slot(key, slot, entry, timeout, Some(preempted));
+        let took = started.elapsed();
+        note_measure_cost(|c| c.set_up_inside = c.set_up_inside.saturating_add(took));
+        set_up
     }
 
     /// How many of `backend`'s measure workers are running now (a busy one counts). 0 when it has
@@ -8329,10 +9081,13 @@ impl WorkerPool {
                 match entry.slot.try_lock() {
                     Ok(mut slot) => {
                         let alive = slot.handle.as_mut().map(|h| h.is_alive()).unwrap_or(false);
-                        // A dead-but-eligible slot is still "healthy": it will respawn
-                        // on the next dispatch. Without this, once a slot is retired the
-                        // brain stops claiming even after the cooldown clears it.
-                        if alive || Self::slot_eligible(&slot) {
+                        // A dead slot that is not retired is still "healthy": it will respawn on
+                        // the next dispatch. A retired one counts again only once a fresh worker
+                        // has started on it (`retry_cooled_retirements`), not on the clock alone:
+                        // a worker that can no longer start (its binary removed, another SDK's
+                        // build) would otherwise have a claimed job tested on it, and released at
+                        // the penalty, every cooldown.
+                        if alive || Self::slot_counts_healthy(&slot) {
                             return true;
                         }
                     }
@@ -8551,6 +9306,7 @@ impl WorkerPool {
         // W7-M10: a calibration measures the Mac at its idle tier, like a benchmark.
         Self::metal_idle_tier_for_benchmark(&mut slot, entry, key);
         self.ensure_alive(&mut slot, entry)?;
+        self.fresh_worker_for_figures(key, &mut slot, entry, "calibration")?;
         if let Some(h) = slot.handle.as_ref() {
             entry.publish_pid(h.pid());
         }
@@ -8564,15 +9320,8 @@ impl WorkerPool {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Worker not available for {key}"))?;
 
-        let request_id = po2 as u64;
-        if let Err(e) = handle.send(&WorkerCommand::CalibrateSegmentLimit { request_id, po2 }) {
-            Self::mark_slot_failed(&mut slot, entry);
-            return Err(e);
-        }
-
         // A calibration run is a full proof — reuse the benchmark timeout budget, or the sweep's
-        // limit when that is shorter.
-        let sent = Instant::now();
+        // limit when that is shorter. Armed before the command is written, as every request's is.
         let benchmark_timeout = self.benchmark_timeout_for(key);
         // The sweep's limit, when it is the deadline, is reported as `CalibrationTooSlow` below, not
         // as a proving timeout.
@@ -8595,6 +9344,12 @@ impl WorkerPool {
                 )
             }),
         };
+        let request_id = po2 as u64;
+        if let Err(e) = handle.send(&WorkerCommand::CalibrateSegmentLimit { request_id, po2 }) {
+            Self::mark_slot_failed(&mut slot, entry);
+            return Err(e);
+        }
+        let sent = Instant::now();
 
         let spill_watch = SpillWatch::new(
             entry.pid.clone(),
@@ -8655,20 +9410,29 @@ impl WorkerPool {
             }
         }
         match resp {
+            // The size is the one asked for, whatever the answer names; its cycles and seconds
+            // are held to what a proof measures (`benchmark::calibration_problem`), as a
+            // benchmark row's are: the sample is saved and sizes every later risc0 job.
             Ok(WorkerResponse::CalibrationResult {
-                po2,
                 segment_count,
                 total_cycles,
                 prove_duration_secs,
                 ..
             }) => {
+                if let Some(why) =
+                    crate::benchmark::calibration_problem(total_cycles, prove_duration_secs)
+                {
+                    return Err(anyhow::anyhow!(
+                        "{key}: its calibration result at po2 {po2} is not one a proof gives: {why}"
+                    ));
+                }
                 slot.consecutive_failures = 0;
                 Ok(crate::benchmark::Po2Sample {
                     po2,
                     total_cycles,
                     segment_count,
                     duration_secs: prove_duration_secs,
-                    throughput: total_cycles as f64 / prove_duration_secs.max(1e-9),
+                    throughput: total_cycles as f64 / prove_duration_secs,
                     vram_peak_bytes: (peak > 0).then_some(peak),
                     vram_available_bytes: available_at_start,
                     steady: false,
@@ -8699,7 +9463,8 @@ impl WorkerPool {
                 ))
             }
             Ok(other) => Err(anyhow::anyhow!(
-                "{key} sent an unexpected response to calibration: {other:?}"
+                "{key} sent an unexpected response to calibration: {}",
+                other.describe()
             )),
             Err(e) => {
                 if entry.intentional_kill.load(Ordering::Acquire) {
@@ -8773,9 +9538,11 @@ impl WorkerPool {
     /// RTX 4090 whose SP1 worker had no CUDA server beside it kept two AMD cards with working HIP
     /// servers from proving SP1 at all.
     ///
-    /// Then it warms each of the backend's other Intel cards, whose kernels are compiled per card
-    /// (see `ensure_warmed`), so none does it inside its first claimed proof; one that fails is
-    /// warmed before its first proof instead.
+    /// Then it warms each of the backend's other cards whose warm-up proves on the card
+    /// (`warm_up_proves_on_card`): every risc0 GPU card is checked with its own Groth16 proof, and an
+    /// Intel card compiles its kernels, so none does it inside its first claimed proof. A risc0 CUDA
+    /// or ROCm card whose own proof failed is declined (`declined_by_failed_warm_up`); any other
+    /// that fails is warmed before its first proof instead.
     pub fn warm_up(&self, backend: &str, timeout: Duration) -> Result<String> {
         let keys = self.warm_up_order(backend);
         if keys.is_empty() {
@@ -8787,7 +9554,10 @@ impl WorkerPool {
             tracing::info!("{backend}'s one-time setup ran on {key}");
         }
         self.mark_warmed(&key);
-        for other in keys.iter().filter(|k| **k != key && is_intel_slot(k)) {
+        for other in keys
+            .iter()
+            .filter(|k| **k != key && warm_up_proves_on_card(k))
+        {
             if self.slot_warmed(other) {
                 continue;
             }
@@ -8795,6 +9565,26 @@ impl WorkerPool {
                 Ok(done) => {
                     self.mark_warmed(other);
                     tracing::info!("{other} warmed up: {done}");
+                }
+                // A card whose own warm-up proof failed is not given the jobs that proof stands for:
+                // its slot is declined, and tried again with a fresh worker after the decline's wait.
+                Err(e) if declined_by_failed_warm_up(other, &e) => {
+                    if let Some(entry) = self.workers.get(other) {
+                        let mut slot = entry.slot.lock().unwrap_or_else(|p| p.into_inner());
+                        entry.clear_pid();
+                        if let Some(h) = slot.handle.as_mut() {
+                            h.shutdown();
+                        }
+                        Self::mark_slot_dead(&mut slot, entry);
+                        Self::note_decline(
+                            &mut slot,
+                            other,
+                            format!(
+                                "{}: its warm-up proof failed: {e:#}",
+                                zkminer_prover_protocol::types::WORKER_DECLINED
+                            ),
+                        );
+                    }
                 }
                 Err(e) => tracing::warn!(
                     "{other}: its warm-up failed, so it warms up before its first proof instead: {e:#}"
@@ -8825,7 +9615,7 @@ impl WorkerPool {
     fn slot_warmed(&self, key: &str) -> bool {
         let backend = key.split(':').next().unwrap_or(key);
         self.backend_warmed(backend)
-            && (!is_intel_slot(key)
+            && (!warm_up_proves_on_card(key)
                 || self
                     .warmed
                     .lock()
@@ -8840,7 +9630,7 @@ impl WorkerPool {
         let backend = key.split(':').next().unwrap_or(key);
         let mut warmed = self.warmed.lock().unwrap_or_else(|e| e.into_inner());
         warmed.insert(backend.to_string());
-        if is_intel_slot(key) {
+        if warm_up_proves_on_card(key) {
             warmed.insert(key.to_string());
         }
     }
@@ -8899,14 +9689,9 @@ impl WorkerPool {
         if_cold: bool,
     ) -> Result<String> {
         let backend = key.split(':').next().unwrap_or(key);
-        // An Intel card's warm-up is a proof (see `ensure_warmed`), so it takes the card's guard like
-        // any other work on it.
-        let gpu_lock = is_intel_slot(key).then(|| self.gpu_lock_for(key)).flatten();
-        let _gpu_guard =
-            Self::acquire_gpu_guard(gpu_lock.as_ref(), key, abort_at, Some(timeout), true)?;
-        if if_cold && self.slot_warmed(key) {
-            return Ok("already warmed up".to_string());
-        }
+        let proves = warm_up_proves_on_card(key);
+        // A risc0 warm-up proof (`warm_up_proves_on_card`): every risc0 GPU card's but Metal's.
+        let risc0_proof = proves && backend == zkminer_prover_protocol::BACKEND_RISC0;
         let entry = self
             .workers
             .get(key)
@@ -8914,14 +9699,13 @@ impl WorkerPool {
         // Inside a claimed proof (`ensure_warmed`), bounded like the proof's own take of the slot: a
         // cycle measurement on a prove slot holds it for up to two minutes without the card guard.
         let give_up_at = abort_at.map(|at| at.checked_sub(MIN_ABORT_START_BUDGET).unwrap_or(at));
-        let mut slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
-        // And what is left after the waits for the card and the slot, not what was left before.
-        let timeout = match give_up_at {
-            None => timeout,
-            Some(at) => match at.checked_duration_since(Instant::now()) {
-                Some(left) if !left.is_zero() => left.min(timeout),
-                _ => {
-                    return Err(anyhow::Error::new(
+        // What is left of `timeout` after the waits so far, not what was left before.
+        let left = |timeout: Duration| -> Result<Duration> {
+            match give_up_at {
+                None => Ok(timeout),
+                Some(at) => match at.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => Ok(left.min(timeout)),
+                    _ => Err(anyhow::Error::new(
                         zkminer_prover_protocol::types::ProofDeadlineReached {
                             detail: format!(
                                 "{key} has not warmed up, and too little of the job's time is \
@@ -8929,17 +9713,89 @@ impl WorkerPool {
                             ),
                             before_start: true,
                         },
-                    ))
-                }
-            },
+                    )),
+                },
+            }
         };
+        // A risc0 warm-up proof's card installs what it proves with first, holding neither the
+        // card's guard nor the slot: the download and the unpack can take most of an hour, and every
+        // proof on that card (SP1's too, which nothing would tell to go elsewhere) waits for the
+        // guard. The worker's own warm-up then finds it installed, and only its proof holds the card.
+        if risc0_proof && !(if_cold && self.slot_warmed(key)) {
+            let (path, spawn_env) = {
+                let slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
+                (slot.path.clone(), slot.spawn_env.clone())
+            };
+            let installed = crate::worker::install_artifacts_at_medium(
+                backend,
+                &path,
+                &spawn_env,
+                left(timeout)?,
+                &mut |step| self.set_setup_status(key, Some(step)),
+            );
+            self.set_setup_status(key, None);
+            let summary = installed.map_err(|e| {
+                e.context(format!(
+                    "{key}: what its warm-up proves with was not installed"
+                ))
+            })?;
+            tracing::info!("{key}: installed before its warm-up: {summary}");
+        }
+        // Then its proof takes the card's guard like any other work on it.
+        let gpu_lock = proves.then(|| self.gpu_lock_for(key)).flatten();
+        let card_wait = left(timeout)?;
+        let _gpu_guard =
+            Self::acquire_gpu_guard(gpu_lock.as_ref(), key, abort_at, Some(card_wait), true)
+                .map_err(|e| match abort_at {
+                    // Not in a claimed proof: no collateral to recover, and the warm-up is run
+                    // again before the card's first proof.
+                    None if e.is::<zkminer_prover_protocol::types::ProofDeadlineReached>() => {
+                        anyhow::anyhow!(
+                            "{key}: its warm-up waited {} min for its card, which other work \
+                             held all that time; it warms up before its first proof instead",
+                            card_wait.as_secs() / 60
+                        )
+                    }
+                    _ => e,
+                })?;
+        if if_cold && self.slot_warmed(key) {
+            return Ok("already warmed up".to_string());
+        }
+        // A risc0 warm-up proof is admitted as a proof of the default job size is: room made for it
+        // on the card (idle siblings recycled, as an SP1 server left from a proof holds most of a
+        // 12 GB card), refused while the card is short rather than run into a spill. Before this
+        // slot is taken, as in `prove_on_slot`: `check_vram_budget` takes it itself (`own_slot`),
+        // and the slot's mutex is not reentrant.
+        let _vram_budget = if risc0_proof {
+            self.check_vram_budget(
+                key,
+                abort_at,
+                Some(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2),
+            )?
+        } else {
+            None
+        };
+        let mut slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
+        let timeout = left(timeout)?;
 
         // Building SP1's stripped circuit reads the full one, as much host memory as a proof's
         // wrap, so it is charged like one. No GPU work: no per-card guard or VRAM budget.
-        let _memory_reservation = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        // A risc0 warm-up proof is charged as a proof at the default job size.
+        let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
             let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
-            let want = crate::memory::SP1_WARMUP_PEAK_BYTES
-                .min(crate::memory::max_admissible_budget(total));
+            Some(
+                crate::memory::SP1_WARMUP_PEAK_BYTES
+                    .min(crate::memory::max_admissible_budget(total)),
+            )
+        } else if risc0_proof {
+            Some(self.expected_host_peak_at_po2(
+                backend,
+                Some(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2),
+            ))
+        } else {
+            None
+        };
+        let _memory_reservation = if let Some(want) = want {
             match self.reserve_host_memory(want, key) {
                 Some(r) => Some(r),
                 None => {
@@ -9014,12 +9870,24 @@ impl WorkerPool {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Worker not available for {key}"))?;
 
+        // A warm-up proof whose card starts paging its memory out is stopped as a proof is
+        // (`SpillWatch`), and answered as the card's shortage, which is waited out and retried soon.
+        let spill_watch = risc0_proof.then(|| {
+            SpillWatch::new(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                entry
+                    .pci_bus_id
+                    .as_deref()
+                    .map(crate::discovery::normalize_pci_bus_id),
+                key.to_string(),
+                entry.intentional_kill.clone(),
+                self.gpu_spills.clone(),
+            )
+        });
         static WARMUP_REQUEST: AtomicU64 = AtomicU64::new(1);
         let request_id = WARMUP_REQUEST.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = handle.send(&WorkerCommand::Warmup { request_id }) {
-            Self::mark_slot_failed(&mut slot, entry);
-            return Err(e);
-        }
+        // Armed before the command is written, as every request's is.
         let _watchdog = ProvingWatchdog::new(
             entry.pid.clone(),
             entry.pid_starttime.clone(),
@@ -9027,6 +9895,14 @@ impl WorkerPool {
             key.to_string(),
             entry.intentional_kill.clone(),
         );
+        if let Err(e) = handle.send(&WorkerCommand::Warmup { request_id }) {
+            if entry.intentional_kill.load(Ordering::Acquire) {
+                Self::mark_slot_dead(&mut slot, entry);
+            } else {
+                Self::mark_slot_failed(&mut slot, entry);
+            }
+            return Err(e);
+        }
         let mut logged_step: Option<String> = None;
         let response = loop {
             match handle.recv() {
@@ -9080,6 +9956,9 @@ impl WorkerPool {
                 Self::mark_slot_failed(&mut slot, entry);
             }
         }
+        if let Some(evicted_mib) = spill_watch.as_ref().and_then(SpillWatch::stopped) {
+            return Err(self.spill_shortage(key, evicted_mib));
+        }
         match response? {
             WorkerResponse::WarmupDone {
                 summary,
@@ -9092,8 +9971,17 @@ impl WorkerPool {
                 }
                 Ok(summary)
             }
+            WorkerResponse::Error { message, .. } if risc0_proof => {
+                Err(anyhow::Error::new(WarmUpProofFailed {
+                    key: key.to_string(),
+                    message,
+                }))
+            }
             WorkerResponse::Error { message, .. } => bail!("warm-up of {key} failed: {message}"),
-            other => bail!("Unexpected response from {key} to Warmup: {other:?}"),
+            other => bail!(
+                "Unexpected response from {key} to Warmup: {}",
+                other.describe()
+            ),
         }
     }
 
@@ -9231,22 +10119,87 @@ impl WorkerPool {
         }
     }
 
+    /// Replaces the slot's worker with a fresh one before a `what` (a benchmark or a calibration)
+    /// when it has been sent a requester's guest.
+    ///
+    /// What the worker answers here is saved and prices every later job on its card, of every
+    /// submitter, past this run. A guest may take over the worker that runs it, so those figures
+    /// are asked of a worker that has run none. One that has only answered the miner's own
+    /// commands is kept: a benchmark after a start, or after another, pays for no extra start.
+    fn fresh_worker_for_figures(
+        &self,
+        key: &str,
+        slot: &mut WorkerSlot,
+        entry: &WorkerEntry,
+        what: &str,
+    ) -> Result<()> {
+        if !slot.handle.as_ref().is_some_and(|h| h.was_sent_a_guest()) {
+            return Ok(());
+        }
+        tracing::info!(
+            "{key}: starting a fresh worker for the {what}: its figures price every later job, \
+             and this worker has run requesters' guests"
+        );
+        // Read with the worker alive and credited: what must be back before the next one starts.
+        let before = self.read_card(key).map(|c| c.available_to(key));
+        // PID first: the kill reaps, after which the number may be reused.
+        entry.clear_pid();
+        if let Some(h) = slot.handle.as_mut() {
+            h.retire();
+        }
+        Self::mark_slot_dead(slot, entry);
+        self.await_own_vram_release(key, before, None);
+        self.ensure_alive(slot, entry)?;
+        Ok(())
+    }
+
     /// Sends one `Benchmark` request, proving at `po2` (risc0), and waits for its answer: `Err`
     /// when the worker stopped answering, `Ok(Err)` with its message when it answered with an
-    /// error.
+    /// error, or with rows that are not ones a benchmark of `programs` gives
+    /// (`benchmark::checked_benchmark_rows`: the rows returned are the checked ones).
+    ///
+    /// `on_progress(row, index, total)` is called once for each program asked for, with its
+    /// checked row and its place in the request, when the worker reports it done: a row for a
+    /// program not asked for, a second one for the same program or one that fails the check is
+    /// passed over, and more rows than programs fail the read (`WorkerHandle::recv_benchmark`).
     fn benchmark_request(
         handle: &mut WorkerHandle,
         programs: Vec<zkminer_prover_protocol::BenchmarkProgramSpec>,
         po2: Option<u8>,
         on_progress: &dyn Fn(&BenchmarkEntry, u32, u32),
     ) -> Result<std::result::Result<Vec<BenchmarkEntry>, (ErrorKind, String)>> {
+        let backend = handle.backend.clone();
+        let asked = programs.clone();
         handle.send(&WorkerCommand::Benchmark { programs, po2 })?;
-        Ok(match handle.recv_benchmark(on_progress)? {
-            WorkerResponse::BenchmarkResult { results } => Ok(results),
+        let reported = std::cell::RefCell::new(Vec::<usize>::new());
+        let total = asked.len() as u32;
+        let answer = handle.recv_benchmark(asked.len(), &|row, _, _| {
+            let Some(at) = asked.iter().position(|s| s.name == row.program_name) else {
+                return;
+            };
+            if reported.borrow().contains(&at) {
+                return;
+            }
+            if let Ok(row) = crate::benchmark::checked_benchmark_row(&backend, &asked[at], row) {
+                reported.borrow_mut().push(at);
+                on_progress(&row, at as u32 + 1, total);
+            }
+        })?;
+        Ok(match answer {
+            WorkerResponse::BenchmarkResult { results } => {
+                crate::benchmark::checked_benchmark_rows(&backend, &asked, &results).map_err(
+                    |why| {
+                        (
+                            ErrorKind::ProtocolError,
+                            format!("its answer is not one a benchmark gives ({why})"),
+                        )
+                    },
+                )
+            }
             WorkerResponse::Error { kind, message, .. } => Err((kind, message)),
             other => Err((
                 ErrorKind::ProtocolError,
-                format!("unexpected response {other:?}"),
+                format!("unexpected response {}", other.describe()),
             )),
         })
     }
@@ -9379,6 +10332,7 @@ impl WorkerPool {
         self.sp1_benchmark_clean_level(key, &mut slot, entry);
         Self::metal_idle_tier_for_benchmark(&mut slot, entry, key);
         self.ensure_alive(&mut slot, entry)?;
+        self.fresh_worker_for_figures(key, &mut slot, entry, "benchmark")?;
 
         // Update external PID after ensure_alive (may have respawned)
         if let Some(h) = slot.handle.as_ref() {
@@ -9430,11 +10384,7 @@ impl WorkerPool {
             });
         slot.note_used(UseKind::Other);
         if requests.broken {
-            if entry.intentional_kill.load(Ordering::Acquire) {
-                Self::mark_slot_dead(&mut slot, entry);
-            } else {
-                Self::mark_slot_failed(&mut slot, entry);
-            }
+            Self::clear_after_own_command(&mut slot, entry, key);
         }
         // A rate measured while the card was paged would be saved and planned with: not kept.
         if let Some(evicted_mib) = spill_watch.stopped() {
@@ -9711,6 +10661,17 @@ impl WorkerPool {
                     if slot.handle.is_some() || self.closing.load(Ordering::SeqCst) {
                         continue;
                     }
+                    // A slot set aside (three failed starts, or three proofs its worker died or
+                    // hung in) stays set aside: a benchmark is not evidence the card works again,
+                    // and clearing its count would hand it the next jobs at once. Its cooldown's
+                    // retry brings it back (`retry_cooled_retirements`).
+                    if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {
+                        tracing::info!(
+                            "Not respawning GPU worker {key} after benchmarks: it is set aside \
+                             until its cooldown's retry"
+                        );
+                        continue;
+                    }
                     tracing::info!("Respawning GPU worker {key} after benchmarks");
                     slot.consecutive_failures = 0;
                     slot.last_failure = None;
@@ -9861,6 +10822,7 @@ impl WorkerPool {
         self.sp1_benchmark_clean_level(key, &mut slot, entry);
         Self::metal_idle_tier_for_benchmark(&mut slot, entry, key);
         self.ensure_alive(&mut slot, entry)?;
+        self.fresh_worker_for_figures(key, &mut slot, entry, "benchmark")?;
 
         // Update external PID after ensure_alive (may have respawned)
         if let Some(h) = slot.handle.as_ref() {
@@ -9928,11 +10890,7 @@ impl WorkerPool {
             Self::run_benchmark_requests(handle, key, po2, &cb, &warmed, &|| clock.touch());
         slot.note_used(UseKind::Other);
         if requests.broken {
-            if entry.intentional_kill.load(Ordering::Acquire) {
-                Self::mark_slot_dead(&mut slot, entry);
-            } else {
-                Self::mark_slot_failed(&mut slot, entry);
-            }
+            Self::clear_after_own_command(&mut slot, entry, key);
         }
         // A rate measured while the card was paged would be saved and planned with: not kept.
         if let Some(evicted_mib) = spill_watch.stopped() {
@@ -10227,6 +11185,17 @@ impl WorkerPool {
                     if slot.handle.is_some() || self.closing.load(Ordering::SeqCst) {
                         continue;
                     }
+                    // A slot set aside (three failed starts, or three proofs its worker died or
+                    // hung in) stays set aside: a benchmark is not evidence the card works again,
+                    // and clearing its count would hand it the next jobs at once. Its cooldown's
+                    // retry brings it back (`retry_cooled_retirements`).
+                    if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {
+                        tracing::info!(
+                            "Not respawning GPU worker {key} after benchmarks: it is set aside \
+                             until its cooldown's retry"
+                        );
+                        continue;
+                    }
                     tracing::info!("Respawning GPU worker {key} after benchmarks");
                     slot.consecutive_failures = 0;
                     slot.last_failure = None;
@@ -10311,11 +11280,15 @@ impl WorkerPool {
         // `execute_cycles`), so when one exists its liveness — not the prove pool's — is what gates
         // the measure path. Report live-and-idle OR down-but-revivable, matching the prove-pool arm.
         if let Some(pool) = self.measure_workers.get(backend) {
-            // ANY measure worker live-and-idle OR down-but-revivable gates the measure path.
-            return pool.iter().any(|e| {
-                e.slot
-                    .try_lock()
-                    .is_ok_and(|sl| sl.handle.is_some() || Self::slot_dispatchable(&sl))
+            // ANY measure worker live-and-idle OR down-but-revivable gates the measure path. A
+            // slot whose next worker is being started in the background is neither: no request
+            // starts one there meanwhile (`measure_slot`).
+            return pool.iter().enumerate().any(|(i, e)| {
+                e.slot.try_lock().is_ok_and(|sl| {
+                    sl.handle.is_some()
+                        || (Self::slot_dispatchable(&sl)
+                            && !self.measure_replacing(&format!("{backend}:measure:{i}")))
+                })
             });
         }
         self.keys_for_prefix(backend).iter().any(|k| {
@@ -10367,25 +11340,55 @@ impl WorkerPool {
             anyhow::bail!("no worker registered for backend '{backend}'");
         }
 
+        // A dedicated measure worker runs one request that carries a requester's bytes and is
+        // ended (`end_used_measure_worker`). Should one that was sent such a request ever be found
+        // in a slot, it is ended here rather than asked again: its slot is then one to revive.
+        if self.measure_workers.contains_key(backend) {
+            for (k, e) in &candidates {
+                if let Ok(mut sl) = e.slot.try_lock() {
+                    if sl.handle.as_ref().is_some_and(|h| h.was_sent_a_guest()) {
+                        tracing::warn!("{k}: its worker was sent a guest before; starting another");
+                        e.clear_pid();
+                        if let Some(h) = sl.handle.as_mut() {
+                            h.retire();
+                        }
+                        sl.handle = None;
+                    }
+                }
+            }
+        }
+
         // Try EVERY candidate, not just the first. `try_lock` never blocks — a busy worker is
         // proving and a sizing measurement must never queue behind one — but taking only the first
         // meant a rig whose first GPU was busy never measured at all, even with the second one idle.
         // (With a dedicated measure worker there is one candidate; the scan still applies cleanly.)
+        // SP1: a worker that has built its CPU prover first, so a request does not build one while
+        // a worker that has sits idle.
+        let set_up_first = backend == zkminer_prover_protocol::BACKEND_SP1
+            && self.measure_workers.contains_key(backend);
         let (key, entry, slot) = {
             let mut found = None;
+            let mut not_set_up = None;
             for (k, e) in &candidates {
                 let e = *e;
                 // Skip a slot with no live worker rather than fail on it, for the reason given on
                 // `has_idle_worker`: stopping at the first lockable slot failed every measurement
                 // while a recycled `risc0:cuda:0` sorted ahead of a live `risc0:cuda:1`.
                 if let Ok(sl) = e.slot.try_lock() {
-                    if sl.handle.is_some() {
-                        found = Some((k.clone(), e, sl));
-                        break;
+                    let Some(h) = sl.handle.as_ref() else {
+                        continue;
+                    };
+                    if set_up_first && !self.measure_slot_set_up(k, h) {
+                        if not_set_up.is_none() {
+                            not_set_up = Some((k.clone(), e, sl));
+                        }
+                        continue;
                     }
+                    found = Some((k.clone(), e, sl));
+                    break;
                 }
             }
-            match found {
+            match found.or(not_set_up) {
                 Some(f) => f,
                 None => {
                     // No LIVE candidate — but a claim now requires a measurement and a measurement
@@ -10397,14 +11400,33 @@ impl WorkerPool {
                     // VRAM eviction — just a respawn, which `ensure_alive` does with its own
                     // backoff/failure accounting that prevents thrash.
                     let mut revived = None;
+                    let dedicated = self.measure_workers.contains_key(backend);
                     for (k, e) in &candidates {
                         let e = *e;
+                        // Not a measure slot whose next worker is being started in the background:
+                        // a second start there would be thrown away (`replace_measure_worker`).
+                        if dedicated && self.measure_replacing(k) {
+                            continue;
+                        }
                         if let Ok(mut sl) = e.slot.try_lock() {
                             // Only revive a DOWN slot that is actually dispatchable: a declined /
                             // retired / in-backoff slot would just re-decline or bail in `respawn`,
                             // reintroducing the handshake churn `slot_eligible` guards against.
                             if sl.handle.is_none() && Self::slot_dispatchable(&sl) {
-                                match self.ensure_alive(&mut sl, e) {
+                                let started = Instant::now();
+                                let alive = self.ensure_alive(&mut sl, e);
+                                if dedicated {
+                                    // The start of a worker an earlier request used up: not this
+                                    // request's to pay for.
+                                    let took = started.elapsed();
+                                    note_measure_cost(|c| {
+                                        c.set_up_inside = c.set_up_inside.saturating_add(took)
+                                    });
+                                    if alive.is_ok() {
+                                        self.note_measure_rebuild(k, Some(took), None);
+                                    }
+                                }
+                                match alive {
                                     Ok(_) => {
                                         if let Some(h) = sl.handle.as_ref() {
                                             e.publish_pid(h.pid());
@@ -10461,23 +11483,27 @@ impl WorkerPool {
     /// Re-prove a risc0 proof's succinct receipt (`ProofOutput::succinct`) with the Keccak
     /// identity stage on the CPU unit (protocol 20), its query proof of work searched from
     /// `pow_start`, holding the unit's host-memory charge (`pq_unit::UNIT_RSS_BYTES`) for it.
-    /// `expected` is the host's `pq_params_digest`; the unit's answer is unverified.
+    /// `expected` is the host's `pq_params_digest`; the unit's answer is unverified. The unit gets
+    /// `limit` once it works on this job ([`crate::pq_unit::PqUnit::rewrap`]); waiting for it and
+    /// for the charge spends none of that, and ends only at the Keccak stage's deadline `stage`.
     pub fn rewrap_keccak(
         &self,
         expected: [u8; 32],
         succinct: &[u8],
         pow_start: u64,
-        timeout: Duration,
+        stage: crate::slept::Deadline,
+        need: Duration,
+        limit: Duration,
     ) -> anyhow::Result<crate::pq_unit::Rewrapped> {
         const KEY: &str = "risc0:pq-unit";
-        let started = Instant::now();
-        // The charge: waits (bounded by the timeout) rather than over-commit the host's RAM.
-        let _charge = loop {
+        // The charge, once the unit is this job's: waited for (to the stage's deadline, as a
+        // proof's admission waits for the host) rather than over-commit the host's RAM.
+        let charge = |stage: &crate::slept::Deadline, need: Duration| loop {
             if let Some(r) = self.reserve_host_memory(crate::pq_unit::UNIT_RSS_BYTES, KEY) {
-                break r;
+                break Ok(r);
             }
-            if started.elapsed() + Duration::from_secs(2) >= timeout {
-                return Err(anyhow::Error::new(
+            if stage.remaining() <= need + Duration::from_secs(2) {
+                break Err(anyhow::Error::new(
                     zkminer_prover_protocol::types::HostMemoryShortage {
                         kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
                         attempted: false,
@@ -10490,14 +11516,11 @@ impl WorkerPool {
             }
             std::thread::sleep(Duration::from_secs(2));
         };
-        let relay =
-            |state: [u8; 32], bits: u32, start: u64| self.grind_on_idle_card(state, bits, start);
+        let relay = |state: [u8; 32], bits: u32, start: u64, run: &crate::slept::Deadline| {
+            self.grind_on_idle_card(state, bits, start, run)
+        };
         self.pq_unit.rewrap(
-            expected,
-            succinct,
-            pow_start,
-            timeout.saturating_sub(started.elapsed()),
-            &relay,
+            expected, succinct, pow_start, stage, need, limit, charge, &relay,
         )
     }
 
@@ -10507,8 +11530,19 @@ impl WorkerPool {
     /// 2^36-nonce limit and a 90 s watchdog. A worker without a kernel (an older build, Intel on
     /// Windows, or one outside Linux and Windows) refuses and is not asked again. `None` when every card is busy or none answers: the unit then grinds on its CPU. A
     /// card that fails is skipped for the rest of the miner's run. `ZKMINER_PQ_GPU_GRIND=0` turns the
-    /// relay off.
-    fn grind_on_idle_card(&self, state: [u8; 32], bits: u32, start: u64) -> Option<(u64, String)> {
+    /// relay off. The whole search, over every card it tries, ends by `run` (the Rewrap's
+    /// deadline, when the unit's watchdog kills it): a card's watchdog fires there at the latest,
+    /// and no card is tried with less than `MIN_CARD_GRIND` of it left, so a hung card holds
+    /// the job's stage, and the release behind it, no longer than the stage allows.
+    fn grind_on_idle_card(
+        &self,
+        state: [u8; 32],
+        bits: u32,
+        start: u64,
+        run: &crate::slept::Deadline,
+    ) -> Option<(u64, String)> {
+        /// The least of the Rewrap's time a card search is started with (a search takes 1–50 s).
+        const MIN_CARD_GRIND: Duration = Duration::from_secs(10);
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         static DEMOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
         if std::env::var("ZKMINER_PQ_GPU_GRIND").as_deref() == Ok("0") {
@@ -10523,6 +11557,12 @@ impl WorkerPool {
             .collect();
         keys.sort();
         for key in keys {
+            // Too little of the Rewrap's time left for a card: the unit grinds on its CPU (or is
+            // about to be killed), and no card's worker is killed for nothing.
+            let left = run.remaining();
+            if left < MIN_CARD_GRIND {
+                return None;
+            }
             if DEMOTED
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -10539,6 +11579,16 @@ impl WorkerPool {
             };
             let request_id = 0x2000_0000_0000_0000 | NEXT.fetch_add(1, Ordering::Relaxed);
             entry.intentional_kill.store(false, Ordering::Release);
+            // Armed before the command is written, as every request's is: 90 s for a wedged
+            // kernel, and the Rewrap's own deadline at the latest.
+            let _watchdog = ProvingWatchdog::with_deadline(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                Duration::from_secs(90),
+                key.clone(),
+                entry.intentional_kill.clone(),
+                Some((Instant::now() + left, crate::slept::SleepMark::now())),
+            );
             if let Err(e) = handle.send(&WorkerCommand::Grind {
                 request_id,
                 state,
@@ -10550,13 +11600,6 @@ impl WorkerPool {
                 Self::mark_slot_failed(&mut slot, entry);
                 continue;
             }
-            let _watchdog = ProvingWatchdog::new(
-                entry.pid.clone(),
-                entry.pid_starttime.clone(),
-                Duration::from_secs(90),
-                key.clone(),
-                entry.intentional_kill.clone(),
-            );
             loop {
                 match handle.recv() {
                     Ok(WorkerResponse::GrindResult {
@@ -10588,6 +11631,16 @@ impl WorkerPool {
                         break;
                     }
                     Ok(_) => continue,
+                    // Ended at the Rewrap's deadline: the search took longer than the job had,
+                    // which says nothing of the card. No card is left time for.
+                    Err(_) if run.remaining() <= Duration::from_secs(1) => {
+                        tracing::warn!(
+                            "Keccak STARK: {key}'s proof-of-work search was stopped at the Keccak \
+                             stage's deadline"
+                        );
+                        Self::mark_slot_dead(&mut slot, entry);
+                        return None;
+                    }
                     Err(e) => {
                         tracing::warn!("Keccak STARK: {key} died during the proof of work: {e:#}");
                         DEMOTED
@@ -10644,7 +11697,7 @@ impl WorkerPool {
         // whose proofs the ledger already tracks, so it is exempt. Held across the Execute below.
         // (SP1's executor shares the guest's memory with its runner through memfds, which are host
         // RAM, charged here; `/dev/shm` is no longer involved and is not budgeted.)
-        let _measure_mem = if self.measure_workers.contains_key(backend) {
+        let (_measure_mem, measure_commit) = if self.measure_workers.contains_key(backend) {
             let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
             // Charge the measurement's worst-case host RSS, PER BACKEND (charge >= the enforced
             // ceiling in both cases), and recycle an idle prove worker of ANY backend to fit it:
@@ -10663,38 +11716,13 @@ impl WorkerPool {
             // the charge wedges mining once a server warms. A risc0 measure recycling the idle SP1
             // server is sound — a CPU execute needs no SP1 state — and mirrors how a risc0 PROOF frees
             // room. Cooldown-gated, so a flood cannot thrash the prover.
-            let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
-                let set_up = slot
+            let set_up = backend == zkminer_prover_protocol::BACKEND_SP1
+                && slot
                     .handle
                     .as_ref()
-                    .is_some_and(|h| self.measure_slot_set_up(key, h.pid()));
-                crate::memory::sp1_measure_charge_bytes(total, set_up)
-            } else {
-                crate::memory::RISC0_EXECUTE_PEAK_BYTES
-                    .min(crate::memory::max_admissible_budget(total))
-            };
-            // Speculative work does not take memory a claimed proof is waiting for.
-            if let Some(kept) = self.measure_held_for_waiter(key, want) {
-                return Err(kept);
-            }
-            let reservation = self
-                .reserve_host_memory(want, key)
-                .or_else(|| self.make_measure_room(key, want));
-            match reservation {
-                Some(r) => Some(r),
-                None => {
-                    return Err(anyhow::Error::new(
-                        zkminer_prover_protocol::types::HostMemoryShortage {
-                            kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
-                            attempted: false,
-                            slot_key: key.to_string(),
-                            needed: want,
-                            reserved: self.reserved_host_memory(),
-                            available: crate::memory::mem_available_bytes().unwrap_or(0),
-                        },
-                    ));
-                }
-            }
+                    .is_some_and(|h| self.measure_slot_set_up(key, h));
+            let (charge, commit) = self.reserve_measure_charge(key, backend, total, set_up)?;
+            (Some(charge), commit)
         } else if matches!(backend, "risc0" | "openvm") {
             // FALLBACK: risc0/openvm with NO dedicated measure pool provisioned (its binary was not
             // discovered, or openvm which stays on the in-process path) measure IN-PROCESS on their
@@ -10719,7 +11747,7 @@ impl WorkerPool {
                 return Err(kept);
             }
             match self.reserve_host_memory(want, key) {
-                Some(r) => Some(r),
+                Some(r) => (Some(r), 0),
                 None => {
                     return Err(anyhow::Error::new(
                         zkminer_prover_protocol::types::HostMemoryShortage {
@@ -10734,7 +11762,7 @@ impl WorkerPool {
                 }
             }
         } else {
-            None
+            (None, 0)
         };
 
         // Register this measurement as PREEMPTIBLE for exactly the duration of the Execute below. A
@@ -10757,6 +11785,7 @@ impl WorkerPool {
                 generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 preempt: preempt.clone(),
                 host_bytes: _measure_mem.as_ref().map(|r| r.bytes()).unwrap_or(0),
+                commit_bytes: measure_commit,
                 cancel: None,
             };
             self.inflight_measures
@@ -10778,7 +11807,8 @@ impl WorkerPool {
             .filter(|_| backend == zkminer_prover_protocol::BACKEND_SP1)
             .filter(|_| self.measure_workers.contains_key(backend))
         {
-            if let Err(e) = self.set_up_measure_slot(key, &mut slot, entry, bound, Some(&preempt)) {
+            let set_up = self.set_up_measure_slot_noting(key, &mut slot, entry, bound, &preempt);
+            if let Err(e) = set_up {
                 if preempt.load(Ordering::Acquire) {
                     return Err(anyhow::Error::new(
                         zkminer_prover_protocol::types::MeasurePreempted {
@@ -10794,28 +11824,56 @@ impl WorkerPool {
         let Some(handle) = slot.handle.as_mut() else {
             anyhow::bail!("worker '{key}' has no live handle");
         };
-        if let Err(e) = handle.send(&WorkerCommand::Execute {
+        // Bound it the same way a proof is bounded: the watchdog ends the worker if the
+        // guest never terminates. Destructive, but the alternative is a wedged worker holding
+        // its slot forever, and the dispatcher already respawns on death. A guest that cannot
+        // be executed inside the budget is also one we must not claim. Armed before the command is
+        // written, so a worker that does not read it is ended as well (the write then fails).
+        let _watchdog = timeout.map(|t| {
+            ProvingWatchdog::new(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                t,
+                key.to_string(),
+                entry.intentional_kill.clone(),
+            )
+        });
+        // Windows: what the host's commit and this worker's job do while it measures, so that a
+        // death the host's shortage caused is told from one the measurement caused
+        // (`memory::measure_death_is_the_hosts`). Only on a measure worker, whose job holds this
+        // measurement and nothing else.
+        #[cfg(windows)]
+        let low_water = self.measure_workers.contains_key(backend).then(|| {
+            let pid = entry.pid.load(Ordering::Acquire);
+            (
+                crate::memory::job_commit_of(pid),
+                crate::memory::LowWater::start(Some((
+                    pid,
+                    entry.pid_starttime.load(Ordering::Acquire),
+                ))),
+            )
+        });
+        let sent = handle.send(&WorkerCommand::Execute {
             request_id,
             elf: elf.to_vec(),
             input_data: input_data.to_vec(),
             program_id,
             po2,
-        }) {
+        });
+        if sent.is_ok() && self.measure_workers.contains_key(backend) {
+            // Sent: this worker answers for this guest and no other, and is replaced.
+            note_measure_cost(|c| c.workers_used = c.workers_used.saturating_add(1));
+        }
+        if let Err(e) = sent {
             // The pipe is closed — the worker died (OOM-killed while idle between measurements, a
             // preempt kill that landed before the send, etc.). The live-candidate path selected this
             // slot on `handle.is_some()` WITHOUT a liveness probe, and revival is gated on
             // `handle.is_none()`, so a dead-but-Some handle would be re-selected every dispatch and
             // never respawned — wedging the backend's measuring until process restart. Clear the slot
             // so the next dispatch revives it either way. (A bare `?` here previously leaked the dead
-            // handle.) Unless it exited declined: then nothing revives it.
-            if slot.handle.as_mut().is_some_and(|h| h.exited_declined()) {
-                Self::decline_slot(&mut slot, entry, key);
-                return Err(anyhow::Error::new(
-                    zkminer_prover_protocol::types::WorkerDeclined {
-                        slot_key: key.to_string(),
-                    },
-                ));
-            }
+            // handle.) Whatever status it exited with: a slot is declined only where a command of
+            // the miner's own ends (the set-up above, `ensure_alive`), never on a request that
+            // carries a guest (`WorkerHandle::exited_declined`).
             Self::mark_slot_dead(&mut slot, entry);
             // DISTINGUISH the cause, exactly as the recv-failure handler and the recv-Ok arm do: a
             // COMMITTED proof can preempt this measurement in the narrow window between registering it
@@ -10841,20 +11899,6 @@ impl WorkerPool {
             ));
         }
 
-        // Bound it the same way a proof is bounded: the watchdog SIGKILLs the worker if the
-        // guest never terminates. Destructive, but the alternative is a wedged worker holding
-        // its slot forever, and the dispatcher already respawns on death. A guest that cannot
-        // be executed inside the budget is also one we must not claim.
-        let _watchdog = timeout.map(|t| {
-            ProvingWatchdog::new(
-                entry.pid.clone(),
-                entry.pid_starttime.clone(),
-                t,
-                key.to_string(),
-                entry.intentional_kill.clone(),
-            )
-        });
-
         // CLEAR THE SLOT on death. This was the one dispatch path that propagated an EOF without
         // touching the slot: the dead `WorkerHandle` stayed in place, so its child was never reaped
         // (a permanent zombie holding its stderr thread and pipe fd), and `entry.pid` kept
@@ -10864,6 +11908,18 @@ impl WorkerPool {
         let response = match handle.recv_proof(request_id, &None) {
             Ok(r) => r,
             Err(e) => {
+                // Windows: the commit limit on the worker's job refused it memory, and it died of
+                // that (a Rust allocation that fails aborts). The guest's doing, never the host's:
+                // a death like any other below, which the caller strikes as Linux strikes a
+                // measure worker its cgroup ended.
+                let limit_hit = handle.memory_limit_hit();
+                let e = match limit_hit {
+                    Some(limit) => {
+                        note_measure_limit_hit(key, limit);
+                        e.context(measure_limit_context(key, limit))
+                    }
+                    None => e,
+                };
                 if preempt.load(Ordering::Acquire) {
                     // A committed (claimed) proof reclaimed this measurement's resources by killing
                     // its worker (`preempt_measures_for_host`). Checked
@@ -10901,42 +11957,85 @@ impl WorkerPool {
                         },
                     ));
                 } else {
-                    // A worker that exited declined found, before it ran this guest, that it cannot
-                    // run here: its slot is declined, and the (program, input) is not at fault.
-                    if e.downcast_ref::<WorkerDied>().is_some() {
-                        if let Some(h) = slot.handle.as_mut() {
-                            h.await_exit_visible(Duration::from_secs(1));
+                    // A raw EOF here is a non-intentional crash. Treated as a slot failure (counts
+                    // toward respawn backoff / retire), identical to HEAD. Whatever status the
+                    // worker exited with, `WORKER_EXIT_DECLINED` included: it was sent this guest,
+                    // which may have chosen it (`WorkerHandle::exited_declined`), so the slot is not
+                    // declined and the (program, input) answers for the death like any other.
+                    //
+                    // Windows: a death in a commit shortage the measurement did not cause (its job,
+                    // read whole, held no more than its charge, and no limit refused it) is the
+                    // host's: `HostMemoryShortage { attempted }`, which the caller strikes with a
+                    // verdict that ends, not the permanent one. Sound here because the job limit
+                    // bounds each measurement's own growth and its charge was set aside for it: a
+                    // storm of such deaths needs the host itself short, and then new measurements
+                    // are refused their charge before they start. Its job's reading counts the
+                    // pagefile-backed sections its processes hold (no job limit does), and the
+                    // shortage must be one the miner's own processes, this measurement's sections
+                    // among them, do not explain (`LowWater::foreign_shortage`): a guest that takes
+                    // the host's commit through sections fails by its own doing. The slot still
+                    // counts the death (`mark_slot_failed`), which throttles a storm of them.
+                    #[cfg(windows)]
+                    if let Some((held_at_start, low_water)) = &low_water {
+                        let code = handle.exit_code(Duration::from_secs(1));
+                        if limit_hit.is_none()
+                            && low_water.foreign_shortage()
+                            && crate::memory::measure_death_is_the_hosts(
+                                code,
+                                low_water.started_at(),
+                                low_water.lowest(),
+                                *held_at_start,
+                                low_water.tree_peak(),
+                                low_water.tree_complete(),
+                                measure_commit,
+                            )
+                        {
+                            tracing::warn!(
+                                "measure worker {key} died while the host was out of commit \
+                                 (least free {} MiB), within what the measurement was charged: \
+                                 the host's shortage, not the job's",
+                                low_water.lowest().unwrap_or(0) >> 20
+                            );
+                            Self::mark_slot_failed(&mut slot, entry);
+                            return Err(anyhow::Error::new(
+                                zkminer_prover_protocol::types::HostMemoryShortage {
+                                    kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
+                                    attempted: true,
+                                    slot_key: key.to_string(),
+                                    needed: measure_commit,
+                                    reserved: self.reserved_host_memory(),
+                                    available: crate::memory::mem_available_bytes().unwrap_or(0),
+                                },
+                            ));
                         }
                     }
-                    if slot.handle.as_mut().is_some_and(|h| h.exited_declined()) {
-                        Self::decline_slot(&mut slot, entry, key);
-                        return Err(anyhow::Error::new(
-                            zkminer_prover_protocol::types::WorkerDeclined {
-                                slot_key: key.to_string(),
-                            },
-                        ));
-                    }
-                    // A raw EOF here is a non-intentional crash. Treated as a slot failure (counts
-                    // toward respawn backoff / retire), identical to HEAD.
-                    //
-                    // NOTE (D-A / finding C, DEFERRED to D-B): a measure-worker death caused by a HOST
-                    // OOM is environmental, not slot ill-health, and ideally would not count against
-                    // the slot (like `prove_on_slot`'s `died_of_host_oom` path). A v3 attempt to
-                    // reclassify it here via `mark_slot_dead` + `HostMemoryShortage{attempted:true}`
-                    // was REVERTED: `died_of_host_oom` is subtree-wide (it cannot attribute the OOM to
-                    // this worker vs. a co-resident balloon), and removing the `mark_slot_failed`
-                    // retire removes the only bound on a rotating balloon-OOM storm — making it
-                    // unbounded and invisible, strictly worse than this behaviour. Correct handling
-                    // needs D-B's per-process balloon bound first; until then, keeping the retire is
-                    // the safer choice (it throttles an OOM storm, and a retired measure pool now
-                    // surfaces via `measure_pool_live` / the headless health log).
+                    // Elsewhere a measure-worker death to a HOST OOM still counts against the slot
+                    // and the (program, input): `died_of_host_oom` is subtree-wide (it cannot
+                    // attribute the OOM to this worker vs. a co-resident balloon), and removing the
+                    // `mark_slot_failed` retire removes the only bound on a rotating balloon-OOM
+                    // storm. Keeping the retire throttles such a storm, and a retired measure pool
+                    // surfaces via `measure_pool_live` / the headless health log.
                     Self::mark_slot_failed(&mut slot, entry);
                     return Err(e);
                 }
             }
         };
         slot.note_used(UseKind::Other);
+        // Read before the worker is ended: an allocation its job's limit refused, which the worker
+        // survived and answered for (`end_used_measure_worker` drops the handle).
+        let limit_hit = slot.handle.as_ref().and_then(|h| h.memory_limit_hit());
+        // It answered for the guest it was sent, and answers for no other
+        // (`end_used_measure_worker`).
+        if self.measure_workers.contains_key(backend) {
+            self.end_used_measure_worker(backend, key, &mut slot, entry);
+        }
         match response {
+            WorkerResponse::Error { message, .. } if limit_hit.is_some() => {
+                let limit = limit_hit.unwrap_or_default();
+                note_measure_limit_hit(key, limit);
+                Err(anyhow::anyhow!("cycle measurement failed: {message}")
+                    .context(measure_limit_context(key, limit)))
+            }
             WorkerResponse::ExecuteResult {
                 cycles,
                 duration_secs,
@@ -10982,10 +12081,51 @@ impl WorkerPool {
                     keccak_cycles,
                 })
             }
-            WorkerResponse::Error { message, .. } => {
+            WorkerResponse::Error { kind, message, .. } => {
+                // Windows: a worker that says the host refused it a resource (its memory guard's
+                // thread, at the commit limit) is the host's only by the miner's own reading: free
+                // commit at the low-water mark while the measurement ran, its job never past what
+                // it held at the start plus its charge (`memory::measure_answer_is_the_hosts`).
+                // Then it is struck with the verdict that ends, as such a death is; the worker's
+                // word alone changes nothing. Not also a fall during it, as for a death: a host
+                // already at its limit refuses the thread at once. The job's reading counts the
+                // sections its processes hold, so a guest that took commit that way is past its
+                // charge, and fails by its own doing.
+                #[cfg(windows)]
+                if let Some((held_at_start, low_water)) = &low_water {
+                    low_water.sample();
+                    if matches!(
+                        kind,
+                        zkminer_prover_protocol::types::ErrorKind::ResourceExhausted
+                    ) && crate::memory::measure_answer_is_the_hosts(
+                        low_water.lowest(),
+                        *held_at_start,
+                        low_water.tree_peak(),
+                        low_water.tree_complete(),
+                        measure_commit,
+                    ) {
+                        tracing::warn!(
+                            "measure worker {key} could not run its measurement while the host was \
+                             out of commit (least free {} MiB): the host's shortage, not the job's",
+                            low_water.lowest().unwrap_or(0) >> 20
+                        );
+                        return Err(anyhow::Error::new(
+                            zkminer_prover_protocol::types::HostMemoryShortage {
+                                kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                                attempted: true,
+                                slot_key: key.to_string(),
+                                needed: measure_commit,
+                                reserved: self.reserved_host_memory(),
+                                available: crate::memory::mem_available_bytes().unwrap_or(0),
+                            },
+                        ));
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = kind;
                 anyhow::bail!("cycle measurement failed: {message}")
             }
-            other => anyhow::bail!("unexpected response to Execute: {other:?}"),
+            other => anyhow::bail!("unexpected response to Execute: {}", other.describe()),
         }
     }
 
@@ -10997,7 +12137,9 @@ impl WorkerPool {
     ///
     /// Runs on the same slots as [`Self::execute_cycles`] and is bounded by `timeout` the same way (a
     /// watchdog SIGKILL comes back as the typed `MeasureWallClockTimeout`). On a dedicated measure
-    /// worker it is charged to the host-RAM ledger as a measurement of the backend is. When the
+    /// worker it is charged to the host-RAM ledger as a measurement of the backend is, and an SP1
+    /// derivation is admitted as one too: it gives way to a claimed proof waiting for memory, and
+    /// recycles idle prove workers when it does not fit otherwise (`make_measure_room`). When the
     /// backend has NO measure
     /// pool and the request falls back to a prove worker, nothing is charged at all, and a watchdog
     /// kill would group-kill that prove worker (an SP1 one with its `sp1-gpu-server`): a miner must not
@@ -11028,26 +12170,35 @@ impl WorkerPool {
         // much as its executor does, and risc0's image id is far below its execute ceiling.
         let _mem = if self.measure_workers.contains_key(backend) {
             let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
-            let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            let sp1 = backend == zkminer_prover_protocol::BACKEND_SP1;
+            let want = if sp1 {
                 let set_up = slot
                     .handle
                     .as_ref()
-                    .is_some_and(|h| self.measure_slot_set_up(key, h.pid()));
+                    .is_some_and(|h| self.measure_slot_set_up(key, h));
                 crate::memory::sp1_measure_charge_bytes(total, set_up)
             } else {
                 crate::memory::RISC0_EXECUTE_PEAK_BYTES
                     .min(crate::memory::max_admissible_budget(total))
             };
-            let reservation = self.reserve_host_memory(want, key);
-            // ZS13 (F1): an SP1 derivation on a Mac makes room as a measurement does (the idle
-            // RISC Zero worker first, the idle SP1 server last). Not for RISC Zero, which derives on
-            // the live run path, nor off macOS: both unchanged.
-            #[cfg(target_os = "macos")]
-            let reservation = reservation.or_else(|| {
-                (backend == zkminer_prover_protocol::BACKEND_SP1)
-                    .then(|| self.make_measure_room(key, want))
-                    .flatten()
-            });
+            // An SP1 derivation is admitted as a measurement is (`execute_cycles`), on every
+            // platform: it holds the same charge, for minutes, and no SP1 job is measured or
+            // claimed before its program's key is derived. It gives way to a claimed proof waiting
+            // for the memory, then takes what is free, then recycles idle prove workers under the
+            // measurement's cooldown (`make_measure_room`). Without the last step a host whose
+            // warm, idle SP1 server holds the memory refused every derivation for as long as the
+            // server idled, and nothing else recycled it: no new SP1 program was ever claimed.
+            // Not for RISC Zero: its derivation is milliseconds, asked for on a held lock, and
+            // never worth a warm prover.
+            let reservation = if sp1 {
+                if let Some(kept) = self.measure_held_for_waiter(key, want) {
+                    return Err(kept);
+                }
+                self.reserve_host_memory(want, key)
+                    .or_else(|| self.make_measure_room(key, want))
+            } else {
+                self.reserve_host_memory(want, key)
+            };
             match reservation {
                 Some(r) => Some(r),
                 None => {
@@ -11081,6 +12232,7 @@ impl WorkerPool {
                 generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 preempt: preempt.clone(),
                 host_bytes: _mem.as_ref().map(|r| r.bytes()).unwrap_or(0),
+                commit_bytes: 0,
                 cancel: None,
             };
             self.inflight_measures
@@ -11106,7 +12258,8 @@ impl WorkerPool {
             .filter(|_| backend == zkminer_prover_protocol::BACKEND_SP1)
             .filter(|_| self.measure_workers.contains_key(backend))
         {
-            if let Err(e) = self.set_up_measure_slot(key, &mut slot, entry, bound, Some(&preempt)) {
+            let set_up = self.set_up_measure_slot_noting(key, &mut slot, entry, bound, &preempt);
+            if let Err(e) = set_up {
                 if let Some(p) = preempted() {
                     return Err(p);
                 }
@@ -11117,10 +12270,25 @@ impl WorkerPool {
         let Some(handle) = slot.handle.as_mut() else {
             anyhow::bail!("worker '{key}' has no live handle");
         };
-        if let Err(e) = handle.send(&WorkerCommand::ProgramId {
+        // Armed before the command is written, as in `execute_cycles`.
+        let _watchdog = timeout.map(|t| {
+            ProvingWatchdog::new(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                t,
+                key.to_string(),
+                entry.intentional_kill.clone(),
+            )
+        });
+        let sent = handle.send(&WorkerCommand::ProgramId {
             request_id,
             elf: elf.to_vec(),
-        }) {
+        });
+        if sent.is_ok() && self.measure_workers.contains_key(backend) {
+            // Sent: this worker answers for these bytes and no other request, and is replaced.
+            note_measure_cost(|c| c.workers_used = c.workers_used.saturating_add(1));
+        }
+        if let Err(e) = sent {
             // A closed pipe: the worker died while idle. Clear the slot so the next request revives
             // it (see the same arm in `execute_cycles`), and say so typed: nothing ran.
             Self::mark_slot_dead(&mut slot, entry);
@@ -11134,15 +12302,6 @@ impl WorkerPool {
                 },
             ));
         }
-        let _watchdog = timeout.map(|t| {
-            ProvingWatchdog::new(
-                entry.pid.clone(),
-                entry.pid_starttime.clone(),
-                t,
-                key.to_string(),
-                entry.intentional_kill.clone(),
-            )
-        });
         let response = match handle.recv_proof(request_id, &None) {
             Ok(r) => r,
             Err(e) => {
@@ -11172,6 +12331,11 @@ impl WorkerPool {
             }
         };
         slot.note_used(UseKind::Other);
+        // It read a requester's bytes: like a worker that ran a guest, it answers for no other
+        // request (`end_used_measure_worker`).
+        if self.measure_workers.contains_key(backend) {
+            self.end_used_measure_worker(backend, key, &mut slot, entry);
+        }
         match response {
             WorkerResponse::ProgramIdResult {
                 program_id,
@@ -11196,8 +12360,229 @@ impl WorkerPool {
             WorkerResponse::Error { message, .. } => {
                 anyhow::bail!("program id derivation failed: {message}")
             }
-            other => anyhow::bail!("unexpected response to ProgramId: {other:?}"),
+            other => anyhow::bail!("unexpected response to ProgramId: {}", other.describe()),
         }
+    }
+
+    /// Ends the worker of dedicated measure slot `key` once it has answered a request that
+    /// carried a requester's bytes (`Execute`, `ProgramId`), and has a fresh one started in its
+    /// place.
+    ///
+    /// A guest may take over the process that executes it, and a measurement costs its submitter
+    /// nothing. A worker kept for the next measurement would then answer for every later job of
+    /// every submitter: the cycles, journal and sizes a claim is decided on. Ended here, the most
+    /// a guest decides is what the miner believes of its own job.
+    ///
+    /// Not a failure of the slot. When this pool is the process's own (`engine::worker_pool`) the
+    /// replacement is started on a thread of its own (`replace_measure_worker`), so the next
+    /// request usually finds a worker ready. Otherwise, and whenever a request comes before that
+    /// worker is there, the request starts its own (`measure_slot` revives a slot that is down).
+    fn end_used_measure_worker(
+        &self,
+        backend: &str,
+        key: &str,
+        slot: &mut WorkerSlot,
+        entry: &WorkerEntry,
+    ) {
+        // PID first: the kill reaps, after which the number may be reused.
+        entry.clear_pid();
+        if let Some(h) = slot.handle.as_mut() {
+            h.retire();
+        }
+        slot.handle = None;
+        self.measure_warm_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(pool) = crate::engine::worker_pool().filter(|p| std::ptr::eq(*p, self)) else {
+            return;
+        };
+        let Some(idx) = key.rsplit(':').next().and_then(|i| i.parse::<usize>().ok()) else {
+            return;
+        };
+        let backend = backend.to_string();
+        // Before the thread starts: a request that comes meanwhile waits for this worker rather
+        // than start a second one that would be thrown away (`measure_slot`).
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
+        let spawned = std::thread::Builder::new()
+            .name("measure-replace".into())
+            .spawn(move || pool.replace_measure_worker(&backend, idx));
+        if let Err(e) = spawned {
+            self.measure_replacement_over(key);
+            tracing::debug!(
+                "{key}: no thread to start its next worker on ({e}); the next request does"
+            );
+        }
+    }
+
+    /// How many of `backend`'s measure workers are being replaced (started and set up again) in
+    /// the background now: busy, though no measurement runs on them. The brain gives out only the
+    /// rest, so a set-up it starts finds a worker.
+    pub fn measure_workers_rebuilding(&self, backend: &str) -> usize {
+        let prefix = format!("{backend}:measure:");
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|k| k.starts_with(&prefix))
+            .count()
+    }
+
+    /// Whether the next worker of measure slot `key` is being started in the background
+    /// ([`Self::end_used_measure_worker`]).
+    fn measure_replacing(&self, key: &str) -> bool {
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    /// The background start of measure slot `key`'s next worker is over, however it ended.
+    fn measure_replacement_over(&self, key: &str) {
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    /// The background half of [`Self::end_used_measure_worker`]: starts a worker for measure slot
+    /// `idx` of `backend`, puts it in the slot if the slot is still down, and (SP1, in a pool
+    /// whose requests set their worker up: [`Self::measure_setup_bound`]) sets it up there, so
+    /// the next measurement does not wait for a CPU prover to be built.
+    ///
+    /// The worker is started without the slot held. Until this returns the slot is marked as
+    /// being replaced (`measure_replacing`, set by the caller), so a request that comes meanwhile
+    /// does not start a second worker there, which this one would find in the slot and throw
+    /// away: it takes another slot, or finds none free and asks again later. Nothing here is
+    /// counted against the slot: a start that fails is left to the next request (`ensure_alive`),
+    /// which counts it and backs off. The set-up holds the slot, as a request's does; it is
+    /// charged to the host-memory ledger ([`SP1_MEASURE_SETUP_BYTES`]), yields to a claimed proof
+    /// waiting for memory, and is registered as preemptible like a measurement, so a claimed proof
+    /// that cannot otherwise fit ends it. With no memory for it now, the worker waits not set up
+    /// and its first request sets it up inside its own charge.
+    fn replace_measure_worker(&self, backend: &str, idx: usize) {
+        let key = format!("{backend}:measure:{idx}");
+        // However this ends, a panic included, the slot is a request's to revive again.
+        struct Over<'a>(&'a WorkerPool, &'a str);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.measure_replacement_over(self.1);
+            }
+        }
+        let _over = Over(self, &key);
+        let Some(entry) = self.measure_workers.get(backend).and_then(|p| p.get(idx)) else {
+            return;
+        };
+        // The slot as soon as it is free, or `None` when it stays in use.
+        let slot_soon = || {
+            let started = Instant::now();
+            loop {
+                match entry.slot.try_lock() {
+                    Ok(guard) => return Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if started.elapsed() >= MEASURE_REPLACE_SLOT_WAIT {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        };
+        // Whether the slot still wants a worker from here: down, and free to start one.
+        let wanted = |slot: &WorkerSlot| {
+            slot.handle.is_none()
+                && Self::slot_dispatchable(slot)
+                && !self.closing.load(Ordering::SeqCst)
+        };
+        let (path, env) = {
+            let Some(slot) = slot_soon() else {
+                return;
+            };
+            if !wanted(&slot) {
+                return;
+            }
+            (slot.path.clone(), slot.spawn_env.clone())
+        };
+        let spawn_started = Instant::now();
+        let mut fresh = match WorkerHandle::spawn(backend, &path, &env) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::debug!(
+                    "{key}: its next worker did not start ({e:#}); the next request tries"
+                );
+                return;
+            }
+        };
+        self.note_measure_rebuild(&key, Some(spawn_started.elapsed()), None);
+        let Some(mut slot) = slot_soon().filter(|slot| wanted(slot)) else {
+            // The slot stayed in use, or the miner is closing.
+            fresh.retire();
+            return;
+        };
+        let pid = fresh.pid();
+        entry.note_build(&fresh);
+        slot.handle = Some(fresh);
+        // As `respawn` records a start.
+        slot.consecutive_failures = 0;
+        slot.last_failure = None;
+        slot.last_spawn_error = None;
+        slot.proofs_since_spawn = 0;
+        entry.publish_pid(pid);
+        if self.bail_if_closing(&mut slot, entry, &key).is_err() {
+            return;
+        }
+        tracing::debug!("{key}: a fresh worker (pid {pid}) is ready for the next request");
+
+        // SP1's CPU prover, built here rather than inside the next measurement.
+        let Some(bound) = self
+            .measure_setup_bound
+            .filter(|_| backend == zkminer_prover_protocol::BACKEND_SP1)
+        else {
+            return;
+        };
+        let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
+        let want =
+            SP1_MEASURE_SETUP_BYTES.min(crate::memory::sp1_measure_charge_bytes(total, false));
+        // Not memory a claimed proof is waiting for.
+        if self.measure_held_for_waiter(&key, want).is_some() {
+            return;
+        }
+        let Some(mem) = self.reserve_host_memory(want, &key) else {
+            tracing::debug!("{key}: no host memory to set it up in now; its first request will");
+            return;
+        };
+        let preempt = Arc::new(AtomicBool::new(false));
+        let _inflight = {
+            let info = InflightMeasure {
+                pid: entry.pid.clone(),
+                pid_starttime: entry.pid_starttime.clone(),
+                expected_pid: entry.pid.load(Ordering::Acquire),
+                expected_starttime: entry.pid_starttime.load(Ordering::Acquire),
+                generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                preempt: preempt.clone(),
+                host_bytes: mem.bytes(),
+                commit_bytes: 0,
+                cancel: None,
+            };
+            self.inflight_measures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), info);
+            InflightMeasureGuard {
+                pool: self,
+                key: key.clone(),
+            }
+        };
+        // A failure clears the slot and says why (`set_up_measure_slot`); the next request starts
+        // over.
+        let _ = self.set_up_measure_slot(&key, &mut slot, entry, bound, Some(&preempt));
     }
 
     /// The card a slot is on, as the GPU locks know it, else the slot key.
@@ -11211,9 +12596,9 @@ impl WorkerPool {
     fn note_card_eta(&self, key: &str) -> CardEtaGuard<'_> {
         let card = Self::card_of(key);
         let mut etas = self.card_eta.lock().unwrap_or_else(|e| e.into_inner());
-        match slot_estimate(key) {
-            Some(takes) => {
-                etas.insert(card.clone(), Instant::now() + takes);
+        match slot_estimate(key).and_then(|takes| Instant::now().checked_add(takes)) {
+            Some(free_at) => {
+                etas.insert(card.clone(), free_at);
             }
             None => {
                 etas.remove(&card);
@@ -11635,6 +13020,7 @@ impl WorkerPool {
                 ram: 0,
                 commit: 0,
                 peak: 0,
+                commit_peak: 0,
             }
             .place();
             line.iter()
@@ -11682,7 +13068,7 @@ impl WorkerPool {
             (
                 c.available.saturating_sub(pending).saturating_sub(reserve),
                 returns(&|k| self.current_commit_bytes_for_slot(k)),
-                self.slot_commit_peak_in(key, po2, c.total)
+                self.slot_commit_peak(key, po2)
                     .saturating_sub(self.current_commit_bytes_for_slot(key).unwrap_or(0)),
             )
         });
@@ -11748,10 +13134,10 @@ impl WorkerPool {
         let now = Instant::now();
         let peak = self.host_want(key, po2, execute_peak_bytes);
         let ram = peak.saturating_sub(self.current_host_bytes_for_slot(key).unwrap_or(0));
-        let commit = crate::memory::commit_figures().map_or(0, |c| {
-            self.slot_commit_peak_in(key, po2, c.total)
-                .saturating_sub(self.current_commit_bytes_for_slot(key).unwrap_or(0))
-        });
+        let commit_peak =
+            crate::memory::commit_figures().map_or(0, |_| self.slot_commit_peak(key, po2));
+        let commit =
+            commit_peak.saturating_sub(self.current_commit_bytes_for_slot(key).unwrap_or(0));
         let order = abort_at.map(|a| {
             slot_estimate(key)
                 .and_then(|takes| a.checked_sub(takes))
@@ -11768,6 +13154,7 @@ impl WorkerPool {
                 w.ram = ram;
                 w.commit = commit;
                 w.peak = peak;
+                w.commit_peak = commit_peak;
             }
             None => line.push(MemoryWaiter {
                 job,
@@ -11777,6 +13164,7 @@ impl WorkerPool {
                 ram,
                 commit,
                 peak,
+                commit_peak,
             }),
         }
     }
@@ -11864,6 +13252,66 @@ impl WorkerPool {
         )
     }
 
+    /// `measure_held_for_waiter` for work outside the pool charging `ram` host RAM and (Windows)
+    /// `commit` commit (`reserve_preemptible_host_memory`): it must not start either while a claimed
+    /// proof is waiting in the memory line for the commit it would take, by the same rule over the
+    /// commit figures. Then the typed shortage, of the kind it would hold up, marked
+    /// `MemoryKeptForWaiter`.
+    fn charge_held_for_waiter(&self, key: &str, ram: u64, commit: u64) -> Option<anyhow::Error> {
+        if let Some(kept) = self.measure_held_for_waiter(key, ram) {
+            return Some(kept);
+        }
+        if commit == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let waiting: Vec<(u64, u64)> = self
+            .memory_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|w| w.order.is_some())
+            .filter(|w| now.saturating_duration_since(w.seen) < MEMORY_WAITER_TTL)
+            .map(|w| (w.commit_peak, w.commit))
+            .collect();
+        if waiting.is_empty() {
+            return None;
+        }
+        let figures = crate::memory::commit_figures()?;
+        let pending = self
+            .commit_ledger
+            .pending_growth(|slot| self.current_commit_bytes_for_slot(slot));
+        let available = figures.available.saturating_sub(pending);
+        let reserved = self.commit_ledger.reserved_bytes();
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let (peak, _) = waiting.into_iter().find(|&(peak, need)| {
+            measure_holds_up_waiter(
+                commit,
+                peak,
+                need,
+                reserved,
+                available,
+                figures.total,
+                reserve,
+            )
+        })?;
+        tracing::debug!(
+            "{key}: not starting now, a claimed proof is waiting for commit ({:.1} GiB)",
+            peak as f64 / (1u64 << 30) as f64,
+        );
+        Some(
+            anyhow::Error::new(zkminer_prover_protocol::types::HostMemoryShortage {
+                kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                attempted: false,
+                slot_key: key.to_string(),
+                needed: commit,
+                reserved,
+                available: figures.available,
+            })
+            .context(zkminer_prover_protocol::types::MemoryKeptForWaiter),
+        )
+    }
+
     /// `prove_on_slot` for `prove_min_vram`, keeping the job's place in the memory line: refused host
     /// memory (nothing ran), it takes or keeps one (`note_memory_waiter`). It leaves the line when
     /// admitted (`prove_on_slot`), or when its proving ends (`forget_memory_waiter`); a retry that
@@ -11902,7 +13350,10 @@ impl WorkerPool {
             let po2 = job_po2
                 .and_then(|size_of| size_of(key).first().copied())
                 .or(po2);
-            self.note_memory_waiter(key, po2, abort_at, execute_peak_bytes);
+            // Not a proof this card can never be admitted for: it would hold up jobs that can run.
+            if self.host_never_holds(key, po2).is_none() {
+                self.note_memory_waiter(key, po2, abort_at, execute_peak_bytes);
+            }
         }
         result
     }
@@ -12110,6 +13561,28 @@ impl WorkerPool {
             }
         }
 
+        // Every candidate card's worker declined its backend here (a stale worker after a protocol
+        // change, an unpinned server): no declined slot is dispatched to before its decline retry, so
+        // the poll below would only spend the job's proving timeout and fail untyped. Said at once,
+        // typed, so a held lock waits for the backend to come back instead of spending its attempts.
+        // (A slot busy proving is not declined: its lock is held.)
+        if let Some(first) = all_keys.first() {
+            let all_declined = all_keys.iter().all(|k| {
+                self.workers
+                    .get(k)
+                    .and_then(|e| e.slot.try_lock().ok())
+                    .is_some_and(|slot| slot.declined.is_some())
+            });
+            if all_declined {
+                return Err(anyhow::Error::new(
+                    zkminer_prover_protocol::types::WorkerDeclined {
+                        slot_key: first.clone(),
+                        every_candidate: true,
+                    },
+                ));
+            }
+        }
+
         // Apply the VRAM floor (if requested). vram_bytes lives on WorkerEntry
         // (outside the slot Mutex), so this is lock-free even for busy workers.
         let vram_keys: Vec<String> = match min_vram_bytes {
@@ -12219,6 +13692,15 @@ impl WorkerPool {
             ) {
                 // Taken in the moment since: into the line below.
                 Err(e) if e.is::<CardTaken>() => *used_slot = None,
+                // The one card this job may be proved on is set aside: every candidate is.
+                Err(mut e) if e.is::<zkminer_prover_protocol::types::SlotSetAside>() => {
+                    if let Some(aside) =
+                        e.downcast_mut::<zkminer_prover_protocol::types::SlotSetAside>()
+                    {
+                        aside.every_candidate = true;
+                    }
+                    return Err(e);
+                }
                 result => return result,
             }
         }
@@ -12433,6 +13915,14 @@ impl WorkerPool {
                     },
                 ));
             }
+            // Every card it may go to is set aside (or declined) and none is merely busy: say so at
+            // once, typed, so the caller holds the lock for one to come back rather than this
+            // attempt waiting out its timeout and failing untyped.
+            if !any_busy {
+                if let Some(aside) = self.all_set_aside(&keys) {
+                    return Err(anyhow::Error::new(aside));
+                }
+            }
             // Bail while a release can still succeed, rather than after the deadline passes.
             if let Some(abort) = abort_at {
                 if abort.saturating_duration_since(Instant::now()) < MIN_ABORT_START_BUDGET {
@@ -12463,6 +13953,34 @@ impl WorkerPool {
             }
             std::thread::sleep(QUEUE_POLL);
         }
+    }
+
+    /// A [`SlotSetAside`](zkminer_prover_protocol::types::SlotSetAside) for the first of `keys` set
+    /// aside, when every one is set aside or declined, none busy, none with a live worker; else
+    /// `None`.
+    fn all_set_aside(
+        &self,
+        keys: &[String],
+    ) -> Option<zkminer_prover_protocol::types::SlotSetAside> {
+        let mut first = None;
+        for key in keys {
+            let slot = self.workers.get(key)?.slot.try_lock().ok()?;
+            if slot.handle.is_some() {
+                return None;
+            }
+            if slot.declined.is_some() {
+                continue;
+            }
+            if slot.consecutive_failures < MAX_RESPAWN_FAILURES || Self::slot_eligible(&slot) {
+                return None;
+            }
+            first.get_or_insert(zkminer_prover_protocol::types::SlotSetAside {
+                slot_key: key.clone(),
+                failures: slot.consecutive_failures,
+                every_candidate: true,
+            });
+        }
+        first
     }
 
     /// Reorder slot keys so those whose benchmark device id is in `order` come first, in `order`'s order,
@@ -12642,7 +14160,19 @@ impl WorkerPool {
                 // operator; "two at a time on this box" is the thing they can act on, and it is the
                 // number the rest of the configuration has to agree with.
                 let concurrency = ceiling.checked_div(budget).unwrap_or(u64::MAX);
-                if budget >= ceiling {
+                if budget >= ceiling && cfg!(windows) {
+                    // Nothing on Windows stands behind a cut figure: the proof would take its real
+                    // one and page the PC (`host_never_holds`).
+                    tracing::warn!(
+                        "{backend} proofs take {:.1} GiB of host RAM or more ({source}), at or past \
+                         what this {:.1} GiB PC can give one proof beside Windows and its programs: \
+                         on Windows such a proof would page the whole PC rather than fail, so they \
+                         are not admitted here unless a card's own proofs here took less \
+                         (PAGE: HOST-RAM-TOO-SMALL names the backend when a job of it comes).",
+                        budget as f64 / GIB,
+                        total as f64 / GIB,
+                    );
+                } else if budget >= ceiling {
                     tracing::warn!(
                         "{backend} host-memory budget {:.1} GiB ({source}) is at the ceiling this \
                          {:.1} GiB box can admit, so only ONE {backend} proof will ever run at a \
@@ -12849,17 +14379,14 @@ impl WorkerPool {
 
     /// `backend_commit_peak_in` for the job each card proves (`backend_host_peak_as_proved`).
     fn backend_commit_peak_as_proved(&self, backend: &str, total: u64) -> u64 {
-        self.workers
-            .keys()
-            .filter(|key| key.split(':').next() == Some(backend))
-            .map(|key| self.slot_commit_peak_in(key, self.card_po2(key), total))
-            .max()
-            .unwrap_or_else(|| crate::memory::unmeasured_commit_for(backend))
+        self.most_held_commit(backend, total, |key| self.card_po2(key))
     }
 
     /// Whether a proof on `key` at `po2` stayed, at its peak (`low_water`), within what was reserved
-    /// for it: `ram_charge` of RAM, and the slot's commit figure. A host shortage it died in then
-    /// came from outside the job (`ShortageFromOutside`). Unknown peaks are not within.
+    /// for it: `ram_charge` of RAM, and the slot's commit figure, by its worker's job read whole
+    /// (`LowWater::tree_complete`; section commit included). Then a host shortage it died in does not
+    /// raise its card's figure, when the miner's own reading put the shortage elsewhere
+    /// (`LowWater::foreign_shortage`). Unknown or partly read peaks are not within.
     fn stayed_within_charge(
         &self,
         key: &str,
@@ -12872,41 +14399,148 @@ impl WorkerPool {
             || low_water
                 .tree_peak()
                 .is_some_and(|p| p <= self.slot_commit_peak(key, po2));
-        ram && commit
+        ram && commit && low_water.tree_complete()
     }
 
     /// What a proof at `po2` on the slot `key` is charged in COMMIT (Windows): what that card's real
     /// proofs at this po2 or above committed (`memory::learned_host_peak`), else the unmeasured
-    /// default (`memory::unmeasured_commit_for`) at `po2`, within what the host can ever commit.
+    /// default (`memory::unmeasured_commit_for`) at `po2`. Never cut to what the host can commit, as
+    /// a RAM figure is cut to what it can admit: a proof charged less than it commits fails at the
+    /// commit limit. One that can never fit is not admitted at all (`host_never_holds`); one that
+    /// can waits for the whole of its figure.
     fn slot_commit_peak(&self, key: &str, po2: Option<u8>) -> u64 {
-        let total = crate::memory::commit_figures().map_or(u64::MAX, |c| c.total);
-        self.slot_commit_peak_in(key, po2, total)
-    }
-
-    /// `slot_commit_peak` against a commit `total` already read.
-    fn slot_commit_peak_in(&self, key: &str, po2: Option<u8>, total: u64) -> u64 {
         let backend = key.split(':').next().unwrap_or(key);
         let learned = self
             .learned_commit
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.learn_key(key))
-            .and_then(|learned| crate::memory::learned_host_peak(learned, po2, total));
+            .and_then(|learned| crate::memory::learned_host_peak(learned, po2, u64::MAX));
         learned.unwrap_or_else(|| {
             let base = crate::memory::unmeasured_commit_for(backend);
             po2.map_or(base, |p| crate::memory::peak_for_po2(base, p))
-                .min(crate::memory::max_admissible_budget(total))
         })
     }
 
-    /// The most a proof at `po2` is charged in commit on any of `backend`'s cards, against a
-    /// commit `total` already read.
+    /// What a proof at `po2` on `key` takes of host RAM at its peak, by its card's figure before any
+    /// cut to what the host can admit (`slot_host_peak` is after it): what its proofs here reached,
+    /// else at least the backend's default (a measured figure is never below it,
+    /// `memory::budget_from_measurement`).
+    fn slot_host_need(&self, key: &str, po2: Option<u8>) -> u64 {
+        let backend = key.split(':').next().unwrap_or(key);
+        let learned = self
+            .learned_peaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.learn_key(key))
+            .and_then(|learned| crate::memory::learned_host_peak(learned, po2, u64::MAX));
+        learned.unwrap_or_else(|| {
+            let base = crate::memory::unmeasured_peak_for(backend);
+            let default = po2.map_or(base, |p| crate::memory::peak_for_po2(base, p));
+            self.published_card_host_peak_at_po2(key, po2).max(default)
+        })
+    }
+
+    /// Windows: why a proof at `po2` on `key` can never be admitted on this host, if it cannot: its
+    /// RAM figure is past what this PC can admit (`memory::ram_never_admitted`: it would page the PC
+    /// rather than fail), or its commit figure with the reserve is past what the host can ever
+    /// commit (`memory::commit_never_admitted`: it would fail at the commit limit). By the card's
+    /// own figures, learned from its proofs here where it has them. `None` elsewhere, where a
+    /// ceiling stands behind a cut RAM charge and commit is not admitted, and where nothing can
+    /// be read.
+    fn host_never_holds(&self, key: &str, po2: Option<u8>) -> Option<crate::memory::HostTooSmall> {
+        if !cfg!(windows) {
+            return None;
+        }
+        if let Some(total) = crate::memory::mem_total_bytes() {
+            let need = self.slot_host_need(key, po2);
+            if crate::memory::ram_never_admitted(need, total) {
+                return Some(crate::memory::HostTooSmall {
+                    kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
+                    need,
+                    total,
+                    learned: self.has_learned(&self.learned_peaks, key, po2),
+                });
+            }
+        }
+        let total = crate::memory::commit_figures()?.total;
+        let need = self.slot_commit_peak(key, po2);
+        crate::memory::commit_never_admitted(need, total).then(|| crate::memory::HostTooSmall {
+            kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+            need,
+            total,
+            learned: self.has_learned(&self.learned_commit, key, po2),
+        })
+    }
+
+    /// Whether `key`'s card has a figure in `learned` that charges a proof at `po2`.
+    fn has_learned(
+        &self,
+        learned: &Mutex<HashMap<String, crate::memory::LearnedPeaks>>,
+        key: &str,
+        po2: Option<u8>,
+    ) -> bool {
+        learned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.learn_key(key))
+            .is_some_and(|l| {
+                l.range(po2.unwrap_or(crate::memory::BASELINE_PO2)..)
+                    .next()
+                    .is_some()
+            })
+    }
+
+    /// Windows: why no card of `backend` here can ever be admitted for its proofs (at the size each
+    /// card proves at, `card_po2`), if none can (`host_never_holds`); `None` when one can, or the
+    /// backend has no card. A job of it already held waits, not counted against its attempts, for
+    /// the host to change (a larger page file, more RAM), until its release point.
+    pub fn backend_never_held(&self, backend: &str) -> Option<crate::memory::HostTooSmall> {
+        self.no_card_holds(backend, |key| self.card_po2(key))
+    }
+
+    /// `backend_never_held`, at the po2 `po2_of` names for each card.
+    fn no_card_holds(
+        &self,
+        backend: &str,
+        po2_of: impl Fn(&str) -> Option<u8>,
+    ) -> Option<crate::memory::HostTooSmall> {
+        let mut first = None;
+        for key in self.keys_for_prefix(backend) {
+            let short = self.host_never_holds(&key, po2_of(&key))?;
+            first.get_or_insert(short);
+        }
+        first
+    }
+
+    /// The most a proof at `po2` is charged in commit on any of `backend`'s cards that can hold
+    /// one here (a commit `total` already read), or on any of them when none can.
     fn backend_commit_peak_in(&self, backend: &str, po2: Option<u8>, total: u64) -> u64 {
-        self.workers
+        self.most_held_commit(backend, total, |_| po2)
+    }
+
+    /// The most a proof at the po2 `po2_of` names is charged in commit on any card of `backend`
+    /// whose figure fits a host that can commit `total` (`memory::commit_never_admitted`), else on
+    /// any of its cards, else the default: a card that can never hold such a proof never runs one,
+    /// so it does not set what the others are charged.
+    fn most_held_commit(
+        &self,
+        backend: &str,
+        total: u64,
+        po2_of: impl Fn(&str) -> Option<u8>,
+    ) -> u64 {
+        let figures: Vec<u64> = self
+            .workers
             .keys()
             .filter(|key| key.split(':').next() == Some(backend))
-            .map(|key| self.slot_commit_peak_in(key, po2, total))
+            .map(|key| self.slot_commit_peak(key, po2_of(key)))
+            .collect();
+        figures
+            .iter()
+            .copied()
+            .filter(|need| !crate::memory::commit_never_admitted(*need, total))
             .max()
+            .or_else(|| figures.iter().copied().max())
             .unwrap_or_else(|| crate::memory::unmeasured_commit_for(backend))
     }
 
@@ -12914,28 +14548,53 @@ impl WorkerPool {
     /// not cover it: raise the figure, never lower it. Each measure goes to the larger of an eighth
     /// above what was learned and the published figure. Dropping it instead charged an SP1 card
     /// that had just run short its 40 GiB default, below the 41.6 GiB it had learned.
-    fn raise_learned_after_shortage(&self, key: &str, po2: Option<u8>) {
+    fn raise_learned_after_shortage(
+        &self,
+        key: &str,
+        po2: Option<u8>,
+        kind: zkminer_prover_protocol::types::HostMemoryKind,
+    ) {
+        use zkminer_prover_protocol::types::HostMemoryKind;
+        // What the host can admit of it at most, which a raise from shortages alone never passes.
+        let (ram, commit) = Self::host_ceilings();
+        let ceiling = match kind {
+            HostMemoryKind::Ram => ram,
+            HostMemoryKind::Commit => commit,
+        };
+        self.raise_learned_within(key, po2, kind, ceiling);
+    }
+
+    /// `raise_learned_after_shortage` against a `ceiling` already read: only the figure of the
+    /// memory that ran short (a commit shortage says nothing of RAM), by
+    /// `memory::raised_after_shortage`.
+    fn raise_learned_within(
+        &self,
+        key: &str,
+        po2: Option<u8>,
+        kind: zkminer_prover_protocol::types::HostMemoryKind,
+        ceiling: u64,
+    ) {
         let backend = key.split(':').next().unwrap_or(key);
         let card = self.learn_key(key);
         let at = po2.unwrap_or(crate::memory::BASELINE_PO2);
-        let commit_published = {
-            let base = crate::memory::unmeasured_commit_for(backend);
-            po2.map_or(base, |p| crate::memory::peak_for_po2(base, p))
-        };
-        for (learned, published) in [
-            (
+        let (learned, published) = match kind {
+            zkminer_prover_protocol::types::HostMemoryKind::Ram => (
                 &self.learned_peaks,
                 self.published_host_peak_at_po2(backend, po2),
             ),
-            (&self.learned_commit, commit_published),
-        ] {
+            zkminer_prover_protocol::types::HostMemoryKind::Commit => (&self.learned_commit, {
+                let base = crate::memory::unmeasured_commit_for(backend);
+                po2.map_or(base, |p| crate::memory::peak_for_po2(base, p))
+            }),
+        };
+        {
             let mut learned = learned.lock().unwrap_or_else(|e| e.into_inner());
-            let card_peaks = learned.entry(card.clone()).or_default();
+            let card_peaks = learned.entry(card).or_default();
             // From what the card is charged at `at` now: a figure learned at a larger po2 charges
             // this one too (`memory::learned_host_peak`), and a new entry seeded from 0 would hide it.
             let charged = card_peaks.range(at..).next().map_or(0, |(_, &p)| p);
             let peak = card_peaks.entry(at).or_insert(charged);
-            *peak = (*peak / 8 * 9).max(published);
+            *peak = crate::memory::raised_after_shortage(*peak, published, ceiling);
         }
         self.save_host_peaks();
     }
@@ -13116,9 +14775,14 @@ impl WorkerPool {
             let figures = match crate::memory::host_commit_start(&figures, host_need()) {
                 crate::memory::HostCommitStart::Now => figures,
                 crate::memory::HostCommitStart::AfterGrowing(short) => {
-                    crate::memory::grow_commit(
-                        short.min(figures.available.saturating_sub(figures.free_now)),
-                    );
+                    // Never the page files' last growth: growing takes commit to the limit for a
+                    // moment, and with no growth left after it any allocation then fails (another
+                    // card's pinned memory, the miner's own). A proof that needs that much is not
+                    // admitted (below).
+                    let ask = short.min(growth_left_to_ask(&figures));
+                    if ask > 0 {
+                        crate::memory::grow_commit(ask);
+                    }
                     let now = crate::memory::commit_figures()?;
                     if now.free_now < host_need() {
                         return None;
@@ -13146,9 +14810,11 @@ impl WorkerPool {
                 .commit_ledger
                 .pending_growth(|slot| self.current_commit_bytes_for_slot(slot))
                 .saturating_add(crate::memory::pinned_commit_margin(figures.limit));
-            if figures.free_now < need && figures.available > figures.free_now {
-                // Never past what the page files can grow to.
-                let short = (need - figures.free_now).min(figures.available - figures.free_now);
+            // Never past what the page files can grow to, less their last growth.
+            let short = need
+                .saturating_sub(figures.free_now)
+                .min(growth_left_to_ask(&figures));
+            if short > 0 {
                 let grown = crate::memory::grow_commit(short);
                 tracing::debug!(
                     "{key}: grew the page file ahead of the proof by {:.1} GiB: {grown}",
@@ -13240,20 +14906,39 @@ impl WorkerPool {
             .fold(0u64, |sum, (_, held)| sum.saturating_add(*held))
     }
 
+    /// Windows: what a settled proof on `key` at `po2` teaches its card (`ProofOutput::host_peaks`,
+    /// read whole by the worker's job while it ran), once its fulfil has settled on chain: a proof
+    /// the chain never accepted, which a worker a guest took over can answer at once, teaches
+    /// nothing. `guest` is what the job's own guest held in it, by its pre-claim measurement (SP1:
+    /// `ExecuteMeasurement::peak_host_bytes`; 0 when not known), which is the job's and not the
+    /// card's: it comes off both figures, and the job is charged it at its own admission.
+    pub fn learn_from_settled_proof(&self, peaks: &ProofHostPeaks, guest: u64) {
+        self.learn_host_peak(
+            &peaks.key,
+            peaks.po2,
+            peaks.ram.map(|r| r.saturating_sub(guest)),
+            peaks.commit.map(|c| c.saturating_sub(guest)),
+        );
+    }
+
     /// Windows: note `peak` and `commit`, the most `key`'s worker and what it started held at once in
-    /// RAM and committed during a proof at `po2` that succeeded (`memory::LowWater::tree_ram_peak`,
-    /// `tree_peak`), so its next proofs are charged what this card's proofs take (`slot_host_peak`,
-    /// `slot_commit_peak`) rather than a default measured on another machine.
+    /// RAM and committed during a proof at `po2` that settled (`learn_from_settled_proof`), so its
+    /// next proofs are charged what this card's proofs take (`slot_host_peak`, `slot_commit_peak`)
+    /// rather than a default measured on another machine: by `memory::learn_peak`, which no one job
+    /// can raise for good, and which the card's later proofs bring back.
     ///
     /// Not on Linux, where the benchmark's figure stands.
     fn learn_host_peak(&self, key: &str, po2: Option<u8>, peak: Option<u64>, commit: Option<u64>) {
         if !cfg!(windows) {
             return;
         }
+        let backend = key.split(':').next().unwrap_or(key);
         let card = self.learn_key(key);
         let mut changed = false;
         if let Some(commit) = commit {
-            changed |= crate::memory::note_learned_peak(
+            let base = crate::memory::unmeasured_commit_for(backend);
+            let published = po2.map_or(base, |p| crate::memory::peak_for_po2(base, p));
+            changed |= crate::memory::learn_peak(
                 self.learned_commit
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -13261,6 +14946,7 @@ impl WorkerPool {
                     .or_default(),
                 po2,
                 commit,
+                published,
             );
         }
         let Some(peak) = peak else {
@@ -13270,7 +14956,8 @@ impl WorkerPool {
             return;
         };
         let before = self.slot_host_peak(key, po2);
-        let rose = crate::memory::note_learned_peak(
+        let published = self.published_card_host_peak_at_po2(key, po2);
+        let rose = crate::memory::learn_peak(
             self.learned_peaks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -13278,6 +14965,7 @@ impl WorkerPool {
                 .or_default(),
             po2,
             peak,
+            published,
         );
         if rose || changed {
             self.save_host_peaks();
@@ -13365,10 +15053,15 @@ impl WorkerPool {
         // Windows: a proof's commit grows as it goes, so one admitted a moment ago has not shown in
         // free commit yet. Its growth still to come is held back from the next admission
         // (`MemoryLedger::try_reserve_tracked`): without it, two proofs admitted back to back each
-        // saw the other's share as free. Only where the slot's worker can be read: a reservation
-        // whose growth cannot be seen (a measurement, a warm-up) would be held back in full while
-        // free commit already shows what it allocated, counting it twice.
-        if cfg!(windows) && self.current_host_bytes_for_slot(slot_key).is_some() {
+        // saw the other's share as free. Every admission on a prove slot is tracked, its worker
+        // read or not: one that starts on a worker not running yet (after a recycle, a failed
+        // attempt, an eviction) holds nothing, and all of its charge is still to come
+        // (`pending_growth` reads a worker it cannot read so). Tracking only readable workers left
+        // every cold start's RAM to come counted as free, and its whole charge as coming back to
+        // the claim gate. Work on no prove slot (a measurement, a measure worker's set-up, the
+        // Keccak unit), whose growth no slot shows, is not tracked, but is admitted against free
+        // memory net of what the tracked proofs have still to take, as they are.
+        if cfg!(windows) && self.workers.contains_key(slot_key) {
             return self.memory_ledger.try_reserve_tracked(
                 expected_peak,
                 resident,
@@ -13379,6 +15072,14 @@ impl WorkerPool {
                 |slot| self.current_host_bytes_for_slot(slot),
             );
         }
+        let available = if cfg!(windows) {
+            available.saturating_sub(
+                self.memory_ledger
+                    .pending_growth(|slot| self.current_host_bytes_for_slot(slot)),
+            )
+        } else {
+            available
+        };
         self.memory_ledger.try_reserve(
             expected_peak,
             resident,
@@ -13391,7 +15092,7 @@ impl WorkerPool {
     /// Live headroom for an admission decision: `mem_available_bytes`, less (Windows) what proofs
     /// admitted already have still to allocate (`MemoryLedger::pending_growth`), as
     /// `reserve_host_memory` takes it.
-    fn admission_available(&self) -> Option<u64> {
+    pub fn admission_available(&self) -> Option<u64> {
         let available = crate::memory::mem_available_bytes()?;
         if !cfg!(windows) {
             return Some(available);
@@ -13465,6 +15166,16 @@ impl WorkerPool {
     /// does not fit now beside what is reserved. Registered as a preemptible measurement: a committed
     /// proof that cannot otherwise fit calls `cancel`, which must stop the work and so, once its
     /// sandbox is gone, drop the charge. Proofs and claims admitted while it lives count it.
+    ///
+    /// Windows: the sandbox's job caps the work's COMMIT at `bytes`, and it is charged that much
+    /// commit beside the RAM (`reserve_preemptible_commit`), else it does not start. Without it a
+    /// proof admitted meanwhile saw free commit net only of what the work had committed so far, and
+    /// a guest committing near its cap late took what the proof was admitted on. A committed proof
+    /// refused commit preempts it as one refused RAM does (`preempt_charges_for_commit`).
+    ///
+    /// Nor does it start while a claimed proof waits in the memory line for what it would take
+    /// (`charge_held_for_waiter`), as a measurement does not: else each charge given back could be
+    /// taken by the next simulation before the proof asked again.
     pub fn reserve_preemptible_host_memory(
         &self,
         key: &str,
@@ -13474,7 +15185,28 @@ impl WorkerPool {
         if self.closing.load(Ordering::Acquire) {
             return None;
         }
+        let commit_want = if crate::memory::commit_figures().is_some() {
+            bytes
+        } else {
+            0
+        };
+        if let Some(kept) = self.charge_held_for_waiter(key, bytes, commit_want) {
+            tracing::debug!("{key}: {kept:#}");
+            return None;
+        }
         let reservation = self.reserve_host_memory(bytes, key)?;
+        let (reservation, commit_bytes) = match self.reserve_preemptible_commit(key, bytes) {
+            Ok(Some(commit)) => {
+                let held = commit.bytes();
+                (reservation.pair(commit), held)
+            }
+            Ok(None) => (reservation, 0),
+            Err(()) => {
+                // Nothing ran: no waiter is woken by the RAM given back.
+                reservation.release_quietly();
+                return None;
+            }
+        };
         let info = InflightMeasure {
             pid: Arc::new(AtomicU32::new(0)),
             pid_starttime: Arc::new(AtomicU64::new(0)),
@@ -13483,6 +15215,7 @@ impl WorkerPool {
             generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
             preempt: Arc::new(AtomicBool::new(false)),
             host_bytes: reservation.bytes(),
+            commit_bytes,
             cancel: Some(cancel),
         };
         self.inflight_measures
@@ -13496,6 +15229,36 @@ impl WorkerPool {
             },
             _reservation: reservation,
         })
+    }
+
+    /// Windows: the commit of work outside the pool whose sandbox caps its commit at `bytes`
+    /// (`reserve_preemptible_host_memory`), held on the commit ledger as an admission whose growth
+    /// is tracked: no worker of ours names its process, so all of `bytes` is held back from the
+    /// next admission's live headroom (`MemoryLedger::pending_growth`) for as long as it lives,
+    /// which counts what it has committed already twice, the safe direction. Against what may
+    /// still be committed, page-file growth included: the work allocates no pinned memory, and
+    /// so needs no free commit now. `Ok(None)` where commit is not admitted (not Windows, or
+    /// unreadable: fail open, as `reserve_commit`); `Err` when it does not fit.
+    fn reserve_preemptible_commit(
+        &self,
+        key: &str,
+        bytes: u64,
+    ) -> Result<Option<crate::memory::MemoryReservation<'_>>, ()> {
+        let Some(figures) = crate::memory::commit_figures() else {
+            return Ok(None);
+        };
+        self.commit_ledger
+            .try_reserve_tracked(
+                bytes,
+                0,
+                figures.available,
+                figures.total,
+                crate::memory::DEFAULT_HOST_RESERVE_BYTES,
+                key,
+                |slot| self.current_commit_bytes_for_slot(slot),
+            )
+            .map(Some)
+            .ok_or(())
     }
 
     /// Host memory currently claimed by in-flight proofs, in bytes.
@@ -13641,9 +15404,8 @@ impl WorkerPool {
     ///  * if the key is present but its `generation` differs, this is a LATER measurement on the same
     ///    (reused, same-pid) worker — killing it would strike a healthy sibling, so skip;
     ///  * only when the live `generation` still equals the snapshot's do we signal — and then with
-    ///    the SAME identity guard `ProvingWatchdog` uses (`pid`/start-time re-read, `pid_is_our_worker`,
-    ///    group SIGKILL then pid, the worker's `setpgid(0,0)` ensuring a forked child cannot hold the
-    ///    pipe open).
+    ///    the SAME identity guard `ProvingWatchdog` uses (`pid`/start-time re-read, then
+    ///    `crate::stop::end`: the worker and all it started, by what the miner holds of it).
     ///
     /// Crucially the `inflight_measures` lock is HELD ACROSS the kill: the measurement's RAII guard
     /// must take that same lock to deregister, so while we hold it the measurement cannot finish and
@@ -13652,10 +15414,9 @@ impl WorkerPool {
     /// `preempt` flag is set on the LIVE entry, before the kill, so the measurement's recv-failure
     /// reclassifies the kill as the typed transient `MeasurePreempted`. This takes NO *slot* lock
     /// (the measurement thread holds it, and never waits on `inflight_measures` while doing so), so
-    /// it cannot deadlock against the measurement; the only work done under the lock is a `/proc`
-    /// read, `unlink_group_sp1_shm` (bounded, whatever the worker is stuck on) and two `kill(2)`s,
-    /// none of which re-enter `inflight_measures`.
-    #[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
+    /// it cannot deadlock against the measurement; the only work done under the lock is
+    /// `crate::stop::end` (a registry lookup, `unlink_group_sp1_shm`, bounded whatever the worker is
+    /// stuck on, and the kills), none of which re-enters `inflight_measures`.
     fn preempt_one_measure(&self, key: &str, m: &InflightMeasure) -> bool {
         let map = self
             .inflight_measures
@@ -13685,88 +15446,43 @@ impl WorkerPool {
         if let Some(cancel) = &live.cancel {
             cancel();
             tracing::warn!(
-                "preempted {key} to free host RAM for a claimed proof ({} bytes)",
-                live.host_bytes
+                "preempted {key} to free host memory for a claimed proof ({} bytes of RAM, {} of \
+                 commit)",
+                live.host_bytes,
+                live.commit_bytes
             );
             return true;
         }
-        #[cfg(unix)]
-        {
-            let pid = live.pid.load(Ordering::Acquire);
-            let start = live.pid_starttime.load(Ordering::Acquire);
-            if pid == 0 {
-                return false;
-            }
-            // Belt-and-suspenders on top of the generation guard: the live Arcs must still equal what
-            // this registration recorded. They cannot have moved while the registration is live and
-            // we hold the lock, but a reused pid is rejected here too (a start time is not inheritable).
-            if pid != live.expected_pid || start != live.expected_starttime {
-                tracing::debug!(
-                    "not preempting measurement {key}: identity moved (pid {}/{} -> {pid}/{start})",
-                    live.expected_pid,
-                    live.expected_starttime
-                );
-                return false;
-            }
-            if crate::memory::pid_is_our_worker(pid, (start != 0).then_some(start)) {
-                // SAFETY: pid is non-zero (guarded above), so `kill(-pid)` can never degenerate into
-                // `kill(0)` (our whole group) or `kill(-1)` (every process we may signal). Identity is
-                // checked immediately above, and the `inflight_measures` lock is held across the kill
-                // so the slot cannot be redispatched out from under us.
-                crate::worker::unlink_group_sp1_shm(key, pid);
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
-                tracing::warn!(
-                    "preempted in-flight measurement {key} (pid {pid}) to free resources for a \
-                     claimed proof"
-                );
-                true
-            } else {
-                // The number was reaped and may have been reused — do not signal a stranger. The
-                // `preempt` flag is already set; if that measurement is in fact still ours and merely
-                // between pids, its own death/return clears the registration and the caller retries.
-                tracing::debug!(
-                    "not preempting measurement {key}: pid {pid} is no longer our worker"
-                );
-                false
-            }
+        let pid = live.pid.load(Ordering::Acquire);
+        let start = live.pid_starttime.load(Ordering::Acquire);
+        if pid == 0 {
+            return false;
         }
-        // Windows has no process groups: the worker itself is terminated, under the same identity
-        // check as the watchdog's (`memory::terminate_if_our_worker`: the pid must still be the
-        // process created at the recorded time). What it started goes with it: the SP1 measure worker
-        // puts itself in a kill-on-close job (`windows_job`), and the risc0 one executes in-process.
-        #[cfg(windows)]
-        {
-            let pid = live.pid.load(Ordering::Acquire);
-            let start = live.pid_starttime.load(Ordering::Acquire);
-            if pid == 0 || start == 0 {
-                return false;
-            }
-            if pid != live.expected_pid || start != live.expected_starttime {
-                tracing::debug!(
-                    "not preempting measurement {key}: identity moved (pid {}/{} -> {pid}/{start})",
-                    live.expected_pid,
-                    live.expected_starttime
-                );
-                return false;
-            }
-            if crate::memory::terminate_if_our_worker(pid, Some(start)) {
-                tracing::warn!(
-                    "preempted in-flight measurement {key} (pid {pid}) to free resources for a \
-                     claimed proof"
-                );
-                true
-            } else {
-                tracing::debug!(
-                    "not preempting measurement {key}: pid {pid} is no longer our worker"
-                );
-                false
-            }
+        // Belt-and-suspenders on top of the generation guard: the live Arcs must still equal what
+        // this registration recorded. They cannot have moved while the registration is live and
+        // we hold the lock, but a reused pid is rejected here too (a start time is not inheritable).
+        if pid != live.expected_pid || start != live.expected_starttime {
+            tracing::debug!(
+                "not preempting measurement {key}: identity moved (pid {}/{} -> {pid}/{start})",
+                live.expected_pid,
+                live.expected_starttime
+            );
+            return false;
         }
-        #[cfg(not(any(unix, windows)))]
-        {
+        // The worker and what it started (`crate::stop::end`: its pipes, its cgroup or job, its
+        // process group), by what the miner holds of it. The `inflight_measures` lock is held
+        // across the kill, so the slot cannot be redispatched out from under us.
+        if crate::stop::end(key, pid, (start != 0).then_some(start)) {
+            tracing::warn!(
+                "preempted in-flight measurement {key} (pid {pid}) to free resources for a claimed \
+                 proof"
+            );
+            true
+        } else {
+            // The number was reaped and may have been reused — do not signal a stranger. The
+            // `preempt` flag is already set; if that measurement is in fact still ours and merely
+            // between pids, its own death/return clears the registration and the caller retries.
+            tracing::debug!("not preempting measurement {key}: pid {pid} is no longer our worker");
             false
         }
     }
@@ -13845,6 +15561,96 @@ impl WorkerPool {
         self.reserve_host_memory(want, key)
     }
 
+    /// The commit arm of `preempt_measures_for_host` (Windows): a COMMITTED proof on `key` at `po2`
+    /// that `reserve_commit` refused stops speculative work charged commit (`commit_bytes`): a
+    /// measurement on a measure worker (ended by its pid, as for RAM) or work outside the pool (a
+    /// sandboxed witness execute, by its `cancel`), the fewest biggest-first that make it fit
+    /// (`memory::plan_measure_preemption` over the commit figures), waits for their charges to be
+    /// given back, then asks `reserve_commit` again. `None` when it cannot help: not Windows, too
+    /// late to be worth it, no such work, or stopping all of it would still not fit (a bonded proof
+    /// is the blocker).
+    ///
+    /// Each victim's charge is credited to both the reserved and the free term, as its whole
+    /// charge is held back from the free one while it lives (`reserve_preemptible_commit`); what
+    /// it had committed comes back on top, uncredited, so the plan can only under-preempt.
+    fn preempt_charges_for_commit(
+        &self,
+        key: &str,
+        po2: Option<u8>,
+        abort_at: Option<Instant>,
+        ram_want: u64,
+    ) -> Option<crate::memory::MemoryReservation<'_>> {
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        if abort_at
+            .is_some_and(|a| too_late_to_make_room(a.saturating_duration_since(Instant::now())))
+        {
+            return None;
+        }
+        let figures = crate::memory::commit_figures()?;
+        let snapshot: Vec<(String, InflightMeasure)> = self
+            .inflight_measures_snapshot()
+            .into_iter()
+            .filter(|(_, m)| m.commit_bytes > 0)
+            .collect();
+        if snapshot.is_empty() {
+            return None;
+        }
+        let charges: Vec<(String, u64)> = snapshot
+            .iter()
+            .map(|(k, m)| (k.clone(), m.commit_bytes))
+            .collect();
+        let pending = self
+            .commit_ledger
+            .pending_growth(|slot| self.current_commit_bytes_for_slot(slot));
+        let plan = crate::memory::plan_measure_preemption(
+            self.slot_commit_peak(key, po2),
+            self.current_commit_bytes_for_slot(key).unwrap_or(0),
+            self.commit_ledger.reserved_bytes(),
+            figures.available.saturating_sub(pending),
+            figures.total,
+            crate::memory::DEFAULT_HOST_RESERVE_BYTES,
+            &charges,
+        )?;
+        if plan.is_empty() {
+            // The ledger's room is there: the refusal was the free commit the RAM to come needs,
+            // which stopping this work does not plan for. Ask again; no stop.
+            return self
+                .reserve_commit(key, po2, abort_at, ram_want)
+                .ok()
+                .flatten();
+        }
+        let mut stopped = Vec::new();
+        for k in &plan {
+            if let Some((_, m)) = snapshot.iter().find(|(sk, _)| sk == k) {
+                if self.preempt_one_measure(k, m) {
+                    stopped.push(k.clone());
+                }
+            }
+        }
+        if stopped.is_empty() {
+            return None;
+        }
+        // Its charge is given back once its sandbox is gone (the registration leaves with it):
+        // wait for that, within the budget that keeps the proof's start floor.
+        let deadline = Instant::now() + reclaim_wait_budget(abort_at);
+        while Instant::now() < deadline {
+            let live = self
+                .inflight_measures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if stopped.iter().all(|k| !live.contains_key(k)) {
+                break;
+            }
+            drop(live);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.reserve_commit(key, po2, abort_at, ram_want)
+            .ok()
+            .flatten()
+    }
+
     /// Has the operator switched off every device this backend could run on?
     ///
     /// For the CLAIM gate. `prove_min_vram` applies disabled slots as a hard filter and bails when they
@@ -13864,6 +15670,14 @@ impl WorkerPool {
         // No slots at all is not "all disabled" — that is the no-worker case, which the availability
         // gate below already handles and which must not be confused with an operator decision.
         any
+    }
+
+    /// What the warmest worker of `backend` holds in RAM now (on Windows its whole process tree, an
+    /// SP1 worker's `sp1-gpu-server` included), which free RAM is already net of: what a claim gate
+    /// credits when a proof of `backend` would land on that worker and nothing else of it is
+    /// outstanding (`memory::can_admit`'s `resident`).
+    pub fn warm_host_bytes_for_backend(&self, backend: &str) -> u64 {
+        self.resident_host_bytes_for_backend(backend)
     }
 
     /// The LARGEST resident set among this backend's live workers, in bytes.
@@ -13889,14 +15703,6 @@ impl WorkerPool {
     /// cursor — so it reaches the warm slot within a pass or two, and the free waits are capped
     /// independently of the deadline. Latency, not an outage. `prove_min_vram` also now prefers a slot
     /// whose worker is already warm, which closes most of the gap directly.
-    /// What the warmest worker of `backend` holds in RAM now (on Windows its whole process tree, an
-    /// SP1 worker's `sp1-gpu-server` included), which free RAM is already net of: what a claim gate
-    /// credits when a proof of `backend` would land on that worker and nothing else of it is
-    /// outstanding (`memory::can_admit`'s `resident`).
-    pub fn warm_host_bytes_for_backend(&self, backend: &str) -> u64 {
-        self.resident_host_bytes_for_backend(backend)
-    }
-
     fn resident_host_bytes_for_backend(&self, backend: &str) -> u64 {
         self.workers
             .keys()
@@ -13998,25 +15804,81 @@ impl WorkerPool {
             .collect()
     }
 
-    /// What a claim may count on getting back from the memory held now: what proofs have reserved
-    /// (they finish), less the caps measurements are charged (a measurement's charge is its cap, not
-    /// what it holds: counted, every new measurement made the gate more permissive, and two SP1 jobs
-    /// were claimed that no memory could run), plus what the measurements really hold (a claimed
-    /// proof preempts them), what the slot's own worker holds (`resident`), what idle prove
-    /// workers hold (`idle`, recycled), and what idle measure workers hold (recycled too,
+    /// What a claim may count on getting back from the memory held now: what the proofs running
+    /// now give back when they finish (`memory::returning_from_proofs`: what their workers hold,
+    /// or on Windows, where free memory is taken net of their growth to come, what they are
+    /// charged), which is never the caps measurements are charged (a measurement's charge is its
+    /// cap, not what it holds: counted, every new measurement made the gate more permissive, and
+    /// two SP1 jobs were claimed that no memory could run), plus what the measurements really hold
+    /// (a claimed proof preempts them), what the slot's own worker holds (`resident`), what idle
+    /// prove workers hold (`idle`, recycled), and what idle measure workers hold (recycled too,
     /// `make_host_room`).
     fn returning_host_memory(&self, reserved: u64, resident: u64, idle: u64) -> u64 {
+        self.returning_host_memory_given(
+            reserved,
+            resident,
+            idle,
+            self.busy_prove_host_bytes(),
+            cfg!(windows),
+        )
+    }
+
+    /// [`Self::returning_host_memory`], with what the workers of the proofs running now hold
+    /// (`proofs_hold`) and whether free memory is taken net of what those proofs have still to
+    /// allocate (`net_of_growth`) passed in.
+    fn returning_host_memory_given(
+        &self,
+        reserved: u64,
+        resident: u64,
+        idle: u64,
+        proofs_hold: u64,
+        net_of_growth: bool,
+    ) -> u64 {
         let (charged, holding) = self.measures_charged_and_holding();
         let idle_measures = self
             .idle_measure_holdings()
             .iter()
             .fold(0u64, |sum, (_, held)| sum.saturating_add(*held));
-        reserved
-            .saturating_sub(charged)
+        // Where free memory is taken net of the proofs' growth to come (Windows), their whole
+        // charges come back, and those are the tracked admissions: every proof's
+        // (`reserve_host_memory`). Not the other charges the ledger holds that no measurement
+        // registered (a measure worker's set-up, the Keccak unit), whose growth free memory is not
+        // net of: counted as a proof's, their whole charge read as coming back.
+        let proofs = if net_of_growth {
+            self.memory_ledger
+                .tracked_bytes()
+                .min(reserved.saturating_sub(charged))
+        } else {
+            reserved.saturating_sub(charged)
+        };
+        crate::memory::returning_from_proofs(proofs, proofs_hold, net_of_growth)
             .saturating_add(holding)
             .saturating_add(resident)
             .saturating_add(idle)
             .saturating_add(idle_measures)
+    }
+
+    /// What the workers of the proofs running now hold in host RAM, as admission reads a worker
+    /// (`current_host_bytes_for_slot`): the slots that are taken and have a worker. One a
+    /// measurement runs on is left out (it is counted with the measurements), and one that
+    /// cannot be read counts nothing, as memory that is not known to come back.
+    fn busy_prove_host_bytes(&self) -> u64 {
+        let measuring: HashSet<String> = self
+            .inflight_measures_snapshot()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        self.workers
+            .iter()
+            .filter(|(key, entry)| {
+                matches!(
+                    entry.slot.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ) && !measuring.contains(*key)
+            })
+            .fold(0u64, |sum, (key, _)| {
+                sum.saturating_add(self.current_host_bytes_for_slot(key).unwrap_or(0))
+            })
     }
 
     /// Host RAM a measure-pool worker holds now (its tree, as `current_host_bytes_for_slot` reads a
@@ -14052,15 +15914,18 @@ impl WorkerPool {
     /// What the measurements in flight are charged on the ledger (their caps), and what they hold
     /// now, which a claimed proof gets back by preempting them: a measurement on a worker by that
     /// worker's reading; work outside the pool (`cancel` set: a sandboxed SP1 witness execute, whose
-    /// tree no pid here names) by its charge, as the preemption planner credits it
-    /// (`preempt_measures_for_host`).
+    /// tree no pid here names) by nothing. Its charge still comes off what is reserved, but free RAM
+    /// is already net of what its sandbox touched, and crediting the whole cap there as well counted
+    /// the part it never touched twice: a claim passed on a simulation holding 2 GiB of a 16 GiB cap,
+    /// and its proof then found only the 2 GiB the preemption freed. The preemption planner may
+    /// credit more (`preempt_measures_for_host`): it re-tests the live figure after it.
     fn measures_charged_and_holding(&self) -> (u64, u64) {
         let measures = self.inflight_measures_snapshot();
         measures
             .iter()
             .fold((0u64, 0u64), |(charged, holding), (key, m)| {
                 let held = if m.cancel.is_some() {
-                    m.host_bytes
+                    0
                 } else {
                     self.measuring_host_bytes(key).unwrap_or(0)
                 };
@@ -14069,6 +15934,17 @@ impl WorkerPool {
                     holding.saturating_add(held),
                 )
             })
+    }
+
+    /// The commit charged to speculative work in flight (`reserve_preemptible_commit`: measurements
+    /// on measure workers, and work outside the pool), which a claimed proof gets back by preempting
+    /// it (`preempt_charges_for_commit`). 0 elsewhere than Windows.
+    fn preemptible_commit_charged(&self) -> u64 {
+        self.inflight_measures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .fold(0u64, |sum, m| sum.saturating_add(m.commit_bytes))
     }
 
     /// What the worker a measurement runs on holds now: a measure worker's, else the prove worker's
@@ -14134,14 +16010,19 @@ impl WorkerPool {
     /// CURRENT server residency — a job declined while a server is warm becomes claimable once that
     /// server goes idle/evicted, so this is a transient skip, NOT a permanent verdict.
     ///
-    /// `measured_peak_bytes == 0` means "unknown" (an older measure worker, off-Linux, or the portable
-    /// executor — none of which have the native-executor server-stacking) → do NOT gate. An unreadable
-    /// `mem_total` also fails open, matching `reserve_host_memory`.
+    /// `measured_peak_bytes == 0` means "unknown": not gated (an older measure worker, or a guest
+    /// that grew the worker by less than a page), except on Windows, where a measure worker that ran
+    /// a guest reports its private commit's rise and never 0, so a 0 is no reading and is weighed as
+    /// the most a measurement may grow by (`memory::sp1_execute_peak_to_gate`). The guest runs inside
+    /// `sp1-gpu-server` at prove time with the portable executor too, so the sum stands. An
+    /// unreadable `mem_total` fails open, matching `reserve_host_memory`.
     pub fn sp1_execute_provable_beside_server(&self, measured_peak_bytes: u64) -> bool {
-        if measured_peak_bytes == 0 {
-            return true;
-        }
         let Some(total) = crate::memory::mem_total_bytes() else {
+            return true;
+        };
+        let Some(measured_peak_bytes) =
+            crate::memory::sp1_execute_peak_to_gate(measured_peak_bytes, cfg!(windows), total)
+        else {
             return true;
         };
         // FLOOR the server term at its warm estimate, not just its CURRENT residency. The
@@ -14167,15 +16048,115 @@ impl WorkerPool {
         // execute and would refuse almost every SP1 job at claim — worse than the narrow release
         // window. The release (not an OOM) is the SAFE direction, and the window needs the server to
         // grow past its typical 17.6 GiB between claim and prove. Accepted trade-off.
+        //
+        // Windows: the figure is a whole SP1 proof's (40 GiB), which admission charges clamped to
+        // what the host can admit (`memory::admissible_unmeasured_peak_for`: below 40 GiB on a host
+        // under ~57 GiB of RAM, where a proof then runs alone). The same clamp here, or no SP1 job
+        // would be claimed at all on a host under ~43 GiB, where one runs alone today; a heavy
+        // guest still does not fit beside it.
+        let floor = if cfg!(windows) {
+            crate::memory::admissible_unmeasured_peak_for(
+                zkminer_prover_protocol::BACKEND_SP1,
+                total,
+            )
+        } else {
+            crate::memory::unmeasured_peak_for(zkminer_prover_protocol::BACKEND_SP1)
+        };
         let server = self
             .resident_host_bytes_sum_for_backend(zkminer_prover_protocol::BACKEND_SP1)
-            .max(crate::memory::unmeasured_peak_for(
-                zkminer_prover_protocol::BACKEND_SP1,
-            ));
+            .max(floor);
         measured_peak_bytes
             .saturating_add(server)
             .saturating_add(crate::memory::DEFAULT_HOST_RESERVE_BYTES)
             <= total
+    }
+
+    /// What a measurement on the measure slot `key` of `backend` is charged while it runs
+    /// (`execute_cycles`), on a host with `total` bytes of RAM, or why it must not start now (a typed
+    /// `HostMemoryShortage`, nothing ran). RAM: the most its executor may hold (SP1's cap,
+    /// `memory::sp1_measure_charge_bytes`, or risc0's self-guard ceiling), recycling idle prove
+    /// workers for it when that is what it takes (`make_measure_room`). Windows: its COMMIT too
+    /// (`memory::measure_commit_charge`), on the commit ledger as work outside a proof is charged
+    /// there (`reserve_preemptible_commit`), with idle workers recycled likewise
+    /// (`make_measure_commit_room`): commit, not RAM, is what runs out there, a proof's VRAM being
+    /// commit. Without it a proof admitted on commit a measurement had not taken yet lost it as the
+    /// guest grew, and a claimed proof waiting for commit watched measurements take what came back.
+    /// Neither while a claimed proof waits in the memory line for what it would take
+    /// (`charge_held_for_waiter`). With the commit it holds, which a claimed proof may preempt
+    /// (`preempt_charges_for_commit`).
+    fn reserve_measure_charge(
+        &self,
+        key: &str,
+        backend: &str,
+        total: u64,
+        set_up: bool,
+    ) -> anyhow::Result<(crate::memory::MemoryReservation<'_>, u64)> {
+        let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            crate::memory::sp1_measure_charge_bytes(total, set_up)
+        } else {
+            crate::memory::RISC0_EXECUTE_PEAK_BYTES.min(crate::memory::max_admissible_budget(total))
+        };
+        let commit_want = if crate::memory::commit_figures().is_some() {
+            crate::memory::measure_commit_charge(backend, total, set_up)
+        } else {
+            0
+        };
+        // Speculative work does not take memory (RAM, or on Windows commit) a claimed proof is
+        // waiting for.
+        if let Some(kept) = self.charge_held_for_waiter(key, want, commit_want) {
+            return Err(kept);
+        }
+        let Some(ram) = self
+            .reserve_host_memory(want, key)
+            .or_else(|| self.make_measure_room(key, want))
+        else {
+            return Err(anyhow::Error::new(
+                zkminer_prover_protocol::types::HostMemoryShortage {
+                    kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
+                    attempted: false,
+                    slot_key: key.to_string(),
+                    needed: want,
+                    reserved: self.reserved_host_memory(),
+                    available: crate::memory::mem_available_bytes().unwrap_or(0),
+                },
+            ));
+        };
+        if commit_want == 0 {
+            return Ok((ram, 0));
+        }
+        // One that can never fit here is said once an hour: no job of the backend is measured, so
+        // none is claimed, and nothing else would tell why.
+        if let Some(total) = crate::memory::commit_figures()
+            .map(|c| c.total)
+            .filter(|t| crate::memory::commit_never_admitted(commit_want, *t))
+        {
+            note_measurement_too_large(backend, commit_want, total);
+        }
+        match self
+            .reserve_preemptible_commit(key, commit_want)
+            .ok()
+            .flatten()
+            .or_else(|| self.make_measure_commit_room(key, commit_want))
+        {
+            Some(commit) => {
+                let held = commit.bytes();
+                Ok((ram.pair(commit), held))
+            }
+            None => {
+                // Nothing ran: no waiter is woken by the RAM given back.
+                ram.release_quietly();
+                Err(anyhow::Error::new(
+                    zkminer_prover_protocol::types::HostMemoryShortage {
+                        kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                        attempted: false,
+                        slot_key: key.to_string(),
+                        needed: commit_want,
+                        reserved: self.commit_ledger.reserved_bytes(),
+                        available: crate::memory::commit_figures().map_or(0, |c| c.available),
+                    },
+                ))
+            }
+        }
     }
 
     /// Make host-RAM room for a cycle MEASUREMENT (SP1 or risc0) that `reserve_host_memory` just
@@ -14309,6 +16290,75 @@ impl WorkerPool {
         // `make_host_room` does, then retry the reservation.
         wait_for_reclaim(key, HOST_ROOM_RECLAIM_WAIT);
         self.reserve_host_memory(want, key)
+    }
+
+    /// Windows: [`Self::make_measure_room`] for the COMMIT a measurement on `key` is charged
+    /// (`bytes`, `memory::measure_commit_charge`) and was just refused: recycle idle prove workers
+    /// of any backend, the most commit first and the fewest that make it fit, under the same
+    /// cooldown, and never while proofs run (it waits for their end instead, as for RAM), then ask
+    /// again. Without it a host whose idle workers keep most of its commit (an idle SP1 server
+    /// keeps ~34 GiB of it, its VRAM included) refused every measurement, and so every claim, for
+    /// good: nothing else recycles an idle worker. `None` when it cannot help.
+    fn make_measure_commit_room(
+        &self,
+        key: &str,
+        bytes: u64,
+    ) -> Option<crate::memory::MemoryReservation<'_>> {
+        if self.closing.load(Ordering::Acquire) || self.memory_ledger.tracked_count() > 0 {
+            return None;
+        }
+        let figures = crate::memory::commit_figures()?;
+        let pending = self
+            .commit_ledger
+            .pending_growth(|slot| self.current_commit_bytes_for_slot(slot));
+        let available = figures.available.saturating_sub(pending);
+        let reserved = self.commit_ledger.reserved_bytes();
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let fits = |freed: u64| {
+            crate::memory::can_admit(
+                bytes,
+                0,
+                reserved,
+                available.saturating_add(freed),
+                figures.total,
+                reserve,
+            )
+        };
+        let mut holdings = self.idle_commit_holdings_except(None);
+        holdings.retain(|(_, held)| *held >= MIN_EVICTABLE_HOLDING);
+        holdings.sort_by_key(|(_, held)| std::cmp::Reverse(*held));
+        let mut victims: Vec<String> = Vec::new();
+        let mut freed: u64 = 0;
+        for (k, held) in holdings {
+            if fits(freed) {
+                break;
+            }
+            victims.push(k);
+            freed = freed.saturating_add(held);
+        }
+        if victims.is_empty() || !fits(freed) {
+            return None;
+        }
+        {
+            let mut last = self
+                .last_measure_eviction
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < MEASURE_EVICT_COOLDOWN) {
+                return None;
+            }
+            if self
+                .evict_idle_siblings(key, &victims, "commit for a measurement")
+                .is_empty()
+            {
+                return None;
+            }
+            *last = Some(Instant::now());
+        }
+        // Commit comes back with the process, but give the driver a moment for its VRAM (as
+        // `reserve_commit` does).
+        std::thread::sleep(Duration::from_millis(500));
+        self.reserve_preemptible_commit(key, bytes).ok().flatten()
     }
 
     /// Make room in host RAM for a proof on `key` that `reserve_host_memory` just refused, by
@@ -14522,13 +16572,15 @@ impl WorkerPool {
         ram_want: u64,
         on_slot: Option<&str>,
     ) -> bool {
-        let Some(figures) = crate::memory::commit_figures() else {
+        // A claim's figures: the page files are not counted on to grow into disk space a proof's
+        // segment files were promised (`memory::claim_commit_figures`).
+        let Some(figures) = crate::memory::claim_commit_figures() else {
             return true;
         };
         let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
         // The card it starts on, when known (`risc0_claim_charge`), else the most any card takes.
         let want = match on_slot {
-            Some(slot) => self.slot_commit_peak_in(slot, po2, figures.total),
+            Some(slot) => self.slot_commit_peak(slot, po2),
             None => self.backend_commit_peak_in(backend, po2, figures.total),
         };
         let other_peak = self
@@ -14617,10 +16669,18 @@ impl WorkerPool {
             .saturating_add(crate::memory::pinned_commit_margin(figures.limit));
         // The cheap test first: this runs per candidate job, and the holdings below are a process
         // snapshot per worker.
+        // The commit charged to work outside the pool comes off both terms: a claimed proof
+        // preempts it (`preempt_charges_for_commit`), and its whole charge is held back from the
+        // free term while it lives (`reserve_preemptible_commit`).
+        let preemptible = self.preemptible_commit_charged();
         let pending = self
             .commit_ledger
-            .pending_growth(|slot| self.current_commit_bytes_for_slot(slot));
-        let reserved = self.commit_ledger.reserved_bytes();
+            .pending_growth(|slot| self.current_commit_bytes_for_slot(slot))
+            .saturating_sub(preemptible);
+        let reserved = self
+            .commit_ledger
+            .reserved_bytes()
+            .saturating_sub(preemptible);
         let available = figures.available.saturating_sub(pending);
         if figures.available >= host_need
             && crate::memory::can_admit(want, 0, reserved, available, figures.total, reserve)
@@ -14700,12 +16760,19 @@ impl WorkerPool {
             self.gpu_lock_for(slot)
                 .is_some_and(|lock| lock.try_lock().is_err())
         };
-        let free: Vec<&(String, u8)> = cards.iter().filter(|(s, _)| !proving(s)).collect();
-        let from: Vec<&(String, u8)> = if free.is_empty() {
+        // Not a card that can never be admitted for the job here (`host_never_holds`): it never
+        // runs one, so the job starts on another.
+        let able: Vec<&(String, u8)> = cards
+            .iter()
+            .filter(|(s, p)| self.host_never_holds(s, Some(*p)).is_none())
+            .collect();
+        let cards: Vec<&(String, u8)> = if able.is_empty() {
             cards.iter().collect()
         } else {
-            free
+            able
         };
+        let free: Vec<&(String, u8)> = cards.iter().copied().filter(|(s, _)| !proving(s)).collect();
+        let from: Vec<&(String, u8)> = if free.is_empty() { cards } else { free };
         from.into_iter()
             .map(|(slot, po2)| (self.slot_host_peak(slot, Some(*po2)), slot.clone(), *po2))
             .max_by_key(|(bytes, _, _)| *bytes)
@@ -14764,6 +16831,12 @@ impl WorkerPool {
             // Fail OPEN, matching `reserve_host_memory`. See the note there.
             return true;
         };
+        // Windows: never a job no card of its backend can ever be admitted for here
+        // (`host_never_holds`): its proof would fail at the commit limit, or page the PC.
+        if let Some(short) = self.no_card_holds(backend, |_| po2) {
+            note_host_too_small(backend, &short);
+            return false;
+        }
         // SP1 Metal port ZS11: less what an SP1 server start under way will still take (macOS).
         let available = self.available_beside_sp1_starts(backend, available);
         let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
@@ -14937,8 +17010,13 @@ impl WorkerPool {
         // the SP1 SDK forks `sp1-gpu-server` into our group, and it is the grandchild that holds the
         // memory. Less accurate than the cgroup counter — high-water marks do not necessarily
         // coincide, so the sum can overstate — and overstating is the safe direction.
-        let live =
-            crate::memory::process_group_peak_bytes(std::path::Path::new("/proc"), pid as i32)?;
+        // Not on Windows, which has no `/proc`: there a path rooted at `/` is relative to the
+        // current drive, whose root any local account may create folders in.
+        #[cfg(not(windows))]
+        let proc_root = Some(std::path::Path::new("/proc"));
+        #[cfg(windows)]
+        let proc_root: Option<&std::path::Path> = None;
+        let live = crate::memory::process_group_peak_bytes(proc_root?, pid as i32)?;
         // SP1 on a Mac (SP1 Metal port ZS11, ZS4's hand-off): the helper's peak is not the CUDA-era
         // 16 GiB stand-in added on top, which counted it twice against ZS3's table (whose group
         // figure contains the helper's Groth16 phase, measured beside the server): the live group's
@@ -15017,6 +17095,7 @@ impl WorkerPool {
             entry.vram_bytes,
             program,
             oom_may_be_recorded(admitted, now),
+            true,
         );
         // A fresh worker at the new size, with clean VRAM.
         entry.clear_pid();
@@ -15133,9 +17212,8 @@ impl WorkerPool {
 
     /// The reason a backend DECLINED, if every slot serving it declined.
     ///
-    /// A declined backend must not be reported as `Simulated` either: that is the
-    /// demo-mode signal, and the pre-claim gate deliberately no-ops in demo mode. A host
-    /// whose only worker declined would otherwise look like a demo and resume claiming.
+    /// `engine::backend_sources` reports nothing for a declined backend, in a simulated market
+    /// too: its worker has said it cannot prove here, and the pre-claim gate declines its jobs.
     pub fn backend_declined(&self, backend: &str) -> Option<String> {
         let mut reason = None;
         let mut saw_any = false;
@@ -15969,6 +18047,21 @@ impl WorkerPool {
             .collect()
     }
 
+    /// The canonical PCI bus id of each card the prove slots run on, by benchmark device id
+    /// (`benchmark_device_id`): what the Settings screen's device toggles are kept with, so that
+    /// each follows its card when the cards' places change. A card whose bus id is unknown is left
+    /// out.
+    pub fn device_bus_ids(&self) -> std::collections::BTreeMap<String, String> {
+        self.workers
+            .iter()
+            .filter_map(|(key, entry)| {
+                let bus = entry.pci_bus_id.as_deref()?;
+                let device = Self::benchmark_device_id(key);
+                (device != "cpu").then(|| (device, crate::discovery::normalize_pci_bus_id(bus)))
+            })
+            .collect()
+    }
+
     /// Canonical benchmark device id for a GPU slot.
     ///
     /// `cuda` keeps the bare `gpuN` form so every existing `benchmarks.json`
@@ -16140,7 +18233,10 @@ impl WorkerPool {
             })
             .collect();
         if let Some(idx) = slot_cuda_index(key) {
-            return read_card_occupancy(idx, &slot_pids);
+            // By the card's address where the slot has it: an index reads another card once one has
+            // fallen off the bus (`smi_card_id`).
+            let pci_bus_id = self.workers.get(key).and_then(|e| e.pci_bus_id.as_deref());
+            return read_card_occupancy(idx, pci_bus_id, &slot_pids);
         }
         let gpu_tag = key.split(':').nth(1)?;
         let pci_bus_id = self.workers.get(key)?.pci_bus_id.as_deref()?;
@@ -17107,6 +19203,24 @@ impl WorkerPool {
         // executor shares its memory through memfds, host RAM charged here, so `/dev/shm` takes no
         // reservation.
         let committed = abort_at.is_some();
+        // Windows: never a proof this card can never be admitted for here (`host_never_holds`): it
+        // would fail at the commit limit, or page the PC. Refused as nothing having run, out of
+        // the memory line (it must not hold up a job that can run): the caller tries another card,
+        // and with none (`backend_never_held`) holds the job, not counted, until its release point.
+        if let Some(short) = self.host_never_holds(key, po2) {
+            note_host_too_small(key.split(':').next().unwrap_or(key), &short);
+            self.leave_memory_line();
+            return Err(anyhow::Error::new(
+                zkminer_prover_protocol::types::HostMemoryShortage {
+                    kind: short.kind,
+                    attempted: false,
+                    slot_key: key.to_string(),
+                    needed: short.need,
+                    reserved: self.reserved_host_memory(),
+                    available: short.total,
+                },
+            ));
+        }
         // Not memory a job waiting longer for it is due (`memory_held_for_waiter`).
         if let Some(kept) = self.memory_held_for_waiter(key, want, po2, abort_at) {
             return Err(kept);
@@ -17249,15 +19363,23 @@ impl WorkerPool {
                 }
             }
         };
-        // Windows: and the commit it will take, held with the RAM (`reserve_commit`).
+        // Windows: and the commit it will take, held with the RAM (`reserve_commit`). A committed
+        // proof refused it may preempt sandboxed witness executes charged commit, as the RAM arm
+        // preempts them for RAM (`preempt_charges_for_commit`).
         let _memory_reservation = match self.reserve_commit(key, po2, abort_at, want) {
             Ok(Some(commit)) => _memory_reservation.pair(commit),
             Ok(None) => _memory_reservation,
-            Err(shortage) => {
-                // Nothing ran: no waiter is woken by the RAM given back (`release_quietly`).
-                _memory_reservation.release_quietly();
-                return Err(anyhow::Error::new(shortage));
-            }
+            Err(shortage) => match committed
+                .then(|| self.preempt_charges_for_commit(key, po2, abort_at, want))
+                .flatten()
+            {
+                Some(commit) => _memory_reservation.pair(commit),
+                None => {
+                    // Nothing ran: no waiter is woken by the RAM given back (`release_quietly`).
+                    _memory_reservation.release_quietly();
+                    return Err(anyhow::Error::new(shortage));
+                }
+            },
         };
         // Admitted: out of the memory line.
         self.leave_memory_line();
@@ -17278,6 +19400,9 @@ impl WorkerPool {
         // absolute, so a long wait here shrinks the budget instead of being ignored.
         // If the instant already passed, don't start at all — return so the caller
         // releases the job while its releaseJob can still land.
+        // Whether the watchdog below runs out at the wedge budget (the time a proof of this size can
+        // take) rather than at the job's deadline: only then does a kill say the card hung.
+        let mut wedge_bounded = timeout.is_some();
         let watchdog_timeout = match abort_at {
             None => timeout,
             Some(abort) => {
@@ -17298,6 +19423,7 @@ impl WorkerPool {
                     ));
                 }
                 // Kill on whichever fires first: the wedge budget or the deadline.
+                wedge_bounded = timeout.is_some_and(|t| t < remaining);
                 Some(timeout.map_or(remaining, |t| t.min(remaining)))
             }
         };
@@ -17366,7 +19492,7 @@ impl WorkerPool {
             // The worker reads a witness job's input from its bundle: nothing inline.
             ProveInput::Witness(w) => (Vec::new(), Some(Box::new(w.clone()))),
         };
-        if let Err(e) = handle.send(&WorkerCommand::Prove {
+        let command = WorkerCommand::Prove {
             request_id,
             elf: elf.to_vec(),
             input_data,
@@ -17385,15 +19511,14 @@ impl WorkerPool {
             } else {
                 zkminer_prover_protocol::OutputKind::Groth16
             },
-        }) {
-            // Send failed (broken pipe = worker died before receiving the command).
-            Self::mark_slot_failed(&mut slot, entry);
-            return Err(e);
-        }
+        };
 
-        // Start proving timeout watchdog if a deadline is set.
-        // The watchdog SIGKILLs the worker via PID if the proof exceeds the timeout.
-        // On SIGKILL, recv_proof gets EOF and returns an error, releasing the Mutex.
+        // Start proving timeout watchdog if a deadline is set, BEFORE the command is written: a
+        // worker that is alive and does not read its pipe (the ELF and input are far more than a
+        // pipe holds) would otherwise hold that write, and with it the card, the slot and the
+        // job's way to a release, for good.
+        // The watchdog ends the worker if the proof exceeds the timeout (`crate::stop::end`): the
+        // write below fails, or recv_proof gets EOF and returns an error, releasing the Mutex.
         let _watchdog = watchdog_timeout.map(|t| {
             ProvingWatchdog::with_deadline(
                 entry.pid.clone(),
@@ -17404,6 +19529,18 @@ impl WorkerPool {
                 abort_at.map(|at| (at, sleep_mark)),
             )
         });
+        let sent = handle.send(&command);
+        drop(command);
+        if let Err(e) = sent {
+            if !entry.intentional_kill.load(Ordering::Acquire) {
+                // Send failed (broken pipe = worker died before receiving the command).
+                Self::mark_slot_failed(&mut slot, entry);
+                return Err(e);
+            }
+            // Ended on purpose (the watchdog above, a cancel, the recycle) while the command was
+            // being written: its pipes are stopped, so the read below reports the end at once and
+            // the kill is accounted for there, as one that came while the worker proved.
+        }
         // Under Windows, a GPU proof whose memory another program's pushes off the card is stopped
         // rather than left to run many times slower (see `SpillWatch`).
         let spill_watch = SpillWatch::new(
@@ -17467,11 +19604,14 @@ impl WorkerPool {
         )));
         // Whose death a recycle reports (`take_recycled`): read before a death clears it.
         let proof_pid = entry.pid.load(Ordering::SeqCst);
+        let proof_worker = (proof_pid, entry.pid_starttime.load(Ordering::Acquire));
         let proof_response = handle.recv_proof(request_id, &on_progress);
         slot.note_used(UseKind::Proof);
 
         // How a worker that died mid-proof ended and what it said last, added to the error (below).
         let mut death_note: Option<String> = None;
+        // The MiB off the card when a spill of the proof's own making stopped it (below).
+        let mut own_spill: Option<u64> = None;
         // If recv_proof failed (EOF, stream corruption, protocol desync),
         // kill the worker to prevent reusing a corrupted IPC stream.
         if let Err(ref e) = proof_response {
@@ -17498,17 +19638,10 @@ impl WorkerPool {
                     h.await_exit_visible(Duration::from_secs(1));
                 }
             }
-            // A worker that exited declined (`WORKER_EXIT_DECLINED`) found it cannot run its backend
-            // on this host, before it ran this job's guest: the slot is declined, and the job is not
-            // at fault.
-            if is_eof && slot.handle.as_mut().is_some_and(|h| h.exited_declined()) {
-                Self::decline_slot(&mut slot, entry, key);
-                return Err(anyhow::Error::new(
-                    zkminer_prover_protocol::types::WorkerDeclined {
-                        slot_key: key.to_string(),
-                    },
-                ));
-            }
+            // A host shortage the proof's own job stayed within (set below): it marks no one.
+            let mut outside_the_job = false;
+            // Not a decline, whatever status it exited with (`WorkerHandle::exited_declined`): it
+            // was sent this job's guest, which may have chosen that status. A death like any other.
             #[cfg(unix)]
             let host_oom = !entry.intentional_kill.load(Ordering::Acquire)
                 && slot
@@ -17528,10 +19661,16 @@ impl WorkerPool {
                 } else {
                     None
                 };
-                crate::memory::windows_failure_is_host_shortage(
+                // What the proof had still to take of its commit charge: a single large request
+                // that fails at the limit leaves free commit above the low-water mark.
+                let still_to_take = self
+                    .slot_commit_peak(key, po2)
+                    .saturating_sub(low_water.tree_peak().unwrap_or(0));
+                crate::memory::windows_failure_is_host_shortage_needing(
                     code,
                     low_water.started_at(),
                     low_water.lowest(),
+                    still_to_take,
                 )
             };
             #[cfg(not(any(unix, windows)))]
@@ -17558,23 +19697,37 @@ impl WorkerPool {
 
             // Don't count intentional kills (timeout/cancel) as failures —
             // otherwise 3 timeouts permanently retire the slot. A host OOM is likewise not the
-            // slot's fault.
-            // The proof stayed within its reservation while the host ran short (`stayed_within_charge`).
-            let mut outside = false;
+            // slot's fault, though the attempt is the job's (below).
             if entry.intentional_kill.load(Ordering::Acquire) {
-                tracing::info!(
-                    "Worker {key} killed intentionally (timeout/cancel), not counting as failure"
-                );
+                // The watchdog ended a proof that ran past what its size can take and well before
+                // the job's deadline: the worker stopped answering (a driver hang, most often). Not
+                // a respawn failure (no back-off), but counted against the card like a death, so a
+                // card that hangs in proof after proof is set aside as one whose worker dies is.
+                let hung = wedge_bounded
+                    && _watchdog.as_ref().is_some_and(ProvingWatchdog::fired)
+                    && abort_at.is_none_or(|abort| sleep_mark.now_counting_sleep() < abort);
+                if hung {
+                    tracing::warn!(
+                        "Worker {key} stopped answering mid-proof and was killed by its watchdog; \
+                         counted against the card"
+                    );
+                } else {
+                    tracing::info!(
+                        "Worker {key} killed intentionally (timeout/cancel), not counting as failure"
+                    );
+                }
                 Self::mark_slot_dead(&mut slot, entry);
+                if hung {
+                    Self::note_hang(&mut slot, key);
+                }
             } else if host_oom {
-                outside = self.stayed_within_charge(key, po2, want, &low_water);
                 if cfg!(windows) {
                     tracing::error!(
                         "Worker {key} died while the host was OUT OF COMMIT ({} free at the \
-                         lowest). This is an environmental limit, not a prover fault, and it is not \
-                         counted against this GPU. Commit is RAM plus the page file (Task Manager, \
-                         Performance, Memory, \"Committed\"): a system-managed page file grows by \
-                         itself, a fixed-size one limits it.",
+                         lowest). Not counted against this GPU; the attempt counts against the \
+                         job. Commit is RAM plus the page file (Task Manager, Performance, Memory, \
+                         \"Committed\"): a system-managed page file grows by itself, a fixed-size \
+                         one limits it.",
                         low_water
                             .lowest()
                             .map(|b| format!("{:.1} GiB", b as f64 / 1024.0 / 1024.0 / 1024.0))
@@ -17597,17 +19750,32 @@ impl WorkerPool {
                          investigating the prover."
                     );
                 }
-                if outside {
-                    tracing::warn!(
-                        "{key}: its proof stayed within the memory reserved for it; the host ran \
-                         short for another reason (another program, or the page file not growing in \
-                         time). Not held against the job, and its card's figure is not raised."
-                    );
+                // Whose doing, by the miner's own reading: something other than its own processes
+                // took the commit (`LowWater::foreign_shortage`) while the proof stayed within its
+                // charge. Then the card's figure is not raised (it covered this job), and the
+                // operator is told the host itself is short. Otherwise the figure did not cover the
+                // job: raise it. Never a reason to excuse the attempt: a worker can hold commit
+                // where the miner does not see it. And only on what the miner saw itself (free
+                // commit at the low-water mark, or the kernel's OOM kill): an exit code beside free
+                // commit merely under what the proof still had to take spares the card and
+                // teaches it nothing, as the worker chose the code.
+                let foreign = low_water.foreign_shortage();
+                if foreign {
+                    note_host_commit_short(key, low_water.lowest());
                 }
-                // As below: the card's learned figure did not cover this job, unless the proof
-                // stayed within it (the shortage came from elsewhere): raise it then, not otherwise.
-                if !outside {
-                    self.raise_learned_after_shortage(key, po2);
+                let seen_short = !cfg!(windows)
+                    || low_water
+                        .lowest()
+                        .is_some_and(|l| l <= crate::memory::HOST_SHORT_LOW_WATER_BYTES);
+                let within = foreign && self.stayed_within_charge(key, po2, want, &low_water);
+                // Marks no one (`ShortageOutsideTheJob`), though it costs the attempt.
+                outside_the_job = cfg!(windows) && within;
+                if seen_short && !within {
+                    self.raise_learned_after_shortage(
+                        key,
+                        po2,
+                        zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
+                    );
                 }
                 Self::mark_slot_dead(&mut slot, entry);
             } else {
@@ -17615,21 +19783,23 @@ impl WorkerPool {
                 Self::note_death_mid_proof(&mut slot, key);
             }
 
-            // Report it to the CALLER as a memory shortage, not as a prover failure, so the retry
-            // loop waits for the host instead of excluding a healthy slot and releasing the job.
+            // Report it to the CALLER as a memory shortage the proof ran into (`attempted`), not as
+            // a prover failure, so the retry loop does not exclude a healthy slot. It counts the
+            // attempt: whether the worker's own processes took the commit cannot be told for sure.
             if host_oom {
-                let err = anyhow::Error::new(zkminer_prover_protocol::types::HostMemoryShortage {
-                    kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
-                    attempted: true,
-                    slot_key: key.to_string(),
-                    needed: want,
-                    reserved: self.reserved_host_memory(),
-                    available: crate::memory::mem_available_bytes().unwrap_or(0),
-                });
-                return Err(if outside {
-                    err.context(zkminer_prover_protocol::types::ShortageFromOutside)
+                let shortage =
+                    anyhow::Error::new(zkminer_prover_protocol::types::HostMemoryShortage {
+                        kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
+                        attempted: true,
+                        slot_key: key.to_string(),
+                        needed: want,
+                        reserved: self.reserved_host_memory(),
+                        available: crate::memory::mem_available_bytes().unwrap_or(0),
+                    });
+                return Err(if outside_the_job {
+                    shortage.context(zkminer_prover_protocol::types::ShortageOutsideTheJob)
                 } else {
-                    err
+                    shortage
                 });
             }
 
@@ -17637,8 +19807,26 @@ impl WorkerPool {
             // that card is short of memory now, not ill and not the job's fault. Reported as the
             // shortage it is, so the job goes to a card where it fits (or waits for this one) rather
             // than spending an attempt; the slot was not counted a failure (an intentional kill).
+            // Only with evidence of that other program (`spill_is_anothers`): without it the proof's
+            // own memory did not fit its card, which is a failure of this attempt like any other
+            // (below), counted against the job.
             if let Some(evicted_mib) = spill_watch.stopped() {
-                return Err(self.spill_shortage(key, evicted_mib));
+                let admitted = self
+                    .admitted_foreign
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(key)
+                    .copied();
+                if spill_watch.anothers_doing(admitted) {
+                    return Err(self.spill_shortage(key, evicted_mib));
+                }
+                tracing::warn!(
+                    "{key}: the proof stopped for its memory moving off the card ({evicted_mib} \
+                     MiB) had no other program's memory there to account for it (none that grew \
+                     while it ran, under 1 GiB when it started): its own did not fit, and the \
+                     attempt counts as failed"
+                );
+                own_spill = Some(evicted_mib);
             }
 
             // Distinguish a DEADLINE-driven kill from a GPU wedge. When the deadline
@@ -17664,7 +19852,7 @@ impl WorkerPool {
 
             // Stopped by the outage recycle (`stop_slots`): reported as such, so the caller retries
             // it without counting an attempt against the job or the card.
-            if self.take_recycled(key, proof_pid) {
+            if self.take_recycled(key, proof_worker) {
                 return Err(anyhow::Error::new(WorkerRecycled {
                     slot_key: key.to_string(),
                 }));
@@ -17676,6 +19864,15 @@ impl WorkerPool {
             Some(note) => proof_response.map_err(|e| e.context(format!("{key}: {note}"))),
             None => proof_response,
         };
+        let proof_response = match own_spill {
+            Some(mib) => proof_response.map_err(|e| {
+                e.context(format!(
+                    "{key}: stopped, its own memory did not fit its card ({mib} MiB of it moved \
+                     off the card, with no other program's memory there to account for it)"
+                ))
+            }),
+            None => proof_response,
+        };
 
         // Count a completed proof toward the recycle threshold. Only on
         // success — a failed/killed worker is respawned, which resets the counter.
@@ -17685,6 +19882,8 @@ impl WorkerPool {
         // How long its stage after the STARK took, for the next proof's expected end here.
         if let Ok(WorkerResponse::ProofResult { .. }) = &proof_response {
             slot.deaths_without_proof = 0;
+            slot.hangs_without_proof = 0;
+            slot.set_asides_without_proof = 0;
             let began = eta_track
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -17724,13 +19923,23 @@ impl WorkerPool {
                 );
                 if slot.backend == zkminer_prover_protocol::BACKEND_SP1 {
                     self.confirm_sp1_shard_cap(key, &slot, entry.vram_bytes, program_hash(elf));
-                    self.sp1_prove_errors
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(key);
                 }
+                // What the card is taught, once the proof has settled (`learn_from_settled_proof`):
+                // a worker that a guest took over answers a success at once, as cheaply as it
+                // likes. Only a whole reading: one that missed a process is a floor.
                 low_water.sample();
-                self.learn_host_peak(key, po2, low_water.tree_ram_peak(), low_water.tree_peak());
+                let host_peaks =
+                    (cfg!(windows) && low_water.tree_complete()).then(|| ProofHostPeaks {
+                        key: key.to_string(),
+                        po2,
+                        // Not a RAM reading Windows may have trimmed: RAM ran short meanwhile.
+                        ram: low_water.tree_ram_peak().filter(|_| {
+                            low_water.ram_stayed_clear(
+                                crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
+                            )
+                        }),
+                        commit: low_water.tree_peak(),
+                    });
                 if let Some((tier, _)) = ran_tier {
                     let i = usize::from(tier == crate::metal_sizing::OwnerTier::Active);
                     self.metal_tier_jobs[i].fetch_add(1, Ordering::Relaxed);
@@ -17748,10 +19957,12 @@ impl WorkerPool {
                     duration: Duration::try_from_secs_f64(duration_secs).unwrap_or_default(),
                     cycles,
                     succinct,
+                    host_peaks,
                 }))
             }
-            // A witness proof's execution that did not reproduce its bundle. The worker and its slot
-            // are fine: the outcome is the job's, and typed, so the caller never reads it from text.
+            // A witness proof's execution that did not reproduce its bundle. The outcome is the
+            // job's, not the slot's, and typed, so the caller never reads it from text. Its
+            // worker answers no later job all the same (`end_unproven_worker`).
             WorkerResponse::JournalDiverged {
                 journal,
                 journal_len,
@@ -17765,6 +19976,7 @@ impl WorkerPool {
                     "Witness proof on {key} diverged from its bundle (exit kind {exit_kind}, code \
                      {exit_code}, {journal_len} journal bytes, {cycles} cycles): nothing proven"
                 );
+                Self::end_unproven_worker(&mut slot, entry, key);
                 Ok(SlotProof::JournalDiverged(JournalDivergence {
                     slot_key: key.to_string(),
                     journal,
@@ -17813,37 +20025,43 @@ impl WorkerPool {
                     slot_key: key.to_string(),
                     message: message.clone(),
                 };
-                // Windows: out of memory while the HOST was out of it is not the card's doing, and
-                // must not exclude the card or lower what it proves at
-                // (`memory::windows_failure_is_host_shortage`). The worker is restarted all the
-                // same, its allocations having failed part-way.
+                // Windows: out of memory while the HOST was out of it, for something other than
+                // the miner's own processes (`LowWater::foreign_shortage`), is not the card's
+                // doing, and must not exclude the card or lower what it proves at. A fall of free
+                // commit that the miner's own processes explain is not that: under WDDM a card's
+                // memory is commit, so a card out of memory on a busy host lowers free commit by
+                // what its proof allocated before it ran out, and that is the card's. The worker is
+                // restarted all the same, its allocations having failed part-way.
                 low_water.sample();
                 if cfg!(windows)
                     && matches!(kind, ErrorKind::ResourceExhausted)
-                    && crate::memory::windows_failure_is_host_shortage(
-                        None,
-                        low_water.started_at(),
-                        low_water.lowest(),
-                    )
+                    && low_water.foreign_shortage()
                 {
                     tracing::error!(
                         "Worker {key} ran out of memory while the host was out of commit ({:.1} \
-                         GiB free at the lowest): not counted against this GPU. Commit is RAM plus \
-                         the page file; a fixed-size page file limits it. Restarting the worker.",
+                         GiB free at the lowest) that the miner's own processes do not hold: not \
+                         counted against this GPU; the attempt counts against the job. Commit is RAM \
+                         plus the page file; a fixed-size page file limits it. Restarting the \
+                         worker.",
                         low_water.lowest().unwrap_or(0) as f64 / 1024.0 / 1024.0 / 1024.0,
                     );
-                    // The card's figure did not cover this job, unless the proof stayed within it
-                    // (the shortage came from elsewhere): raise it then, not otherwise.
-                    let outside = self.stayed_within_charge(key, po2, want, &low_water);
-                    if !outside {
-                        self.raise_learned_after_shortage(key, po2);
+                    note_host_commit_short(key, low_water.lowest());
+                    // The card's figure covered this job if the proof stayed within it, and then the
+                    // shortage marks no one.
+                    let within = self.stayed_within_charge(key, po2, want, &low_water);
+                    if !within {
+                        self.raise_learned_after_shortage(
+                            key,
+                            po2,
+                            zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                        );
                     }
                     entry.clear_pid();
                     if let Some(h) = slot.handle.as_mut() {
                         h.kill();
                     }
                     Self::mark_slot_dead(&mut slot, entry);
-                    let err =
+                    let shortage =
                         anyhow::Error::new(zkminer_prover_protocol::types::HostMemoryShortage {
                             kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
                             attempted: true,
@@ -17852,10 +20070,10 @@ impl WorkerPool {
                             reserved: self.reserved_host_memory(),
                             available: crate::memory::mem_available_bytes().unwrap_or(0),
                         });
-                    return Err(if outside {
-                        err.context(zkminer_prover_protocol::types::ShortageFromOutside)
+                    return Err(if within {
+                        shortage.context(zkminer_prover_protocol::types::ShortageOutsideTheJob)
                     } else {
-                        err
+                        shortage
                     });
                 }
                 if matches!(kind, ErrorKind::ResourceExhausted) {
@@ -17885,6 +20103,7 @@ impl WorkerPool {
                             entry.vram_bytes,
                             program_hash(elf),
                             oom_may_be_recorded(admitted, now),
+                            false,
                         )
                     };
                     // PID first: `kill()` reaps, after which the number may be reused.
@@ -17901,29 +20120,78 @@ impl WorkerPool {
                     } else {
                         Self::mark_slot_failed(&mut slot, entry);
                     }
-                } else if slot.backend == zkminer_prover_protocol::BACKEND_SP1
-                    && !matches!(kind, ErrorKind::InvalidInput | ErrorKind::ProgramMismatch)
-                    && self.note_sp1_prove_error(key)
-                {
-                    // A fresh worker brings a fresh server. Not counted as a failure: a program
-                    // that cannot be proved fails the same way on a healthy server.
-                    tracing::warn!(
-                        "Worker {key}: {SP1_PROVE_ERRORS_BEFORE_RECYCLE} SP1 proofs in a row failed; \
-                         restarting it and its GPU server"
-                    );
-                    entry.clear_pid();
-                    if let Some(h) = slot.handle.as_mut() {
-                        h.kill();
+                } else {
+                    // Whatever else it says went wrong: not counted against the slot (a program
+                    // that cannot be proved fails the same way on a healthy worker), and its
+                    // worker answers no later job (`end_unproven_worker`). For SP1 the fresh
+                    // worker brings a fresh GPU server, which may be what could no longer prove.
+                    Self::end_unproven_worker(&mut slot, entry, key);
+                    if let Some(declined) =
+                        self.sp1_server_declined(&mut slot, entry, key, &kind, &message)
+                    {
+                        return Err(declined);
                     }
-                    Self::mark_slot_dead(&mut slot, entry);
                 }
                 Err(anyhow::Error::new(typed))
             }
             WorkerResponse::Cancelled { .. } => {
+                Self::end_unproven_worker(&mut slot, entry, key);
                 bail!("Proof cancelled for worker {key}")
             }
-            other => bail!("Unexpected response from {key}: {other:?}"),
+            other => {
+                Self::end_unproven_worker(&mut slot, entry, key);
+                bail!("Unexpected response from {key}: {}", other.describe())
+            }
         }
+    }
+
+    /// After an SP1 proof that failed because its worker found its `sp1-gpu-server` cannot run here
+    /// ([`says_sp1_server_cannot_run`], before the server started): a fresh worker, whose handshake
+    /// no guest has reached, says whether that holds. When it declines, the slot is declined and
+    /// the attempt is answered as that decline, which holds nothing against the job's program or
+    /// submitter: the server is this host's, not the job's. The failed worker's text can be a
+    /// guest's; it only brings forward the respawn the next proof would make.
+    fn sp1_server_declined(
+        &self,
+        slot: &mut WorkerSlot,
+        entry: &WorkerEntry,
+        key: &str,
+        kind: &ErrorKind,
+        message: &str,
+    ) -> Option<anyhow::Error> {
+        if !says_sp1_server_cannot_run(&slot.backend, kind, message) {
+            return None;
+        }
+        tracing::warn!(
+            "{key}: its worker found that its sp1-gpu-server cannot run here; a fresh worker's \
+             handshake decides whether the slot is declined"
+        );
+        let respawned = self.ensure_alive(slot, entry).is_ok();
+        (!respawned && slot.declined.is_some()).then(|| {
+            anyhow::Error::new(zkminer_prover_protocol::types::WorkerDeclined {
+                slot_key: key.to_string(),
+                every_candidate: false,
+            })
+        })
+    }
+
+    /// Ends the worker of `slot` after a request it answered with anything but a proof (an error
+    /// of any kind, a diverged witness run, a frame that is no answer to a proof).
+    ///
+    /// A proof's guest may take over the worker that proves it, and a worker that was kept after
+    /// such an answer went on to answer the next jobs it was handed: up to the proofs a worker
+    /// runs before it is recycled, each failed, and each job blamed, by one frame. Honest proofs
+    /// rarely fail, so the cost is a worker start per failed job. Not a failure of the slot.
+    fn end_unproven_worker(slot: &mut WorkerSlot, entry: &WorkerEntry, key: &str) {
+        tracing::info!(
+            "Worker {key} answered without a proof: ending it, the next proof starts a fresh one"
+        );
+        // PID first: the kill reaps, after which the number may be reused.
+        entry.clear_pid();
+        if let Some(h) = slot.handle.as_mut() {
+            h.retire();
+        }
+        Self::mark_slot_dead(slot, entry);
     }
 
     /// Cancel an in-flight proof on a specific backend.
@@ -17952,25 +20220,11 @@ impl WorkerPool {
                         {
                             tracing::warn!("Cancelling proof on {key} by killing worker PID {pid}");
                             entry.intentional_kill.store(true, Ordering::Release);
-                            // Kill the whole process group (worker calls setpgid(0,0)),
-                            // so a forked GPU server child (e.g. sp1-gpu-server) dies too
-                            // instead of leaking VRAM and holding the stdout write end
-                            // (which would hang recv_proof). Matches the timeout watchdog.
-                            // Identity-checked, as in the timeout watchdog.
-                            #[cfg(unix)]
-                            if crate::memory::pid_is_our_worker(pid, expected_start) {
-                                crate::worker::unlink_group_sp1_shm(&key, pid);
-                                unsafe {
-                                    libc::kill(-(pid as i32), libc::SIGKILL);
-                                    libc::kill(pid as i32, libc::SIGKILL);
-                                }
-                            } else {
-                                tracing::warn!(
-                                    "not killing PID {pid} for {key}: it is no longer our worker"
-                                );
-                            }
-                            #[cfg(windows)]
-                            if !crate::memory::terminate_if_our_worker(pid, expected_start) {
+                            // The worker and everything it started (`crate::stop::end`), so a
+                            // forked GPU server child (e.g. sp1-gpu-server) dies too instead of
+                            // leaking VRAM, and the `recv_proof` waiting on it returns whoever
+                            // still holds its pipe. Matches the timeout watchdog.
+                            if !crate::stop::end(&key, pid, expected_start) {
                                 tracing::warn!(
                                     "not killing PID {pid} for {key}: it is no longer our worker"
                                 );
@@ -17981,23 +20235,6 @@ impl WorkerPool {
             }
         }
         Ok(())
-    }
-
-    /// Counts a failed SP1 proof on `key` (see `sp1_prove_errors`): true, and the count starts
-    /// over, at the [`SP1_PROVE_ERRORS_BEFORE_RECYCLE`]th in a row, when its worker is to be
-    /// restarted.
-    fn note_sp1_prove_error(&self, key: &str) -> bool {
-        let mut errors = self
-            .sp1_prove_errors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let n = errors.entry(key.to_string()).or_insert(0);
-        *n += 1;
-        if *n >= SP1_PROVE_ERRORS_BEFORE_RECYCLE {
-            errors.remove(key);
-            return true;
-        }
-        false
     }
 
     /// Mark a worker slot as failed: clear handle, zero PID, increment failure counter.
@@ -18033,15 +20270,62 @@ impl WorkerPool {
         if slot.deaths_without_proof < MAX_RESPAWN_FAILURES {
             return;
         }
+        slot.set_asides_without_proof = slot.set_asides_without_proof.saturating_add(1);
         tracing::error!(
-            "Worker {key} died in each of its last {} proofs without completing one; the card is \
-             set aside for {} min and then tried again",
+            "Worker {key} died or stopped answering in each of its last {} proofs without \
+             completing one; the card is set aside for {} min and then tried again",
             slot.deaths_without_proof,
-            RETIRE_COOLDOWN.as_secs() / 60
+            Self::retire_cooldown(slot).as_secs() / 60
         );
         slot.deaths_without_proof = 0;
         slot.consecutive_failures = slot.consecutive_failures.max(MAX_RESPAWN_FAILURES);
         slot.last_failure = Some(Instant::now());
+    }
+
+    /// Records a proof on `slot` whose worker the watchdog ended for not finishing in the time a
+    /// proof of its size can take (`prove_on_slot`): counted as a death mid-proof
+    /// (`note_death_mid_proof`: three in a row set the card aside for `RETIRE_COOLDOWN`), and paged
+    /// from the second in a row, since each such proof held the card for its whole wedge budget
+    /// and a card that keeps hanging needs the operator (a driver restart or a reboot).
+    fn note_hang(slot: &mut WorkerSlot, key: &str) {
+        slot.hangs_without_proof = slot.hangs_without_proof.saturating_add(1);
+        let hangs = slot.hangs_without_proof;
+        if hangs >= 2 {
+            tracing::error!(
+                "PAGE: CARD-HUNG {key} — its worker stopped answering in {hangs} proofs in a row \
+                 and was killed each time; after {MAX_RESPAWN_FAILURES} the card is set aside \
+                 (5 min, twice as long each time it fails again, up to 2 h) and then tried again. \
+                 If it goes on, restart the display driver (Win+Ctrl+Shift+B on Windows) or the \
+                 PC, and keep the driver's hang recovery on."
+            );
+        }
+        Self::note_death_mid_proof(slot, key);
+    }
+
+    /// Whether the slot's worker, which just stopped answering a command of the miner's own,
+    /// exited declined (`WorkerHandle::exited_declined`: never one that was sent a guest). Waits a
+    /// moment for its exit to show, as the pipe closes first.
+    fn worker_exited_declined(slot: &mut WorkerSlot) -> bool {
+        slot.handle.as_mut().is_some_and(|h| {
+            if h.was_sent_a_guest() {
+                return false;
+            }
+            h.await_exit_visible(Duration::from_secs(1));
+            h.exited_declined()
+        })
+    }
+
+    /// Clears a slot whose worker stopped answering a command of the miner's own (a benchmark):
+    /// not counted when the miner ended it itself, declined when it exited saying it cannot run its
+    /// backend here (`worker_exited_declined`), else a failure of the slot.
+    fn clear_after_own_command(slot: &mut WorkerSlot, entry: &WorkerEntry, key: &str) {
+        if entry.intentional_kill.load(Ordering::Acquire) {
+            Self::mark_slot_dead(slot, entry);
+        } else if Self::worker_exited_declined(slot) {
+            Self::decline_slot(slot, entry, key);
+        } else {
+            Self::mark_slot_failed(slot, entry);
+        }
     }
 
     /// Records that the slot's worker exited declined (`WorkerHandle::exited_declined`): it cannot
@@ -18105,9 +20389,9 @@ impl WorkerPool {
     /// Tries every declined slot whose wait is over (`DeclineRetry`) with a fresh worker. One that
     /// passes its handshake is offered again; one that declines again (an old server at its
     /// handshake), or cannot start, waits twice as long. A slot declined by its executor canary is
-    /// offered again after the handshake, and its worker runs the canary before its first guest,
-    /// declining again at once if it still fails, which neither the job nor its program is blamed
-    /// for. The number of slots tried.
+    /// offered again after the handshake; its worker runs the canary again in its set-up (an SP1
+    /// measure worker) or its next benchmark, declining again if it still fails, which no job is
+    /// blamed for. The number of slots tried.
     pub fn retry_due_declines(&self) -> usize {
         let now = Instant::now();
         let prove = self.workers.iter().map(|(k, e)| (k.clone(), e));
@@ -18299,6 +20583,7 @@ impl WorkerPool {
                     return;
                 }
                 self.retry_due_declines();
+                self.retry_cooled_retirements();
                 self.regrow_sp1_slots();
             });
         if let Err(e) = spawned {
@@ -18322,7 +20607,93 @@ impl WorkerPool {
         slot.consecutive_failures < MAX_RESPAWN_FAILURES
             || slot
                 .last_failure
-                .is_some_and(|t| t.elapsed() >= RETIRE_COOLDOWN)
+                .is_some_and(|t| t.elapsed() >= Self::retire_cooldown(slot))
+    }
+
+    /// How long `slot` stays set aside once retired: `RETIRE_COOLDOWN`, doubled for each time in a
+    /// row it was set aside for deaths or hangs mid-proof with no proof completed since, up to
+    /// `RETIRE_COOLDOWN_MAX`.
+    fn retire_cooldown(slot: &WorkerSlot) -> Duration {
+        let doublings = slot.set_asides_without_proof.saturating_sub(1).min(16);
+        RETIRE_COOLDOWN
+            .saturating_mul(1u32 << doublings)
+            .min(RETIRE_COOLDOWN_MAX)
+    }
+
+    /// Whether a slot with no live worker counts toward its backend's health, which is what new
+    /// claims are made on (`is_backend_healthy`): not declined and not retired. A retired slot whose
+    /// cooldown has passed is still `slot_eligible` (a job already held may try it, as before), but
+    /// it counts for new claims only after a fresh worker has passed its handshake there
+    /// (`retry_cooled_retirements`, or a dispatch), which clears the retirement.
+    fn slot_counts_healthy(slot: &WorkerSlot) -> bool {
+        slot.declined.is_none() && slot.consecutive_failures < MAX_RESPAWN_FAILURES
+    }
+
+    /// Whether a retired slot is due for a fresh worker to be tried on it: no live worker, not
+    /// declined (that has its own retry), retired, and its cooldown over.
+    fn retirement_retry_due(slot: &WorkerSlot) -> bool {
+        slot.handle.is_none()
+            && slot.declined.is_none()
+            && slot.consecutive_failures >= MAX_RESPAWN_FAILURES
+            && slot
+                .last_failure
+                .is_none_or(|t| t.elapsed() >= Self::retire_cooldown(slot))
+    }
+
+    /// Tries a fresh worker on every prove slot whose retirement's cooldown is over
+    /// (`retirement_retry_due`), so that a retired card counts for new claims again only once a
+    /// worker really starts there (`slot_counts_healthy`). One that starts clears the retirement and
+    /// stays up for the next proof; one that cannot start keeps the slot retired for another
+    /// cooldown (and is recorded as declined if it says it cannot run here). The number of slots
+    /// tried.
+    pub fn retry_cooled_retirements(&self) -> usize {
+        let mut tried = 0;
+        for (key, entry) in &self.workers {
+            if self.closing.load(Ordering::SeqCst) {
+                break;
+            }
+            // A busy slot is proving, or a job is starting its worker.
+            let Ok(mut slot) = entry.slot.try_lock() else {
+                continue;
+            };
+            if !Self::retirement_retry_due(&slot) {
+                continue;
+            }
+            tried += 1;
+            match WorkerHandle::spawn(&slot.backend, &slot.path, &slot.spawn_env) {
+                Ok(handle) => {
+                    if self.closing.load(Ordering::SeqCst) {
+                        // Dropped, which ends it: nothing starts once the miner is closing.
+                        break;
+                    }
+                    entry.publish_pid(handle.pid());
+                    entry.note_build(&handle);
+                    slot.handle = Some(handle);
+                    slot.consecutive_failures = 0;
+                    slot.last_failure = None;
+                    slot.last_spawn_error = None;
+                    slot.proofs_since_spawn = 0;
+                    tracing::warn!(
+                        "Worker {key} started again after its cooldown: its card is offered for \
+                         new jobs again"
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains(zkminer_prover_protocol::types::WORKER_DECLINED) {
+                        Self::note_decline(&mut slot, key, msg.clone());
+                    }
+                    tracing::warn!(
+                        "Worker {key} still cannot start after its cooldown ({msg}): its card stays \
+                         set aside for another {} min",
+                        Self::retire_cooldown(&slot).as_secs() / 60
+                    );
+                    slot.last_spawn_error = Some(msg);
+                    slot.last_failure = Some(Instant::now());
+                }
+            }
+        }
+        tried
     }
 
     /// True if this DEAD slot is still inside the respawn backoff window that its own
@@ -18386,7 +20757,7 @@ impl WorkerPool {
         // so a transient (driver/thermal reset) doesn't kill the GPU for the process.
         if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {
             if let Some(last) = slot.last_failure {
-                if last.elapsed() >= RETIRE_COOLDOWN {
+                if last.elapsed() >= Self::retire_cooldown(slot) {
                     tracing::info!(
                         "Worker {}:{} cooled down after {:?} idle — clearing retirement, retrying",
                         slot.backend,
@@ -18399,11 +20770,16 @@ impl WorkerPool {
             }
         }
         if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {
-            bail!(
-                "Worker at {} permanently failed after {} consecutive failures",
-                slot.path.display(),
-                slot.consecutive_failures
-            );
+            // Typed: the caller holds a lock for the card to come back instead of spending its
+            // attempts on it (nothing of the job runs).
+            return Err(anyhow::Error::new(
+                zkminer_prover_protocol::types::SlotSetAside {
+                    slot_key: format!("{}:{}", slot.backend, slot.gpu_tag),
+                    failures: slot.consecutive_failures,
+                    // Only this slot is known here; the single-card shortcut says more.
+                    every_candidate: false,
+                },
+            ));
         }
 
         // Check backoff
@@ -18479,7 +20855,10 @@ impl WorkerPool {
             let key = format!("{}:{}", slot.backend, slot.gpu_tag);
             Self::decline_slot(slot, pid, &key);
             return Err(anyhow::Error::new(
-                zkminer_prover_protocol::types::WorkerDeclined { slot_key: key },
+                zkminer_prover_protocol::types::WorkerDeclined {
+                    slot_key: key,
+                    every_candidate: false,
+                },
             ));
         } else if slot.handle.is_some() {
             let reason = slot
@@ -18548,6 +20927,7 @@ impl WorkerPool {
                 return Err(anyhow::Error::new(
                     zkminer_prover_protocol::types::WorkerDeclined {
                         slot_key: format!("{}:{}", slot.backend, slot.gpu_tag),
+                        every_candidate: false,
                     },
                 ));
             }
@@ -18619,22 +20999,11 @@ impl WorkerPool {
         prove.chain(measure)
     }
 
-    /// End worker `pid` (started at `start`) and everything it started: its job on Windows, its
-    /// process group on Unix. Identity-checked, as everywhere a pid is signalled.
-    fn kill_worker_tree(pid: u32, start: Option<u64>) {
-        if !crate::memory::pid_is_our_worker(pid, start) {
-            return;
-        }
-        #[cfg(windows)]
-        if !crate::netwatch::terminate_job_of(pid) {
-            crate::memory::terminate_if_our_worker(pid, start);
-        }
-        #[cfg(unix)]
-        // SAFETY: pid is non-zero, so neither call degenerates to kill(0)/kill(-1).
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
+    /// End worker `pid` of slot `key` (started at `start`) and everything it started
+    /// (`crate::stop::end`: its job on Windows, its cgroup and process group on Unix), by what the
+    /// miner holds of it: a worker cannot keep itself from being found.
+    fn kill_worker_tree(key: &str, pid: u32, start: Option<u64>) {
+        crate::stop::end(key, pid, start);
     }
 
     /// The sockets each running worker's processes hold (`netwatch`), for the chain watch's outage
@@ -18649,8 +21018,9 @@ impl WorkerPool {
                 let Some((pid, start)) = entry.signal_target() else {
                     continue;
                 };
-                // Still that worker: a pid freed since may name a stranger.
-                if !crate::memory::pid_is_our_worker(pid, start) {
+                // Still that worker (by the miner's own record, which the worker cannot spoil): a
+                // pid freed since may name a stranger.
+                if !crate::stop::is_live(pid, start) {
                     continue;
                 }
                 let busy = entry.slot.try_lock().is_err();
@@ -18686,21 +21056,29 @@ impl WorkerPool {
             let Some((pid, start)) = entry.signal_target() else {
                 continue;
             };
+            let worker = (pid, start.unwrap_or(0));
             self.recycled
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(key.clone(), pid);
+                .insert(key.clone(), worker);
             // Not a failure of the slot: its death is not counted (see `intentional_kill`).
             entry.intentional_kill.store(true, Ordering::Release);
-            Self::kill_worker_tree(pid, start);
+            Self::kill_worker_tree(&key, pid, start);
             if let Ok(mut slot) = entry.slot.try_lock() {
                 // Idle: no proof will report the death.
-                self.take_recycled(&key, pid);
+                self.take_recycled(&key, worker);
                 Self::mark_slot_dead(&mut slot, entry);
             }
             stopped.push((key, pid));
         }
         stopped
+    }
+
+    /// Stop every worker, busy or not, for the outage recycle when the host's ephemeral ports are
+    /// gone: as [`Self::stop_slots`] for every slot.
+    pub fn stop_all_slots(&self) -> Vec<(String, u32)> {
+        let keys: Vec<String> = self.all_slots().map(|(key, _)| key).collect();
+        self.stop_slots(&keys)
     }
 
     /// Stop every idle worker (prove and measure), for the outage recycle when no worker holds
@@ -18716,7 +21094,7 @@ impl WorkerPool {
                 continue;
             }
             if let Some((pid, start)) = entry.signal_target() {
-                Self::kill_worker_tree(pid, start);
+                Self::kill_worker_tree(&key, pid, start);
             }
             Self::mark_slot_dead(&mut slot, entry);
             stopped.push(key);
@@ -18724,10 +21102,11 @@ impl WorkerPool {
         stopped
     }
 
-    /// Whether `key`'s worker `pid` was stopped by `stop_slots`, forgetting it.
-    fn take_recycled(&self, key: &str, pid: u32) -> bool {
+    /// Whether `key`'s worker (pid and start time) was stopped by `stop_slots`, forgetting it. A
+    /// later worker that got the same pid back is not that worker: its death is its own.
+    fn take_recycled(&self, key: &str, worker: WorkerId) -> bool {
         let mut recycled = self.recycled.lock().unwrap_or_else(|p| p.into_inner());
-        if pid != 0 && recycled.get(key) == Some(&pid) {
+        if worker.0 != 0 && recycled.get(key) == Some(&worker) {
             recycled.remove(key);
             true
         } else {
@@ -18770,29 +21149,24 @@ impl WorkerPool {
             let Some((pid, expected_start)) = entry.signal_target() else {
                 continue;
             };
+            // Ended on purpose, so the request that waits on it reads no host shortage into the
+            // death and teaches its card nothing (Windows reads a death by free commit).
+            entry.intentional_kill.store(true, Ordering::Release);
             // Unix only: Windows has no SIGTERM, so its workers are terminated in phase 3.
             #[cfg(not(unix))]
             let _ = (key, pid, expected_start);
+            // To the GROUP, not just the leader (`crate::stop::ask_to_exit`): a forked GPU helper
+            // (SP1's sp1-gpu-server) should get a chance to release its VRAM and exit cleanly rather
+            // than being SIGKILLed in phase 3.
+            // On Linux the SP1 worker has no SIGTERM handler, so its executor's cleanup is skipped
+            // by this as by a SIGKILL, and a miner restarted at once would stage beside what it
+            // left: hence the unlink there. On macOS (no /dev/shm staging; the unlink does nothing
+            // there) the worker started under this dispatcher does handle SIGTERM (KS1D-WRK,
+            // `macos_procs::start_guard`): it SIGKILLs its server and the server's Groth16
+            // helper, removes the server's socket when it is its own, and exits by SIGTERM.
             #[cfg(unix)]
-            if crate::memory::pid_is_our_worker(pid, expected_start) {
-                tracing::info!("Sending SIGTERM to worker {key} (PID {pid})");
-                // On Linux the SP1 worker has no SIGTERM handler, so its executor's cleanup is skipped
-                // by this as by a SIGKILL, and a miner restarted at once would stage beside what it
-                // left: hence the unlink. On macOS (no /dev/shm staging; the unlink does nothing
-                // there) the worker started under this dispatcher does handle SIGTERM (KS1D-WRK,
-                // `macos_procs::start_guard`): it SIGKILLs its server and the server's Groth16
-                // helper, removes the server's socket when it is its own, and exits by SIGTERM.
-                #[cfg(unix)]
-                crate::worker::unlink_group_sp1_shm(key, pid);
-                #[cfg(unix)]
-                unsafe {
-                    // Signal the GROUP, not just the leader: a forked GPU helper
-                    // (SP1's sp1-gpu-server) should get a chance to release its VRAM
-                    // and exit cleanly rather than being SIGKILLed in phase 3. pid is
-                    // non-zero here, so kill(-pid) cannot degenerate to kill(0)/kill(-1).
-                    libc::kill(-(pid as i32), libc::SIGTERM);
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
+            if crate::stop::ask_to_exit(key, pid, expected_start) {
+                tracing::info!("Sent SIGTERM to worker {key} (PID {pid})");
             }
         }
 
@@ -18808,20 +21182,15 @@ impl WorkerPool {
             .values()
             .chain(self.measure_workers.values().flatten())
         {
-            // Identity-checked, as everywhere a pid from this atomic is signalled.
+            // By what the miner holds of it, as everywhere a pid from this atomic is ended
+            // (`crate::stop::end`; no slot key: phase 2 did what a key is for).
             let Some((pid, expected_start)) = entry.signal_target() else {
                 continue;
             };
-            if crate::memory::pid_is_our_worker(pid, expected_start) {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
-            }
+            // As in phase 2: ended on purpose.
+            entry.intentional_kill.store(true, Ordering::Release);
             // Windows: no SIGTERM in phase 2, so survivors are every worker still running.
-            #[cfg(windows)]
-            crate::memory::terminate_if_our_worker(pid, expected_start);
+            crate::stop::end("", pid, expected_start);
         }
 
         // Brief pause for EOF to propagate through pipes
@@ -18846,15 +21215,7 @@ impl WorkerPool {
                     Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) => {
                         if let Some((pid, expected_start)) = entry.signal_target() {
-                            if crate::memory::pid_is_our_worker(pid, expected_start) {
-                                #[cfg(unix)]
-                                unsafe {
-                                    libc::kill(-(pid as i32), libc::SIGKILL);
-                                    libc::kill(pid as i32, libc::SIGKILL);
-                                }
-                            }
-                            #[cfg(windows)]
-                            crate::memory::terminate_if_our_worker(pid, expected_start);
+                            crate::stop::end("", pid, expected_start);
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
@@ -18927,14 +21288,14 @@ impl WorkerPool {
                     decline_retry: DeclineRetry::default(),
                     proofs_since_spawn: 0,
                     deaths_without_proof: 0,
+                    hangs_without_proof: 0,
+                    set_asides_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
                 pci_bus_id: None,
                 pid: Arc::new(AtomicU32::new(pid)),
-                pid_starttime: Arc::new(AtomicU64::new(
-                    crate::memory::pid_starttime(pid).unwrap_or(0),
-                )),
+                pid_starttime: Arc::new(AtomicU64::new(crate::stop::start_of(pid).unwrap_or(0))),
                 intentional_kill: Arc::new(AtomicBool::new(false)),
                 build,
             },
@@ -18973,6 +21334,8 @@ impl WorkerPool {
                     last_spawn_error: None,
                     proofs_since_spawn: 0,
                     deaths_without_proof: 0,
+                    hangs_without_proof: 0,
+                    set_asides_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -18988,6 +21351,19 @@ impl WorkerPool {
     /// The decline of prove slot `key`, if it is declined: its reason and the backoff it waits.
     pub fn test_decline(&self, key: &str) -> Option<(String, Duration)> {
         let slot = self.workers.get(key)?.slot.lock().ok()?;
+        Some((slot.declined.clone()?, slot.decline_retry.backoff))
+    }
+
+    /// The decline of measure slot `idx` of `backend`, as [`Self::test_decline`] gives a prove
+    /// slot's.
+    pub fn test_measure_decline(&self, backend: &str, idx: usize) -> Option<(String, Duration)> {
+        let slot = self
+            .measure_workers
+            .get(backend)?
+            .get(idx)?
+            .slot
+            .lock()
+            .ok()?;
         Some((slot.declined.clone()?, slot.decline_retry.backoff))
     }
 
@@ -19032,14 +21408,14 @@ impl WorkerPool {
                 decline_retry: DeclineRetry::default(),
                 proofs_since_spawn: 0,
                 deaths_without_proof: 0,
+                hangs_without_proof: 0,
+                set_asides_without_proof: 0,
                 last_use: None,
             }),
             vram_bytes: None,
             pci_bus_id: None,
             pid: Arc::new(AtomicU32::new(pid)),
-            pid_starttime: Arc::new(AtomicU64::new(
-                crate::memory::pid_starttime(pid).unwrap_or(0),
-            )),
+            pid_starttime: Arc::new(AtomicU64::new(crate::stop::start_of(pid).unwrap_or(0))),
             intentional_kill: Arc::new(AtomicBool::new(false)),
             build: WorkerBuild::default(),
         };
@@ -19048,6 +21424,35 @@ impl WorkerPool {
             .or_default()
             .push(entry);
         Ok(())
+    }
+
+    /// The background half of the replacement of a measure worker that ran its guest
+    /// (`replace_measure_worker`), run on the caller's thread.
+    pub fn test_replace_measure_worker(&self, backend: &str, idx: usize) {
+        self.replace_measure_worker(backend, idx)
+    }
+
+    /// Marks measure slot `idx` of `backend` as having its next worker started in the background,
+    /// as `end_used_measure_worker` does before it starts that thread in the miner's own pool;
+    /// `test_replace_measure_worker` ends the mark.
+    pub fn test_mark_measure_replacing(&self, backend: &str, idx: usize) {
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format!("{backend}:measure:{idx}"));
+    }
+
+    /// The worker of measure slot `idx` of `backend` recorded as set up, by pid and start time.
+    pub fn test_measure_set_up_mark(
+        &self,
+        backend: &str,
+        idx: usize,
+    ) -> Option<(u32, Option<u64>)> {
+        self.measure_warm_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("{backend}:measure:{idx}"))
+            .copied()
     }
 
     /// How many pre-claim measurements are registered as in-flight right now (test inspection).
@@ -19202,6 +21607,20 @@ impl WorkerPool {
         let mut slot = entry.slot.lock().unwrap_or_else(|e| e.into_inner());
         slot.consecutive_failures = 0;
         slot.last_failure = None;
+    }
+
+    /// Moves `key`'s last failure one retirement cooldown into the past, as if the cooldown had
+    /// passed.
+    ///
+    /// # Panics
+    /// Panics if `key` is not registered in the pool (likely a test bug).
+    pub fn test_pass_retire_cooldown(&self, key: &str) {
+        let entry = self
+            .workers
+            .get(key)
+            .unwrap_or_else(|| panic!("test_pass_retire_cooldown: key '{key}' not found in pool"));
+        let mut slot = entry.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.last_failure = Some(Instant::now() - RETIRE_COOLDOWN - Duration::from_secs(1));
     }
 
     /// Have `read_card` return `readings` for `key`, in order, instead of reading its card: the last
@@ -20372,7 +22791,7 @@ mod tests {
         };
 
         let (heavy, other) = (program_hash(b"heavy"), program_hash(b"other"));
-        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         // The respawn runs one tier down, as the dispatcher predicts it, and is planned so...
         assert_eq!(
             slot.spawn_env
@@ -20405,7 +22824,7 @@ mod tests {
         assert_eq!(pool.sp1_rate_factor(bus, Some(u64::MAX)), 1.0);
         // At the smallest measured tier there is nothing lower.
         let mut slot = entry.slot.lock().unwrap();
-        assert!(!pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(!pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         assert_eq!(tier(&slot), Some(134_217_728));
         assert_eq!(pool.take_sp1_retry_card(key), None);
         // An operator's own threshold is theirs: no cap over it.
@@ -20424,13 +22843,72 @@ mod tests {
             declined: None,
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_spawn_error: None,
             last_use: None,
         };
-        assert!(!pool.lower_sp1_shard_cap(key, &mut operator, Some(total), heavy, true));
+        assert!(!pool.lower_sp1_shard_cap(key, &mut operator, Some(total), heavy, true, true));
         assert!(!operator
             .spawn_env
             .contains_key(t::SP1_ELEMENT_THRESHOLD_CAP_ENV));
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A job's program is its requester's, who could run the card out of memory on purpose: the
+    /// card is lowered for this run and the retry goes back to it, but nothing is recorded for
+    /// later runs, even once the job proves at the smaller size.
+    #[test]
+    fn a_jobs_sp1_out_of_memory_lowers_the_card_for_this_run_only() {
+        let _env = crate::env::Hermetic::new(&[]);
+        use zkminer_prover_protocol::types as t;
+        const MIB: u64 = 1 << 20;
+        let dir = std::env::temp_dir().join(format!("zkminer-sp1-job-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(crate::sp1_shard_caps::FILE_NAME);
+        let key = "sp1:cuda:1";
+        let (bus, name, total) = ("0000:03:00.0", "NVIDIA GeForce RTX 4070", 12_282 * MIB);
+        let mut pool = pool_with_keys(&[key]);
+        pool.use_sp1_shard_caps(path.clone());
+        let e = pool.workers.get_mut(key).unwrap();
+        e.vram_bytes = Some(total);
+        e.pci_bus_id = Some(bus.into());
+        let entry = pool.workers.get(key).unwrap();
+        let mut slot = entry.slot.lock().unwrap();
+        slot.gpu_tag = "cuda".into();
+        slot.pci_bus_id = Some(bus.into());
+        slot.gpu_name = Some(name.into());
+        slot.spawn_env.insert(
+            t::CUDA_VRAM_AVAILABLE_BYTES_ENV.into(),
+            (12_010 * MIB).to_string(),
+        );
+        let job = program_hash(b"a job's guest");
+        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), job, true, false));
+        assert_eq!(
+            slot.spawn_env
+                .get(t::SP1_ELEMENT_THRESHOLD_CAP_ENV)
+                .map(String::as_str),
+            Some("134217728")
+        );
+        assert_eq!(pool.take_sp1_retry_card(key).as_deref(), Some("gpu1"));
+        pool.confirm_sp1_shard_cap(key, &slot, Some(total), job);
+        // Still lowered for this run...
+        assert_eq!(
+            slot.spawn_env
+                .get(t::SP1_ELEMENT_THRESHOLD_CAP_ENV)
+                .map(String::as_str),
+            Some("134217728")
+        );
+        // ...but never recorded, so a later run starts at the card's own size.
+        assert!(pool.sp1_caps_pending.lock().unwrap().is_empty());
+        assert!(crate::sp1_shard_caps::Store::load(path.clone())
+            .cap_for(bus, name, total)
+            .is_none());
+        assert_eq!(
+            pool.sp1_shard_cap_for(Some(bus), Some(name), Some(total)),
+            None
+        );
         drop(slot);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -20467,11 +22945,11 @@ mod tests {
                 .map(|c| c.threshold)
         };
         let heavy = program_hash(b"too heavy at any size");
-        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         assert_eq!(tier(&slot), Some(134_217_728));
         // It runs out at the smaller size too: undone, back at 268M, and the planner's copy with
         // it.
-        assert!(!pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(!pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         assert_eq!(tier(&slot), Some(268_435_456));
         assert!(!slot
             .spawn_env
@@ -20482,7 +22960,7 @@ mod tests {
         // Another program's memory grew while it ran out: lowered for the run, never recorded.
         let mut slot = entry.slot.lock().unwrap();
         let squeezed = program_hash(b"squeezed by a display");
-        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), squeezed, false));
+        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), squeezed, false, true));
         pool.confirm_sp1_shard_cap(key, &slot, Some(total), squeezed);
         assert_eq!(tier(&slot), Some(134_217_728));
         assert!(crate::sp1_shard_caps::Store::load(path.clone())
@@ -20565,7 +23043,7 @@ mod tests {
         {
             let entry = pool.workers.get(key).unwrap();
             let mut slot = entry.slot.lock().unwrap();
-            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), squeezed, false));
+            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), squeezed, false, true));
             pool.confirm_sp1_shard_cap(key, &slot, Some(total), squeezed);
         }
         assert_eq!(regrow_tier(&pool, key, total), Some(134_217_728));
@@ -20623,7 +23101,8 @@ mod tests {
                 &mut slot,
                 Some(total),
                 program_hash(what),
-                false
+                false,
+                true
             ));
         };
         let retry_in = || {
@@ -20674,7 +23153,7 @@ mod tests {
         {
             let entry = pool.workers.get(key).unwrap();
             let mut slot = entry.slot.lock().unwrap();
-            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
             pool.confirm_sp1_shard_cap(key, &slot, Some(total), heavy);
         }
         assert!(pool.sp1_run_caps.lock().unwrap().is_empty());
@@ -20872,6 +23351,8 @@ mod tests {
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -21068,6 +23549,24 @@ mod tests {
         assert!(shortage.contains("GpuMemoryShortage {"));
         assert!(shortage.contains("ours_in_the_way: false"));
         assert!(shortage.contains("evicted_bytes: evicted_mib.saturating_mul(1024 * 1024)"));
+    }
+
+    /// A spill is another program's doing only with evidence of one: other processes' memory on the
+    /// card grew while the proof ran, or other programs held a notable part of it when the proof
+    /// was admitted. A spill with neither is the proof's own memory not fitting, whatever was moved
+    /// off the card: a worker chooses how much device memory it asks for.
+    #[test]
+    fn a_spill_is_anothers_only_with_evidence_of_another_program() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(!spill_is_anothers(0, None));
+        assert!(!spill_is_anothers(0, Some(0)));
+        assert!(!spill_is_anothers(DISTURBED_GROWTH_MIB, Some(GIB - 1)));
+        // Their memory grew while it ran, on a card read at admission or not.
+        assert!(spill_is_anothers(DISTURBED_GROWTH_MIB + 1, None));
+        assert!(spill_is_anothers(6 * 1024, Some(0)));
+        // Or they were there in strength when it started.
+        assert!(spill_is_anothers(0, Some(GIB)));
+        assert!(spill_is_anothers(0, Some(6 * GIB)));
     }
 
     /// A benchmark or calibration run the spill watch stopped is measured again, up to
@@ -21409,39 +23908,6 @@ mod tests {
         assert_eq!(runs.get(), SPILL_RUN_ATTEMPTS);
     }
 
-    /// The second SP1 proof in a row to fail restarts its worker, and the count starts over; a
-    /// proof that succeeds clears it.
-    #[test]
-    fn a_second_sp1_prove_error_in_a_row_restarts_the_worker() {
-        let pool = pool_with_keys(&["sp1:cuda:0", "sp1:cuda:1"]);
-        assert!(!pool.note_sp1_prove_error("sp1:cuda:0"));
-        assert!(!pool.note_sp1_prove_error("sp1:cuda:1"), "per slot");
-        assert!(pool.note_sp1_prove_error("sp1:cuda:0"));
-        assert!(
-            !pool.note_sp1_prove_error("sp1:cuda:0"),
-            "the count started over"
-        );
-        // A proved SP1 proof clears its slot's count, where it confirms the slot's cap.
-        let production = include_str!("dispatcher.rs")
-            .split_once(
-                "
-#[cfg(test)]",
-            )
-            .unwrap()
-            .0;
-        let success = production
-            .split_once(
-                "self.confirm_sp1_shard_cap(key, &slot, entry.vram_bytes, program_hash(elf));",
-            )
-            .expect("the success path")
-            .1;
-        assert!(
-            success[..200].contains(".sp1_prove_errors") && success[..300].contains(".remove(key)"),
-            "{}",
-            &success[..300]
-        );
-    }
-
     #[test]
     fn keys_for_prefix_no_match() {
         let pool = pool_with_keys(&["risc0:cuda:0"]);
@@ -21470,6 +23936,31 @@ mod tests {
             spawn_refusal("risc0", "intel", None, None, path, Some(12 * GIB)),
             None
         );
+    }
+
+    /// An Intel card under Windows is read only to make room on it, so the floors at spawn are all
+    /// that keeps SP1 off one too small: one whose size Windows did not report is refused for SP1,
+    /// not let through. Its known sizes, risc0 (no floor) and other cards keep their rules.
+    #[test]
+    fn sp1_is_not_started_on_a_windows_intel_card_of_unknown_size() {
+        let path = std::path::Path::new("zkminer-prove-sp1");
+        const GIB: u64 = 1 << 30;
+        let unknown = spawn_refusal("sp1", "intel", Some("0000:03:00.0"), None, path, None);
+        assert_eq!(unknown.is_some(), cfg!(windows), "{unknown:?}");
+        if let Some(why) = unknown {
+            assert!(why.contains("not advertised"), "{why}");
+        }
+        assert_eq!(
+            spawn_refusal("sp1", "intel", None, None, path, Some(32 * GIB)),
+            None
+        );
+        assert!(spawn_refusal("sp1", "intel", None, None, path, Some(12 * GIB)).is_some());
+        assert_eq!(
+            spawn_refusal("risc0", "intel", None, None, path, None),
+            None
+        );
+        assert_eq!(spawn_refusal("sp1", "rocm", None, None, path, None), None);
+        assert_eq!(spawn_refusal("sp1", "cuda", None, None, path, None), None);
     }
 
     #[test]
@@ -21686,6 +24177,37 @@ mod tests {
         assert_eq!(env.get("CUDA_VISIBLE_DEVICES").unwrap(), "1");
     }
 
+    /// W11-e-multigpu-1: a worker pinned to an NVIDIA, AMD or Intel card is told the card's
+    /// address, which its spawn checks it sees alone (`WorkerHandle::check_devices`); a worker
+    /// pinned to no card, or to an Apple GPU, is not.
+    #[test]
+    fn gpu_env_names_the_card_a_pin_selects() {
+        use zkminer_prover_protocol::types::GPU_PCI_BUS_ID_ENV as PCI;
+        for (backend, tag) in [
+            ("risc0", "cuda"),
+            ("sp1", "cuda"),
+            ("risc0", "rocm"),
+            ("sp1", "rocm"),
+            ("risc0", "intel"),
+            ("sp1", "intel"),
+        ] {
+            let env = WorkerPool::gpu_env(backend, tag, Some("00000000:0A:00.0"), Some(1));
+            assert_eq!(
+                env.get(PCI).map(String::as_str),
+                Some("0000:0a:00.0"),
+                "{backend} {tag}"
+            );
+            let unpinned = WorkerPool::gpu_env(backend, tag, Some("0000:0a:00.0"), None);
+            assert_eq!(unpinned.get(PCI), None, "{backend} {tag}");
+        }
+        assert_eq!(
+            WorkerPool::gpu_env("risc0", "cuda", None, Some(1)).get(PCI),
+            None
+        );
+        let metal = WorkerPool::gpu_env("risc0", "metal", Some("apple:gpu"), Some(0));
+        assert_eq!(metal.get(PCI), None);
+    }
+
     #[test]
     fn gpu_env_rocm() {
         let env = WorkerPool::gpu_env("risc0", "rocm", None, Some(2));
@@ -21768,6 +24290,33 @@ mod tests {
             let mut env = HashMap::new();
             alchemist_level_zero_env(&mut env, backend, alchemist);
             assert!(env.is_empty(), "{backend} {alchemist}");
+        }
+    }
+
+    /// The SP1 execute gate on Windows: a measurement's real peak is weighed beside the SP1 proof as
+    /// admission charges it (clamped to what the host can admit), so an honest guest's small peak
+    /// never stops SP1 on a host that admission would run a proof on, while one that holds the whole
+    /// cap does not fit beside a proof on the hosts that cannot take both; and a 0, which a Windows
+    /// measure worker that ran a guest never reports, is weighed as the most a measurement may grow
+    /// by. Elsewhere a 0 is not gated, as before.
+    #[test]
+    fn the_sp1_execute_gate_weighs_a_windows_peak_and_a_zero() {
+        let pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+        let total = crate::memory::mem_total_bytes().unwrap();
+        let worst = crate::memory::sp1_measure_cap_bytes(total)
+            + crate::memory::WINDOWS_MEASURE_COMMIT_SLACK_BYTES;
+        if cfg!(windows) {
+            assert!(pool.sp1_execute_provable_beside_server(1 << 20));
+            assert_eq!(
+                pool.sp1_execute_provable_beside_server(0),
+                pool.sp1_execute_provable_beside_server(worst)
+            );
+            let floor = crate::memory::admissible_unmeasured_peak_for("sp1", total);
+            let room = total - floor - crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+            assert!(pool.sp1_execute_provable_beside_server(room));
+            assert!(!pool.sp1_execute_provable_beside_server(room + 1));
+        } else {
+            assert!(pool.sp1_execute_provable_beside_server(0));
         }
     }
 
@@ -22226,10 +24775,12 @@ mod tests {
             eprintln!("no card — skipping");
             return;
         };
-        for idx in 0..gpus.len() as u32 {
+        for gpu in &gpus {
+            let idx = gpu.device_index;
             // The reading admission uses, through the same parse: `read_card_occupancy` is what
             // `check_vram_budget` and `calibrate_slot_po2` see.
-            let Some(card) = read_card_occupancy(idx, &HashMap::new()) else {
+            let Some(card) = read_card_occupancy(idx, Some(&gpu.pci_bus_id), &HashMap::new())
+            else {
                 continue;
             };
             let total = card.total;
@@ -22829,6 +25380,53 @@ mod tests {
         });
         assert_eq!(card.foreign(), 0);
         assert_eq!(card.available_to("risc0:cuda:0"), 16_303 * MIB);
+    }
+
+    /// Windows: `nvidia-smi` does not list a worker at Low integrity in a job at all, so on an RTX
+    /// 5090 with both workers warm and idle it listed nothing, and the card's 19,200 MiB in use read
+    /// as another program's: every SP1 claim was then held for VRAM "another program" held. The
+    /// processes Windows' counters see on the card are attributed as the ones `nvidia-smi` lists
+    /// are (`windows_gpu_memory::fill_from_counters`): ours are ours, and another program's memory,
+    /// which the counters see too, still counts against a proof.
+    #[cfg(windows)]
+    #[test]
+    fn our_workers_nvidia_smi_does_not_list_are_ours_not_another_programs() {
+        const MIB: u64 = 1024 * 1024;
+        let owner = |pid: u32| match pid {
+            18_592 => PidOwner::Slot("risc0:cuda:0".into()),
+            // The idle `sp1-gpu-server`, a child of the SP1 worker.
+            41_460 => PidOwner::Slot("sp1:cuda:0".into()),
+            _ => PidOwner::Outside,
+        };
+        // The counters for this card: our two, the desktop's compositor, a process holding nothing.
+        let counters: HashMap<u32, u64> =
+            [(18_592, 9_380), (41_460, 7_017), (1_234, 1_900), (77, 0)].into();
+        let read = |used_mib: u64, counters: &HashMap<u32, u64>| {
+            let apps = crate::windows_gpu_memory::fill_from_counters(Vec::new(), counters);
+            let known = apps_we_can_attribute(apps, &owner).unwrap();
+            CardOccupancy::from_readings(used_mib, 32_607, 0, &known, owner)
+        };
+        let card = read(19_200, &counters);
+        assert_eq!(card.held_by("risc0:cuda:0"), 9_380 * MIB);
+        assert_eq!(card.held_by("sp1:cuda:0"), 7_017 * MIB);
+        assert_eq!(card.foreign(), (19_200 - 9_380 - 7_017) * MIB);
+        // The SP1 slot's own server is its own; the idle risc0 worker beside it is held, as
+        // `check_vram_budget` makes room for it, not another program's.
+        assert_eq!(card.held_elsewhere("sp1:cuda:0"), (19_200 - 7_017) * MIB);
+
+        // Another program holding 12 GiB of the card is still another program's, listed or not.
+        let mut with_other = counters.clone();
+        with_other.insert(5_555, 12_288);
+        let card = read(19_200 + 12_288, &with_other);
+        assert_eq!(card.foreign(), (19_200 + 12_288 - 9_380 - 7_017) * MIB);
+        assert_eq!(
+            card.available_if_ours_made_room(),
+            (32_607 - (19_200 + 12_288 - 9_380 - 7_017)) * MIB
+        );
+        assert_eq!(
+            card.available_to("sp1:cuda:0"),
+            (32_607 - (19_200 + 12_288 - 7_017)) * MIB
+        );
     }
 
     /// What SP1 must have free is the measured requirement of the configuration it will actually run
@@ -23453,9 +26051,64 @@ mod tests {
         );
     }
 
+    /// A measure slot's set-up mark names one process: a later worker that got the pid of the
+    /// one set up before it started at another time, and is set up again (its CPU prover built
+    /// outside the request's own time limit, not inside it).
+    #[test]
+    fn a_set_up_mark_is_the_process_not_the_pid() {
+        let mark = (4242, Some(1_000));
+        assert!(set_up_mark_is(Some(&mark), 4242, Some(1_000)));
+        assert!(
+            !set_up_mark_is(Some(&mark), 4242, Some(2_000)),
+            "pid reused"
+        );
+        assert!(!set_up_mark_is(Some(&mark), 4243, Some(1_000)));
+        assert!(!set_up_mark_is(None, 4242, Some(1_000)));
+        // Where no start time is recorded, the pid is all there is, as before.
+        assert!(set_up_mark_is(Some(&(7, None)), 7, None));
+        assert!(!set_up_mark_is(Some(&(7, None)), 7, Some(1)));
+    }
+
+    /// A measure worker being replaced in the background is busy, for the brain's count.
+    #[test]
+    fn a_measure_worker_being_replaced_counts_as_busy() {
+        let pool = pool_with_keys(&[]);
+        assert_eq!(pool.measure_workers_rebuilding("sp1"), 0);
+        pool.measure_replacing
+            .lock()
+            .unwrap()
+            .extend(["sp1:measure:0".to_string(), "risc0:measure:1".to_string()]);
+        assert_eq!(pool.measure_workers_rebuilding("sp1"), 1);
+        assert_eq!(pool.measure_workers_rebuilding("risc0"), 1);
+        pool.measure_replacement_over("sp1:measure:0");
+        assert_eq!(pool.measure_workers_rebuilding("sp1"), 0);
+    }
+
+    /// What one used-up measure worker costs to replace: what this host last took, else a
+    /// minute for SP1's CPU prover and a second for a start.
+    #[test]
+    fn a_measure_workers_rebuild_is_what_this_host_last_took() {
+        let pool = pool_with_keys(&[]);
+        assert_eq!(
+            pool.measure_rebuild("sp1"),
+            MEASURE_RESPAWN_UNTIMED + SP1_MEASURE_REBUILD_UNTIMED
+        );
+        assert_eq!(pool.measure_rebuild("risc0"), MEASURE_RESPAWN_UNTIMED);
+        pool.note_measure_rebuild("sp1:measure:1", None, Some(Duration::from_secs(95)));
+        assert_eq!(
+            pool.measure_rebuild("sp1"),
+            MEASURE_RESPAWN_UNTIMED + Duration::from_secs(95)
+        );
+        pool.note_measure_rebuild("sp1:measure:0", Some(Duration::from_millis(400)), None);
+        assert_eq!(pool.measure_rebuild("sp1"), Duration::from_millis(95_400));
+        pool.note_measure_rebuild("risc0:measure:0", Some(Duration::from_millis(300)), None);
+        assert_eq!(pool.measure_rebuild("risc0"), Duration::from_millis(300));
+    }
+
     /// ZS13 (F1): every SP1 measurement charge goes through `sp1_measure_charge_bytes` (the cap,
-    /// plus the CPU prover on a cold Mac worker), and the derivation makes room only for SP1 on a
-    /// Mac (RISC Zero derives on the live run path, which stays unchanged).
+    /// plus the CPU prover on a cold Mac worker), and the derivation makes room for SP1 only, on
+    /// every platform, after it has given way to a waiting claimed proof, as a measurement does
+    /// (RISC Zero derives on the live run path, which stays unchanged).
     #[test]
     fn every_sp1_measure_charge_uses_the_charge_function() {
         let src = include_str!("dispatcher.rs");
@@ -23472,8 +26125,10 @@ mod tests {
                 .unwrap_or(after.len());
             &after[..end]
         };
+        // `execute_cycles` charges through `reserve_measure_charge`.
+        assert!(body("pub fn execute_cycles(").contains("self.reserve_measure_charge("));
         for f in [
-            "pub fn execute_cycles(",
+            "fn reserve_measure_charge(",
             "pub fn derive_program_id(",
             "pub fn warm_measure_worker(",
         ] {
@@ -23490,14 +26145,37 @@ mod tests {
         let derive = body("pub fn derive_program_id(");
         let room = derive
             .find("self.make_measure_room(")
-            .expect("derive_program_id makes room on a Mac");
+            .expect("derive_program_id makes room");
+        assert_eq!(derive.matches("self.make_measure_room(").count(), 1);
         let gate = derive[..room]
-            .rfind("#[cfg(target_os = \"macos\")]")
-            .expect("the derivation's room-making is macOS-only");
+            .rfind("let reservation = if sp1 {")
+            .expect("the derivation's room-making is for SP1 only");
         assert!(
-            derive[gate..room].contains("zkminer_prover_protocol::BACKEND_SP1"),
-            "the derivation's room-making is for SP1 only"
+            derive[..gate].contains("let sp1 = backend == zkminer_prover_protocol::BACKEND_SP1;")
         );
+        let waiter = derive[gate..room]
+            .find("self.measure_held_for_waiter(key, want)")
+            .expect("a claimed proof waiting for memory is given way to first");
+        let reserve = derive[gate..room]
+            .find("self.reserve_host_memory(want, key)")
+            .expect("what is free is taken before anything is recycled");
+        assert!(waiter < reserve);
+        assert!(
+            !derive[..room].contains("#[cfg(target_os = \"macos\")]"),
+            "the derivation makes room on every platform"
+        );
+        // The same order as a measurement's (`reserve_measure_charge`, which `execute_cycles`
+        // charges through).
+        let execute = body("fn reserve_measure_charge(");
+        let room = execute.find("self.make_measure_room(").expect("makes room");
+        let waiter = execute
+            .find("self.charge_held_for_waiter(key, want, commit_want)")
+            .expect("gives way");
+        let reserve = execute[waiter..]
+            .find(".reserve_host_memory(want, key)")
+            .expect("reserves")
+            + waiter;
+        assert!(waiter < reserve && reserve < room);
     }
 
     /// The lock-acquisition half of `evict_idle_siblings`: a sibling whose slot is held is left alone,
@@ -23803,10 +26481,12 @@ mod tests {
             eprintln!("nvidia-smi reports no card — skipping the live VRAM reading check");
             return;
         }
-        for idx in 0..gpus.len() as u32 {
+        for gpu in &gpus {
+            let idx = gpu.device_index;
             // `None` is a documented outcome — `nvidia-smi` can stall while a large context is torn
             // down — and not this test's subject.
-            let Some(card) = read_card_occupancy(idx, &HashMap::new()) else {
+            let Some(card) = read_card_occupancy(idx, Some(&gpu.pci_bus_id), &HashMap::new())
+            else {
                 eprintln!("cuda:{idx}: no reading this time — skipping");
                 continue;
             };
@@ -23822,7 +26502,7 @@ mod tests {
             // make the sum disagree.
             let row = nvidia_smi_query(
                 "--query-gpu=memory.used,memory.reserved,memory.free,memory.total",
-                idx,
+                &smi_card_id(idx, Some(&gpu.pci_bus_id)),
             );
             let figures: Option<Vec<u64>> = row.as_deref().map(|r| {
                 r.trim()
@@ -23854,6 +26534,44 @@ mod tests {
                 total as f64 / (1024.0 * 1024.0),
             );
         }
+    }
+
+    /// `nvidia-smi` is asked about a slot's card by the card's address, which names that card and no
+    /// other, and by the index only for a slot that has none.
+    #[test]
+    fn nvidia_smi_names_a_card_by_its_address() {
+        assert_eq!(smi_card_id(1, Some("00000000:0A:00.0")), "0000:0a:00.0");
+        assert_eq!(smi_card_id(1, Some("0000:01:00.0")), "0000:01:00.0");
+        assert_eq!(smi_card_id(1, Some("")), "1");
+        assert_eq!(smi_card_id(1, Some("  ")), "1");
+        assert_eq!(smi_card_id(2, None), "2");
+    }
+
+    /// A card that has left the bus reads as unknown, never as the card that now has its index: NVML
+    /// numbers the cards left again, and a slot that asked by index (`--id=0`) read another card's
+    /// memory as its own. Asked by an address no card has, `nvidia-smi` finds no device; asked by the
+    /// card's own address at the same index, it reads the card (the control).
+    #[test]
+    fn a_card_that_is_gone_reads_as_unknown_not_as_another_card() {
+        let Some(gpus) = crate::discovery::detect_nvidia_via_smi_for_test() else {
+            eprintln!("nvidia-smi reports no card — skipping the live check");
+            return;
+        };
+        let Some(gpu) = gpus.first() else {
+            eprintln!("nvidia-smi reports no card — skipping the live check");
+            return;
+        };
+        let idx = gpu.device_index;
+        // Bus 0xff, device 31, function 7: the last address PCI has, never an NVIDIA GPU's.
+        let gone = Some("0000:ff:1f.7");
+        assert!(read_card_occupancy(idx, gone, &HashMap::new()).is_none());
+        assert_eq!(gpu_vram_bytes("cuda", Some(idx), gone), None);
+        let total = gpu_vram_bytes("cuda", Some(idx), Some(&gpu.pci_bus_id));
+        assert!(
+            total.is_some_and(|t| t > 1_000_000_000),
+            "cuda:{idx} at {}: {total:?}",
+            gpu.pci_bus_id
+        );
     }
 
     #[test]
@@ -24341,6 +27059,46 @@ mod tests {
         assert!(ik.load(Ordering::Acquire));
     }
 
+    /// A proof whose release point passed on the chain's clock (a paused virtual machine: `Instant`
+    /// stood still) is cut like one at its `abort_at`: its watchdog fires once the caller says so,
+    /// and not before; one set up outside the scope never reads the flag.
+    #[test]
+    fn a_watchdog_fires_once_the_release_point_passed_on_the_chains_clock() {
+        let ik = Arc::new(AtomicBool::new(false));
+        let passed = Arc::new(AtomicBool::new(false));
+        let far = Some((
+            Instant::now() + Duration::from_secs(3600),
+            crate::slept::SleepMark::now(),
+        ));
+        let watchdog = {
+            let _scope = ReleasePointScope::enter(passed.clone());
+            ProvingWatchdog::with_deadline(
+                Arc::new(AtomicU32::new(99999)),
+                Arc::new(AtomicU64::new(0)),
+                Duration::from_secs(3600),
+                "test:generic".to_string(),
+                ik.clone(),
+                far,
+            )
+        };
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !ik.load(Ordering::Acquire),
+            "fired before the release point"
+        );
+        passed.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(30);
+        while !ik.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(watchdog);
+        assert!(
+            ik.load(Ordering::Acquire),
+            "did not fire past the release point"
+        );
+        assert!(WatchdogClock::new().with_deadline(far).passed.is_none());
+    }
+
     /// A watchdog on a clock fires its timeout after the clock's last touch, not after it started:
     /// touched for 4 s with a 1.5 s timeout it holds, and fires once the touches stop.
     #[test]
@@ -24392,6 +27150,8 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         }
     }
@@ -24428,6 +27188,61 @@ mod tests {
         assert!(body.contains(concat!(
             "if let Ok(WorkerResponse::ProofResult { .. }) = &proof_response {\n",
             "            slot.deaths_without_proof = 0;"
+        )));
+    }
+
+    /// A benchmark run (`[b]` while mining) respawns the GPU workers it shut down, clearing their
+    /// failure counts to skip the respawn back-off. A slot set aside before it (three failed
+    /// starts, or three proofs its worker died or hung in) is left set aside: both respawn loops
+    /// skip it before the counts are cleared.
+    #[test]
+    fn a_benchmark_run_leaves_a_slot_set_aside_set_aside() {
+        let src = include_str!("dispatcher.rs");
+        let skip = "if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {\n\
+                    tracing::info!(\n\
+                    \"Not respawning GPU worker {key} after benchmarks: it is set aside \\\n";
+        let flat = |t: &str| t.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+        let src = flat(src);
+        let skip = flat(skip);
+        let respawns: Vec<_> = src
+            .match_indices("tracing::info!(\"Respawning GPU worker {key} after benchmarks\");")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(respawns.len(), 2);
+        for at in respawns {
+            let skipped = src[..at].rfind(&skip).expect("the skip is there");
+            assert!(at - skipped < 400, "right before the respawn");
+        }
+    }
+
+    /// Each time in a row a card is set aside for deaths or hangs mid-proof with no proof
+    /// completed since, it stays out twice as long (5, 10, 20 min ... up to 2 h), so a card whose
+    /// worker starts but fails every proof is not handed three jobs every five minutes for ever. A
+    /// completed proof starts it over.
+    #[test]
+    fn a_card_set_aside_again_and_again_stays_out_longer_each_time() {
+        let mut slot = slot_with(0, None, false);
+        let mut cooldowns = Vec::new();
+        for _ in 0..7 {
+            for _ in 0..MAX_RESPAWN_FAILURES {
+                slot.consecutive_failures = 0;
+                WorkerPool::note_death_mid_proof(&mut slot, "risc0:cuda:0");
+            }
+            cooldowns.push(WorkerPool::retire_cooldown(&slot).as_secs() / 60);
+        }
+        assert_eq!(cooldowns, [5, 10, 20, 40, 80, 120, 120]);
+        slot.last_failure = Some(Instant::now() - RETIRE_COOLDOWN - Duration::from_secs(1));
+        assert!(!WorkerPool::slot_eligible(&slot), "5 min is not enough now");
+        // (Only where the clock goes back two hours: an `Instant` cannot precede the boot.)
+        if let Some(long_ago) = Instant::now().checked_sub(RETIRE_COOLDOWN_MAX) {
+            slot.last_failure = Some(long_ago);
+            assert!(WorkerPool::slot_eligible(&slot));
+        }
+        // Started over by a completed proof (in `prove_on_slot`).
+        let src = include_str!("dispatcher.rs");
+        assert!(src.contains(concat!(
+            "            slot.hangs_without_proof = 0;\n",
+            "            slot.set_asides_without_proof = 0;"
         )));
     }
 
@@ -24577,6 +27392,8 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -24606,6 +27423,8 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         // With consecutive_failures=1, backoff is RESPAWN_BACKOFF[1] = 5s.
@@ -24634,6 +27453,8 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -24726,6 +27547,8 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -24759,6 +27582,8 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -24856,6 +27681,98 @@ mod tests {
         assert_eq!(WorkerPool::benchmark_device_id("risc0:cuda"), "gpu0");
     }
 
+    /// The warm-ups that prove on their card, and so take its guard: every risc0 GPU worker's but
+    /// Metal's, and any Intel card's; not SP1's on another vendor's card, which only installs.
+    #[test]
+    fn warm_ups_that_prove_take_their_card() {
+        for key in [
+            "risc0:cuda:0",
+            "risc0:rocm:1",
+            "risc0:intel:0",
+            "sp1:intel:0",
+        ] {
+            assert!(super::warm_up_proves_on_card(key), "{key}");
+        }
+        for key in [
+            "risc0:metal",
+            "risc0:generic",
+            "sp1:cuda:0",
+            "sp1:rocm:0",
+            "mock",
+        ] {
+            assert!(!super::warm_up_proves_on_card(key), "{key}");
+        }
+    }
+
+    /// A risc0 CUDA or ROCm card whose own warm-up proof failed is declined; a shortage of host or
+    /// card memory, or any other failure, is not held against the card, and other slots are not
+    /// declined by this rule.
+    #[test]
+    fn a_card_whose_warm_up_proof_failed_is_declined() {
+        use zkminer_prover_protocol::types::{
+            GpuMemoryShortage, HostMemoryKind, HostMemoryShortage,
+        };
+        let failed = anyhow::Error::new(super::WarmUpProofFailed {
+            key: "risc0:cuda:1".into(),
+            message: "the warm-up proof does not verify".into(),
+        });
+        let other = anyhow::anyhow!("risc0:cuda:1: its warm-up waited 60 min for its card");
+        assert!(!super::declined_by_failed_warm_up("risc0:cuda:1", &other));
+        assert!(super::declined_by_failed_warm_up("risc0:cuda:1", &failed));
+        assert!(super::declined_by_failed_warm_up("risc0:rocm:0", &failed));
+        for key in ["risc0:intel:0", "risc0:metal", "sp1:cuda:0"] {
+            assert!(!super::declined_by_failed_warm_up(key, &failed), "{key}");
+        }
+        let host = anyhow::Error::new(HostMemoryShortage {
+            kind: HostMemoryKind::Ram,
+            attempted: false,
+            slot_key: "risc0:cuda:1".into(),
+            needed: 1,
+            reserved: 0,
+            available: 0,
+        });
+        assert!(!super::declined_by_failed_warm_up("risc0:cuda:1", &host));
+        let card = anyhow::Error::new(GpuMemoryShortage {
+            slot_key: "risc0:cuda:1".into(),
+            foreign_bytes: 0,
+            sibling_bytes: 0,
+            available_bytes: 0,
+            needed_bytes: None,
+            ours_in_the_way: false,
+            total_bytes: 0,
+            evicted_bytes: 0,
+        });
+        assert!(!super::declined_by_failed_warm_up("risc0:cuda:1", &card));
+    }
+
+    /// Only an SP1 worker's own failure that names its server as unable to run here has a fresh
+    /// worker's handshake checked: not another backend's, not a proof that failed, not other text.
+    #[test]
+    fn a_server_that_cannot_run_is_checked_with_a_fresh_worker() {
+        use zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN;
+        let said = format!("{SP1_SERVER_CANNOT_RUN}: C:\\x\\sp1-gpu-server.exe cannot start");
+        assert!(super::says_sp1_server_cannot_run(
+            "sp1",
+            &ErrorKind::Internal,
+            &said
+        ));
+        assert!(!super::says_sp1_server_cannot_run(
+            "risc0",
+            &ErrorKind::Internal,
+            &said
+        ));
+        assert!(!super::says_sp1_server_cannot_run(
+            "sp1",
+            &ErrorKind::ProofFailed,
+            &said
+        ));
+        assert!(!super::says_sp1_server_cannot_run(
+            "sp1",
+            &ErrorKind::Internal,
+            "CUDA error 700"
+        ));
+    }
+
     #[test]
     fn different_vendors_never_share_a_device_id() {
         // `device_index` is sequential WITHIN a vendor (discovery.rs), so a rocm
@@ -24923,7 +27840,95 @@ mod declined_backend_tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
+        }
+    }
+
+    /// Every candidate card of the backend declined: the dispatch says so at once, typed, instead of
+    /// polling slots it never dispatches to for the job's proving timeout and failing untyped (with
+    /// two or more cards the caller then counted an attempt per timeout and released a held lock
+    /// before the first decline retry).
+    #[test]
+    fn a_proof_for_a_backend_every_card_of_which_declined_is_refused_at_once_typed() {
+        let pool = pool_with(vec![
+            ("sp1:generic:0", slot(Some("stale worker"), 0)),
+            ("sp1:generic:1", slot(Some("stale worker"), 0)),
+        ]);
+        let mut used = None;
+        let started = Instant::now();
+        let err = pool
+            .prove_min_vram(
+                "sp1",
+                &[],
+                &[],
+                None,
+                Some(Duration::from_secs(60)),
+                None,
+                None,
+                &[],
+                &[],
+                &mut used,
+                None,
+                None,
+                None,
+                JobCards::default(),
+                0,
+            )
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
+                .is_some_and(|d| d.every_candidate),
+            "{err:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10), "not polled");
+        assert!(!pool.is_backend_healthy("sp1"));
+    }
+
+    /// A proof whose every card is set aside (three failed starts, deaths or hangs in a row) is
+    /// refused at once, typed, with one card or two: the caller holds the lock for a card to come
+    /// back instead of spending its attempts (a single card set aside used to fail all three in
+    /// milliseconds, the lock released at the penalty and its submitter marked).
+    #[test]
+    fn a_proof_whose_every_card_is_set_aside_is_refused_typed() {
+        for keys in [
+            &["sp1:generic:0"][..],
+            &["sp1:generic:0", "sp1:generic:1"][..],
+        ] {
+            let pool = pool_with(
+                keys.iter()
+                    .map(|k| (*k, slot(None, MAX_RESPAWN_FAILURES)))
+                    .collect(),
+            );
+            let mut used = None;
+            let started = Instant::now();
+            let err = pool
+                .prove_min_vram(
+                    "sp1",
+                    &[],
+                    &[],
+                    None,
+                    Some(Duration::from_secs(60)),
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    &mut used,
+                    None,
+                    None,
+                    None,
+                    JobCards::default(),
+                    0,
+                )
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<zkminer_prover_protocol::types::SlotSetAside>()
+                    .is_some_and(|a| a.every_candidate),
+                "{keys:?}: {err:#}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(10), "not polled");
+            assert!(!pool.is_backend_healthy("sp1"));
         }
     }
 
@@ -25235,13 +28240,20 @@ mod declined_backend_tests {
         let mut waiting = slot(None, 0);
         WorkerPool::note_decline(&mut waiting, "sp1:cuda:1", "it declined".to_string());
         let pool = pool_with(vec![("sp1:cuda:0", due), ("sp1:cuda:1", waiting)]);
-        // The slots' worker (`/nonexistent`) cannot start.
+        // The slots' worker (`/nonexistent`) cannot start: on Windows a file gone since it was
+        // found is itself a decline (Defender's quarantine), whose words then stand as the reason;
+        // elsewhere the first reason is kept, with the retry's failure.
         assert_eq!(pool.retry_due_declines(), 1);
         let retried = pool.workers["sp1:cuda:0"].slot.lock().unwrap();
-        assert!(retried
-            .declined
-            .as_deref()
-            .is_some_and(|r| r.contains("it declined")));
+        let reason = retried.declined.clone().unwrap_or_default();
+        if cfg!(windows) {
+            assert!(
+                reason.contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+                "{reason}"
+            );
+        } else {
+            assert!(reason.contains("it declined"), "{reason}");
+        }
         assert_eq!(retried.decline_retry.backoff, min(20));
         assert!(retried.decline_retry.at.unwrap() > Instant::now() + min(19));
         assert!(!WorkerPool::slot_eligible(&retried));
@@ -25373,6 +28385,121 @@ mod declined_backend_tests {
         );
     }
 
+    /// Every card refused at spawn (`spawn_refusal`: a card the build carries no GPU code for, under
+    /// a backend's VRAM floor): `discover_and_spawn` registers no prove slot, starts the measure
+    /// workers from the discovered paths all the same, and nothing declined. The sources the claim
+    /// gate reads must name no backend in a real run (each is unavailable, so its jobs are not
+    /// claimed); only a simulated market (`zkminer run --mock`) shows them simulated.
+    #[test]
+    fn a_pool_with_no_prove_slot_advertises_no_backend_outside_a_simulated_market() {
+        let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+        for backend in ["risc0", "sp1"] {
+            let measure = || {
+                let mut s = slot(None, 0);
+                s.backend = backend.to_string();
+                s.gpu_tag = "measure".to_string();
+                measure_entry(s)
+            };
+            pool.measure_workers
+                .insert(backend.to_string(), vec![measure(), measure()]);
+            pool.slot_checks.push(SlotCheck {
+                backend: backend.to_string(),
+                gpu_tag: "rocm".to_string(),
+                device_index: Some(0),
+                gpu_name: Some("AMD Radeon RX 6600".to_string()),
+                vram_bytes: Some(8 << 30),
+                path: PathBuf::from("/nonexistent"),
+                outcome: SlotOutcome::Refused(
+                    "carries GPU code for gfx1100, gfx1201 only".to_string(),
+                ),
+            });
+        }
+        // The state the claim gate met: measure workers up, no prove slot, nothing declined.
+        assert_eq!(pool.measure_pool_live("sp1"), Some(true));
+        assert_eq!(pool.measure_pool_live("risc0"), Some(true));
+        for backend in ["risc0", "sp1", "openvm"] {
+            assert!(!pool.is_backend_healthy(backend), "{backend}");
+            assert!(pool.backend_declined(backend).is_none(), "{backend}");
+        }
+        assert!(
+            pool.worker_survey()
+                .slots
+                .iter()
+                .all(|s| matches!(s.outcome, SlotOutcome::Refused(_))),
+            "every slot check refused"
+        );
+
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&pool), false),
+            Vec::new(),
+            "a real run with no prove slot has no backend to claim for, simulated or not"
+        );
+        // The mock run's view is the one it always had.
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&pool), true),
+            vec![
+                ("risc0", crate::engine::BackendSource::Simulated),
+                ("sp1", crate::engine::BackendSource::Simulated),
+                ("openvm", crate::engine::BackendSource::Simulated),
+            ]
+        );
+    }
+
+    /// Every prove slot of the only backend retired (three failed starts or deaths): for the
+    /// cooldown it is unavailable, not simulated. After the cooldown it is a prover again only once
+    /// a fresh worker has started on a slot (`retry_cooled_retirements`), not on the clock alone: a
+    /// worker that cannot start keeps it unavailable for another cooldown.
+    #[test]
+    fn a_backend_whose_prove_slots_are_all_retired_is_unavailable_until_one_starts_again() {
+        let retired = pool_with(vec![
+            ("sp1:cuda:0", slot(None, MAX_RESPAWN_FAILURES)),
+            ("sp1:cuda:1", slot(None, MAX_RESPAWN_FAILURES)),
+        ]);
+        assert!(!retired.is_backend_healthy("sp1"));
+        assert!(retired.backend_declined("sp1").is_none());
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&retired), false),
+            Vec::new(),
+            "retired for the moment is unavailable, not a demo"
+        );
+        assert_eq!(retired.retry_cooled_retirements(), 0, "not cooled down yet");
+
+        // Cooled down, but its worker (here a path that does not exist) cannot start.
+        let mut cooled = slot(None, MAX_RESPAWN_FAILURES);
+        cooled.last_failure = Some(Instant::now() - (RETIRE_COOLDOWN + Duration::from_secs(1)));
+        let back = pool_with(vec![
+            ("sp1:cuda:0", cooled),
+            ("sp1:cuda:1", slot(None, MAX_RESPAWN_FAILURES)),
+        ]);
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&back), false),
+            Vec::new(),
+            "the clock alone does not make it a prover again"
+        );
+        {
+            let sl = back.workers["sp1:cuda:0"].slot.lock().unwrap();
+            assert!(
+                WorkerPool::slot_eligible(&sl),
+                "a job already held may still try it, as before"
+            );
+        }
+        assert_eq!(back.retry_cooled_retirements(), 1);
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&back), false),
+            Vec::new(),
+            "a worker that could not start keeps it unavailable"
+        );
+        let sl = back.workers["sp1:cuda:0"].slot.lock().unwrap();
+        assert!(!WorkerPool::slot_eligible(&sl), "for another cooldown");
+        assert!(sl.last_spawn_error.is_some());
+        drop(sl);
+        assert_eq!(
+            back.retry_cooled_retirements(),
+            0,
+            "not tried again at once"
+        );
+    }
+
     /// One healthy slot means the backend is NOT categorically declined, even if a
     /// sibling slot declined -- otherwise a single bad card would disable a working one.
     #[test]
@@ -25416,6 +28543,8 @@ impl WorkerSlot {
             decline_retry: self.decline_retry,
             proofs_since_spawn: self.proofs_since_spawn,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: self.last_use,
         }
     }
@@ -25439,6 +28568,8 @@ impl WorkerSlot {
             last_spawn_error: None,
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         }
     }
@@ -25478,6 +28609,8 @@ mod bus_id_locking_tests {
                     decline_retry: DeclineRetry::default(),
                     proofs_since_spawn: 0,
                     deaths_without_proof: 0,
+                    hangs_without_proof: 0,
+                    set_asides_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -25546,6 +28679,7 @@ mod preemption_tests {
                 generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 preempt: preempt.clone(),
                 host_bytes,
+                commit_bytes: 0,
                 cancel: None,
             },
             preempt,
@@ -25597,11 +28731,302 @@ mod preemption_tests {
         let snapshot = pool.inflight_measures_snapshot();
         let (key, m) = &snapshot[0];
         assert_eq!(m.host_bytes, 1 << 20);
+        // Windows: its commit too, as much as its sandbox's job allows; none elsewhere.
+        let commit = if crate::memory::commit_figures().is_some() {
+            1 << 20
+        } else {
+            0
+        };
+        assert_eq!(m.commit_bytes, commit);
+        assert_eq!(pool.commit_ledger.reserved_bytes(), commit);
+        assert_eq!(pool.preemptible_commit_charged(), commit);
         assert!(pool.preempt_one_measure(key, m));
         assert!(cancelled.load(Ordering::SeqCst));
         drop(charge);
         assert_eq!(pool.reserved_host_memory(), before);
+        assert_eq!(pool.commit_ledger.reserved_bytes(), 0);
         assert_eq!(pool.test_inflight_measure_count(), 0);
+    }
+
+    /// Windows: a preemptible charge whose commit does not fit beside what is reserved is refused,
+    /// and gives its RAM back.
+    #[test]
+    fn a_preemptible_charge_is_refused_when_its_commit_does_not_fit() {
+        let Some(figures) = crate::memory::commit_figures() else {
+            return;
+        };
+        let pool = empty_pool();
+        let _held = pool
+            .commit_ledger
+            .try_reserve(figures.total, 0, u64::MAX, u64::MAX, 0)
+            .expect("the ledger takes a charge against an unbounded limit");
+        let before = pool.reserved_host_memory();
+        assert!(pool
+            .reserve_preemptible_host_memory("witness-execute:sp1:2", 1 << 20, Arc::new(|| {}))
+            .is_none());
+        assert_eq!(pool.reserved_host_memory(), before);
+        assert_eq!(pool.test_inflight_measure_count(), 0);
+    }
+
+    /// Work outside the pool does not start while a claimed proof waits in the memory line for
+    /// what it would take: its RAM (`measure_held_for_waiter`), or on Windows its commit. A waiter
+    /// with no deadline (not claimed) keeps nothing.
+    #[test]
+    fn a_preemptible_charge_yields_to_a_claimed_proof_waiting_for_commit() {
+        let Some(figures) = crate::memory::commit_figures() else {
+            return;
+        };
+        let pool = empty_pool();
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        // Fits only with nothing else charged, so any charge holds it up. No RAM wanted.
+        let peak = figures.total.saturating_sub(reserve);
+        let now = Instant::now();
+        let waiter = |order: Option<Instant>| MemoryWaiter {
+            job: 9,
+            order,
+            since: now,
+            seen: now,
+            ram: 0,
+            commit: peak,
+            peak: 0,
+            commit_peak: peak,
+        };
+        let want = 1 << 30;
+        *pool.memory_waiters.lock().unwrap() = vec![waiter(None)];
+        assert!(pool
+            .charge_held_for_waiter("witness-execute:sp1:3", want, want)
+            .is_none());
+        *pool.memory_waiters.lock().unwrap() = vec![waiter(Some(now + Duration::from_secs(600)))];
+        let err = pool
+            .charge_held_for_waiter("witness-execute:sp1:3", want, want)
+            .expect("held for the claimed proof's commit");
+        let shortage = err
+            .downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+            .expect("a typed shortage");
+        assert_eq!(
+            shortage.kind,
+            zkminer_prover_protocol::types::HostMemoryKind::Commit
+        );
+        assert!(err
+            .downcast_ref::<zkminer_prover_protocol::types::MemoryKeptForWaiter>()
+            .is_some());
+        // And so the charge is not taken.
+        assert!(pool
+            .reserve_preemptible_host_memory("witness-execute:sp1:3", want, Arc::new(|| {}))
+            .is_none());
+        assert_eq!(pool.commit_ledger.reserved_bytes(), 0);
+        assert_eq!(pool.test_inflight_measure_count(), 0);
+    }
+
+    /// Windows: a committed proof refused commit stops the work outside the pool charged commit
+    /// (`cancel`) when that makes it fit, waits for its charge to be given back, and is admitted;
+    /// a measurement charged no commit is not stopped for it.
+    #[test]
+    fn a_proof_short_of_commit_preempts_a_sandboxed_execute() {
+        let Some(figures) = crate::memory::commit_figures() else {
+            return;
+        };
+        const GIB: u64 = 1 << 30;
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let key = "sp1:cuda:0";
+        let pool: &'static WorkerPool = Box::leak(Box::new(empty_pool()));
+        crate::memory::note_learned_peak(
+            pool.learned_commit
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_default(),
+            None,
+            GIB,
+        );
+        let want = pool.slot_commit_peak(key, None);
+        let charge = 2 * GIB;
+        // Room on this host for the proof beside the charge and the pinned margin, else no test.
+        let margin = crate::memory::pinned_commit_margin(figures.limit);
+        if figures.free_now < want + charge + margin + reserve
+            || figures.total < want + charge + reserve
+        {
+            return;
+        }
+        // Reserved so that the proof fits only without the charge.
+        let filler = figures.total - reserve - want - charge / 2;
+        let _filler = pool
+            .commit_ledger
+            .try_reserve(filler, 0, u64::MAX, u64::MAX, 0)
+            .expect("the ledger takes a charge against an unbounded limit");
+        // A measurement charged no commit: never stopped here.
+        let (m, measure_flag) = fake_measure(GIB);
+        pool.inflight_measures
+            .lock()
+            .unwrap()
+            .insert("sp1:measure:0".to_string(), m);
+        assert!(pool
+            .preempt_charges_for_commit(key, None, None, 0)
+            .is_none());
+        assert!(!measure_flag.load(Ordering::SeqCst));
+        // The sandboxed execute's charge, given back by its launcher once stopped.
+        let held = Arc::new(Mutex::new(pool.commit_ledger.try_reserve_tracked(
+            charge,
+            0,
+            u64::MAX,
+            u64::MAX,
+            0,
+            "witness-execute:sp1:4",
+            |_| None,
+        )));
+        assert!(held.lock().unwrap().is_some());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (h, flag) = (held.clone(), stopped.clone());
+        let cancel: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            h.lock().unwrap().take();
+            flag.store(true, Ordering::SeqCst);
+        });
+        pool.inflight_measures.lock().unwrap().insert(
+            "witness-execute:sp1:4".to_string(),
+            InflightMeasure {
+                pid: Arc::new(AtomicU32::new(0)),
+                pid_starttime: Arc::new(AtomicU64::new(0)),
+                expected_pid: 0,
+                expected_starttime: 0,
+                generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                preempt: Arc::new(AtomicBool::new(false)),
+                host_bytes: 0,
+                commit_bytes: charge,
+                cancel: Some(cancel),
+            },
+        );
+        // Refused as it stands.
+        assert!(pool.reserve_commit(key, None, None, 0).is_err());
+        // The launcher's side: the registration leaves once the sandbox is gone.
+        let (gone, launcher) = (stopped.clone(), {
+            let flag = stopped.clone();
+            std::thread::spawn(move || {
+                while !flag.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                pool.inflight_measures
+                    .lock()
+                    .unwrap()
+                    .remove("witness-execute:sp1:4");
+            })
+        });
+        let admitted = pool.preempt_charges_for_commit(key, None, None, 0);
+        launcher.join().unwrap();
+        assert!(
+            gone.load(Ordering::SeqCst),
+            "the sandboxed execute was stopped"
+        );
+        assert!(!measure_flag.load(Ordering::SeqCst));
+        let admitted = admitted.expect("admitted once the charge was given back");
+        assert_eq!(admitted.bytes(), want);
+    }
+
+    /// Windows: a measurement on a measure worker charged commit (`reserve_measure_charge`) is one a
+    /// claimed proof short of commit picks to preempt, as it picks a sandboxed execute; it is ended
+    /// by its pid (this one has none, so nothing is admitted here, but it was chosen).
+    #[test]
+    fn a_proof_short_of_commit_picks_a_measurement_charged_commit() {
+        let Some(figures) = crate::memory::commit_figures() else {
+            return;
+        };
+        const GIB: u64 = 1 << 30;
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let key = "sp1:cuda:0";
+        let pool = empty_pool();
+        crate::memory::note_learned_peak(
+            pool.learned_commit
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_default(),
+            None,
+            GIB,
+        );
+        let want = pool.slot_commit_peak(key, None);
+        let charge = 2 * GIB;
+        let margin = crate::memory::pinned_commit_margin(figures.limit);
+        if figures.free_now < want + charge + margin + reserve
+            || figures.total < want + charge + reserve
+        {
+            return;
+        }
+        let filler = figures.total - reserve - want - charge / 2;
+        let _filler = pool
+            .commit_ledger
+            .try_reserve(filler, 0, u64::MAX, u64::MAX, 0)
+            .expect("the ledger takes a charge against an unbounded limit");
+        let _charge = pool
+            .commit_ledger
+            .try_reserve_tracked(charge, 0, u64::MAX, u64::MAX, 0, "sp1:measure:0", |_| None)
+            .expect("the measurement's commit");
+        let (mut m, chosen) = fake_measure(GIB);
+        m.commit_bytes = charge;
+        pool.inflight_measures
+            .lock()
+            .unwrap()
+            .insert("sp1:measure:0".to_string(), m);
+        assert_eq!(pool.preemptible_commit_charged(), charge);
+        assert!(pool.reserve_commit(key, None, None, 0).is_err());
+        assert!(pool
+            .preempt_charges_for_commit(key, None, None, 0)
+            .is_none());
+        assert!(chosen.load(Ordering::SeqCst), "the measurement was chosen");
+    }
+
+    /// A measurement is charged its RAM and, on Windows, its commit
+    /// (`memory::measure_commit_charge`), tracked as speculative work is (all of it held back from
+    /// the next admission while it lives), and gives both back when it ends. It does not start
+    /// while a claimed proof waits in the memory line for that commit.
+    #[test]
+    fn a_measurement_is_charged_its_commit_and_yields_to_a_claimed_proof() {
+        let pool = empty_pool();
+        let total = crate::memory::mem_total_bytes().unwrap();
+        let key = "risc0:measure:0";
+        let Ok((charge, commit)) = pool.reserve_measure_charge(key, "risc0", total, false) else {
+            eprintln!("skipped: no room on this host for a measurement now");
+            return;
+        };
+        let Some(figures) = crate::memory::commit_figures() else {
+            assert_eq!(commit, 0);
+            return;
+        };
+        assert_eq!(
+            commit,
+            crate::memory::measure_commit_charge("risc0", total, false)
+        );
+        assert_eq!(pool.commit_ledger.reserved_bytes(), commit);
+        assert_eq!(
+            pool.commit_ledger
+                .pending_growth(|slot| pool.current_commit_bytes_for_slot(slot)),
+            commit
+        );
+        drop(charge);
+        assert_eq!(pool.commit_ledger.reserved_bytes(), 0);
+        assert_eq!(pool.reserved_host_memory(), 0);
+        // A claimed proof waits for commit that only fits with nothing else charged.
+        let peak = figures
+            .total
+            .saturating_sub(crate::memory::DEFAULT_HOST_RESERVE_BYTES);
+        let now = Instant::now();
+        *pool.memory_waiters.lock().unwrap() = vec![MemoryWaiter {
+            job: 9,
+            order: Some(now + Duration::from_secs(600)),
+            since: now,
+            seen: now,
+            ram: 0,
+            commit: peak,
+            peak: 0,
+            commit_peak: peak,
+        }];
+        let err = pool
+            .reserve_measure_charge(key, "risc0", total, false)
+            .err()
+            .expect("held for the claimed proof's commit");
+        assert!(err
+            .downcast_ref::<zkminer_prover_protocol::types::MemoryKeptForWaiter>()
+            .is_some());
+        assert_eq!(pool.commit_ledger.reserved_bytes(), 0);
+        assert_eq!(pool.reserved_host_memory(), 0);
     }
 
     /// A measurement's charge has no collateral behind it and a claimed proof preempts it, so it must
@@ -25656,13 +29081,23 @@ mod preemption_tests {
         const GIB: u64 = 1024 * 1024 * 1024;
         let pool = empty_pool();
         assert_eq!(pool.returning_host_memory(0, 0, 0), 0);
-        // A proof's reservation of 13 GiB: it finishes, and its memory comes back.
+        // A proof's reservation of 13 GiB (tracked, as every proof's is): it finishes, and its
+        // memory comes back.
         let _proof = pool
             .memory_ledger
-            .try_reserve(13 * GIB, 0, u64::MAX, u64::MAX, 0)
+            .try_reserve_tracked(13 * GIB, 0, u64::MAX, u64::MAX, 0, "risc0:cuda:0", |_| None)
             .expect("an unbounded ledger takes it");
         let reserved = pool.reserved_host_memory();
-        assert_eq!(pool.returning_host_memory(reserved, 0, 0), 13 * GIB);
+        // Holding all it is charged, all of it comes back; holding 5 GiB of it, 5 GiB does, but
+        // where free memory is taken net of the 8 GiB still to come (Windows).
+        let given = |reserved, resident, idle, hold, net| {
+            pool.returning_host_memory_given(reserved, resident, idle, hold, net)
+        };
+        assert_eq!(given(reserved, 0, 0, 13 * GIB, false), 13 * GIB);
+        assert_eq!(given(reserved, 0, 0, 5 * GIB, false), 5 * GIB);
+        assert_eq!(given(reserved, 0, 0, 5 * GIB, true), 13 * GIB);
+        // No worker of this pool runs a proof: nothing is held, and nothing is counted.
+        assert_eq!(pool.busy_prove_host_bytes(), 0);
         // Two measurements charged 24 GiB each, holding nothing readable: nothing more comes back.
         let _measures = pool
             .memory_ledger
@@ -25677,12 +29112,10 @@ mod preemption_tests {
         }
         let reserved = pool.reserved_host_memory();
         assert_eq!(reserved, 61 * GIB);
-        assert_eq!(pool.returning_host_memory(reserved, 0, 0), 13 * GIB);
+        assert_eq!(given(reserved, 0, 0, 13 * GIB, false), 13 * GIB);
+        assert_eq!(given(reserved, 0, 0, 13 * GIB, true), 13 * GIB);
         // The slot's own worker and idle prove workers still count.
-        assert_eq!(
-            pool.returning_host_memory(reserved, 2 * GIB, 5 * GIB),
-            20 * GIB
-        );
+        assert_eq!(given(reserved, 2 * GIB, 5 * GIB, 13 * GIB, false), 20 * GIB);
     }
 
     /// A measure-pool key names a measure worker; a prove slot's does not.
@@ -25912,6 +29345,7 @@ mod preemption_tests {
             ram: peak,
             commit: 0,
             peak,
+            commit_peak: 0,
         };
         let want = 1 << 30;
         assert!(pool
@@ -25962,7 +29396,9 @@ mod preemption_tests {
             .spawn()
             .expect("spawn ping");
         let pid = child.id();
-        let start = crate::memory::pid_starttime(pid).expect("a live child has a creation time");
+        // Held as a worker is from its spawn: what ends it goes by that record.
+        let held = crate::stop::StandIn::of(&child);
+        let start = held.start.expect("a live child has a creation time");
         let pool = empty_pool();
         let register = |expected_starttime: u64| {
             let (mut m, flag) = fake_measure(8 << 30);
@@ -26028,6 +29464,8 @@ mod spill_and_cap_tests {
                         declined: None,
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),
@@ -26040,6 +29478,44 @@ mod spill_and_cap_tests {
             );
         }
         pool
+    }
+
+    /// Windows: a proof that starts on a worker not running yet (its slot's pid 0, as after a
+    /// recycle or a failed attempt) is tracked like any other: all of its charge is still to come,
+    /// held back from what the next admission sees as free, and it comes back to a queued claim as
+    /// a proof's. A measurement admitted after it sees free memory net of it, so one that fits only
+    /// in memory the proof is about to take is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_proof_on_a_worker_not_running_yet_is_tracked() {
+        const GIB: u64 = 1 << 30;
+        let pool = pool(&["sp1:cuda:0"]);
+        let charge = 8 * GIB;
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let free = crate::memory::mem_available_bytes().unwrap();
+        if free < charge + reserve + 2 * GIB {
+            eprintln!("skipped: {free} bytes of RAM free");
+            return;
+        }
+        let _proof = pool
+            .reserve_host_memory(charge, "sp1:cuda:0")
+            .expect("room for the proof");
+        assert_eq!(pool.memory_ledger.tracked_count(), 1);
+        assert_eq!(pool.memory_ledger.tracked_bytes(), charge);
+        assert_eq!(
+            pool.memory_ledger
+                .pending_growth(|slot| pool.current_host_bytes_for_slot(slot)),
+            charge
+        );
+        // Fits the free RAM, not the free RAM net of the proof's charge still to come.
+        let measurement = free - reserve - charge / 2;
+        assert!(pool
+            .reserve_host_memory(measurement, "sp1:measure:0")
+            .is_none());
+        assert_eq!(
+            pool.returning_host_memory_given(pool.reserved_host_memory(), 0, 0, 0, true),
+            charge
+        );
     }
 
     /// The 4070 with `foreign_mib` held by another program and `margin_mib` kept back for it.
@@ -26321,11 +29797,11 @@ mod spill_and_cap_tests {
     }
 
     /// Work outside the pool (a sandboxed SP1 witness execute, `cancel` set) counts on the claim
-    /// side as holding its whole charge, as the preemption planner credits it: a claimed proof would
-    /// stop it and get that memory back. A measurement on a worker counts what its worker holds
-    /// (none here: no worker to read).
+    /// side as holding nothing: free RAM is already net of what its sandbox touched, and its cap is
+    /// no memory it holds. Its charge still comes off what is reserved. A measurement on a worker
+    /// counts what its worker holds (none here: no worker to read).
     #[test]
-    fn a_sandboxed_executes_charge_counts_as_coming_back_to_a_claim() {
+    fn a_sandboxed_executes_charge_is_not_credited_as_memory_it_holds() {
         let pool = pool(&["sp1:cuda:0"]);
         let measure = |cancel: Option<Arc<dyn Fn() + Send + Sync>>| InflightMeasure {
             pid: Arc::new(AtomicU32::new(0)),
@@ -26335,21 +29811,79 @@ mod spill_and_cap_tests {
             generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
             preempt: Arc::new(AtomicBool::new(false)),
             host_bytes: 16 << 30,
+            commit_bytes: 0,
             cancel,
         };
         pool.inflight_measures.lock().unwrap().insert(
             "witness-execute:sp1:ab".to_string(),
             measure(Some(Arc::new(|| {}))),
         );
-        assert_eq!(pool.measures_charged_and_holding(), (16 << 30, 16 << 30));
+        assert_eq!(pool.measures_charged_and_holding(), (16 << 30, 0));
         pool.inflight_measures
             .lock()
             .unwrap()
             .insert("sp1:measure:0".to_string(), measure(None));
-        assert_eq!(pool.measures_charged_and_holding(), (32 << 30, 16 << 30));
-        // The claim side's figure gives the charge back with it: reserved 32 GiB, all of it the
-        // two charges, and the sandbox's 16 GiB returns.
-        assert_eq!(pool.returning_host_memory(32 << 30, 0, 0), 16 << 30);
+        assert_eq!(pool.measures_charged_and_holding(), (32 << 30, 0));
+        // Reserved 34 GiB: the two charges and a proof's 2 GiB (tracked, as every proof's is). Only
+        // the proof's comes back: the charges leave the reserved term, and nothing of theirs is
+        // added to the free one.
+        let _proof = pool
+            .memory_ledger
+            .try_reserve_tracked(2 << 30, 0, u64::MAX, u64::MAX, 0, "sp1:cuda:0", |_| None)
+            .expect("an unbounded ledger takes it");
+        for net_of_growth in [false, true] {
+            assert_eq!(
+                pool.returning_host_memory_given(34 << 30, 0, 0, 2 << 30, net_of_growth),
+                2 << 30
+            );
+        }
+    }
+
+    /// The case the credit was wrong for: 64 GiB of RAM, 20 GiB free, a sandboxed simulation charged
+    /// its 16 GiB cap (2 GiB of it touched, which free RAM is already net of), and a proof of 30 GiB.
+    /// Preempting the simulation frees 2 GiB, so the claim must not pass; crediting the cap said
+    /// 20 + 16 >= 30.
+    #[test]
+    fn a_claim_beside_a_sandboxed_execute_counts_only_the_free_ram() {
+        const GIB: u64 = 1 << 30;
+        let total = 64 * GIB;
+        let (available, charged, peak) = (20 * GIB, 16 * GIB, 30 * GIB);
+        let (_, holding) = {
+            let pool = pool(&["sp1:cuda:0"]);
+            pool.inflight_measures.lock().unwrap().insert(
+                "witness-execute:sp1:cd".to_string(),
+                InflightMeasure {
+                    pid: Arc::new(AtomicU32::new(0)),
+                    pid_starttime: Arc::new(AtomicU64::new(0)),
+                    expected_pid: 0,
+                    expected_starttime: 0,
+                    generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                    preempt: Arc::new(AtomicBool::new(false)),
+                    host_bytes: charged,
+                    commit_bytes: 0,
+                    cancel: Some(Arc::new(|| {})),
+                },
+            );
+            pool.measures_charged_and_holding()
+        };
+        assert!(!fits_with_measures_preempted(
+            peak, 0, charged, available, total, 0, charged, holding
+        ));
+        // What the old credit said.
+        assert!(fits_with_measures_preempted(
+            peak, 0, charged, available, total, 0, charged, charged
+        ));
+        // A proof that fits the free RAM alone still passes beside it.
+        assert!(fits_with_measures_preempted(
+            18 * GIB,
+            0,
+            charged,
+            available,
+            total,
+            0,
+            charged,
+            holding
+        ));
     }
 
     /// Whether `key`'s card carries a short mark of any size.
@@ -26651,6 +30185,10 @@ mod spill_and_cap_tests {
         let lower = at(oom, "self.lower_sp1_shard_cap(");
         let record = at(oom, "oom_may_be_recorded(admitted, now)");
         assert!(admitted < lower && now < lower && lower < record);
+        // A job's program is its requester's: it never records a cap for later runs.
+        assert!(oom[record..].starts_with(
+            "oom_may_be_recorded(admitted, now),\n                            false,\n"
+        ));
         let dead = at(
             oom,
             "if lowered {\n                        Self::mark_slot_dead(&mut slot, entry);",
@@ -26687,7 +30225,7 @@ mod spill_and_cap_tests {
         {
             let mut slot = pool.workers[key].slot.lock().unwrap();
             ready(&mut slot, Some(bus));
-            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), program, false));
+            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), program, false, true));
             assert_eq!(pool.take_sp1_retry_card(key), None, "not pinned");
             pool.confirm_sp1_shard_cap(key, &slot, Some(total), program);
             assert!(pool.sp1_caps_pending.lock().unwrap().is_empty());
@@ -26700,7 +30238,7 @@ mod spill_and_cap_tests {
                 ready(&mut slot, Some(bus));
             }
             let before = slot.spawn_env.clone();
-            assert!(!pool.lower_sp1_shard_cap(other, &mut slot, Some(total), program, true));
+            assert!(!pool.lower_sp1_shard_cap(other, &mut slot, Some(total), program, true, true));
             assert_eq!(slot.spawn_env, before);
         }
         // An unknown bus id: lowered and pinned for the run, never recorded.
@@ -26708,7 +30246,7 @@ mod spill_and_cap_tests {
         {
             let mut slot = pool.workers[key].slot.lock().unwrap();
             ready(&mut slot, None);
-            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
             assert!(pool.take_sp1_retry_card(key).is_some());
             pool.confirm_sp1_shard_cap(key, &slot, Some(total), heavy);
             assert!(pool.sp1_caps_pending.lock().unwrap().is_empty());
@@ -26718,7 +30256,7 @@ mod spill_and_cap_tests {
         let unkept = super::spill_and_cap_tests::pool(&[key]);
         let mut slot = unkept.workers[key].slot.lock().unwrap();
         ready(&mut slot, Some(bus));
-        assert!(unkept.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(unkept.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         unkept.confirm_sp1_shard_cap(key, &slot, Some(total), heavy);
         assert!(unkept.sp1_caps_pending.lock().unwrap().is_empty());
         assert!(!path.exists(), "nothing recorded");
@@ -26885,6 +30423,8 @@ mod learned_host_peak_tests {
                 declined: None,
                 proofs_since_spawn: 0,
                 deaths_without_proof: 0,
+                hangs_without_proof: 0,
+                set_asides_without_proof: 0,
                 last_spawn_error: None,
                 last_use: None,
             }),
@@ -26964,6 +30504,46 @@ mod learned_host_peak_tests {
             back["sp1@0000:03:00.0"].model.as_deref(),
             Some("AMD Radeon RX 9070 XT")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A figure on record past what this host can give one proof (an older build raised them
+    /// without a bound) is capped there when it is read, and the file is rewritten with the cap.
+    #[test]
+    fn a_figure_on_record_past_the_host_is_capped_when_read() {
+        let dir = std::env::temp_dir().join(format!("zkminer-peaks-cap-{}", std::process::id()));
+        let path = dir.join(crate::host_peaks::FILE_NAME);
+        let card = "sp1@0000:01:00.0";
+        let cards = HashMap::from([(
+            card.to_string(),
+            crate::host_peaks::Card {
+                card: card.to_string(),
+                model: Some("NVIDIA GeForce RTX 5090".to_string()),
+                ram: std::collections::BTreeMap::from([(20, 80 * GIB)]),
+                commit: std::collections::BTreeMap::from([(20, 120 * GIB)]),
+            },
+        )]);
+        crate::host_peaks::save(&path, &cards).unwrap();
+        let mut pool = pool(&["sp1:cuda:0"]);
+        let entry = pool.workers.get_mut("sp1:cuda:0").unwrap();
+        entry.pci_bus_id = Some("0000:01:00.0".to_string());
+        entry.slot.get_mut().unwrap().gpu_name = Some("NVIDIA GeForce RTX 5090".to_string());
+        // A 64 GB PC with no page file.
+        let ram_ceiling = crate::memory::max_admissible_budget(63 * GIB + 4 * GIB / 5);
+        let commit_ceiling = 60 * GIB;
+        pool.use_host_peaks_within(path.clone(), ram_ceiling, commit_ceiling);
+        let ram = pool.learned_peaks.lock().unwrap()[card][&20];
+        let commit = pool.learned_commit.lock().unwrap()[card][&20];
+        assert!(ram / 8 * 9 <= ram_ceiling && ram > 0, "{ram}");
+        assert!(commit / 8 * 9 <= commit_ceiling && commit > 0, "{commit}");
+        assert!(!crate::memory::ram_never_admitted(
+            pool.slot_host_need("sp1:cuda:0", Some(20)),
+            63 * GIB + 4 * GIB / 5
+        ));
+        // And the file now holds the capped figures.
+        let back = crate::host_peaks::load(&path);
+        assert_eq!(back[card].ram[&20], ram);
+        assert_eq!(back[card].commit[&20], commit);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -27143,41 +30723,90 @@ mod learned_host_peak_tests {
             .expect("the proof");
         assert!(watch < recv);
         let died = prove
-            .find("crate::memory::windows_failure_is_host_shortage(\n                    code,")
+            .find("crate::memory::windows_failure_is_host_shortage_needing(\n                    code,")
             .expect("a death is asked");
         // The death's own failure branch comes after the question.
         assert!(recv < died);
         assert!(prove[died..].contains("} else if host_oom {"));
         assert!(prove[died..].contains("Self::mark_slot_failed(&mut slot, entry);"));
         let reported = prove
-            .find("crate::memory::windows_failure_is_host_shortage(\n                        None,")
+            .find("&& low_water.foreign_shortage()")
             .expect("a reported out-of-memory is asked");
         let lowered = prove
             .find("self.lower_sp1_shard_cap(")
             .expect("the lowering");
         assert!(reported < lowered);
+        // A success carries its readings out, and teaches nothing until it has settled
+        // (`learn_from_settled_proof`).
         let learned = prove
-            .find(
-                "self.learn_host_peak(key, po2, low_water.tree_ram_peak(), low_water.tree_peak());",
-            )
-            .expect("a success is learned from");
+            .find("(cfg!(windows) && low_water.tree_complete()).then(|| ProofHostPeaks {")
+            .expect("a success carries what its worker held");
         assert!(learned < prove.find("Ok(SlotProof::Proved(ProofOutput {").unwrap());
+        assert!(!prove.contains("self.learn_host_peak("));
         // And each slot is charged its own figure.
         let want = src.split_once("    fn host_want(").unwrap().1;
         assert!(want[..want.find("\n    }\n").unwrap()].contains("self.slot_host_peak(key, po2)"));
     }
 
     /// Commit is charged per card too: its own proofs' figure once it has one, else the backend's
-    /// default at the proof's po2, within what the host can ever commit; a figure for no card in
-    /// particular is the most any card is charged.
+    /// default at the proof's po2, never cut to what the host can commit; a figure for no card in
+    /// particular is the most any card that can hold a proof here is charged.
+    /// A card whose commit figure this host can never commit is not given the job, and a backend
+    /// none of whose cards can is not claimed: the claim gate refuses it, and a proof of it is
+    /// refused before anything is reserved (nor does it join the memory line).
+    #[cfg(windows)]
+    #[test]
+    fn a_backend_no_card_can_hold_here_is_not_claimed() {
+        let pool = pool(&["risc0:cuda:0", "risc0:cuda:1"]);
+        let Some(total) = crate::memory::commit_figures().map(|c| c.total) else {
+            return;
+        };
+        let learn = |card: &str| {
+            crate::memory::note_learned_peak(
+                pool.learned_commit
+                    .lock()
+                    .unwrap()
+                    .entry(card.to_string())
+                    .or_default(),
+                None,
+                total,
+            );
+        };
+        // This host holds the default: nothing refused.
+        assert_eq!(pool.backend_never_held("risc0"), None);
+        // One card past what it can commit: the other still takes the job.
+        learn("risc0:cuda:1");
+        assert!(pool.host_never_holds("risc0:cuda:1", None).is_some());
+        assert_eq!(pool.backend_never_held("risc0"), None);
+        assert!(pool.backend_commit_peak_in("risc0", None, total) < total);
+        // Both: the backend is not claimed.
+        learn("risc0:cuda:0");
+        let short = pool.backend_never_held("risc0").expect("no card holds it");
+        assert_eq!(
+            short.kind,
+            zkminer_prover_protocol::types::HostMemoryKind::Commit
+        );
+        assert_eq!(short.total, total);
+        assert!(!pool.backend_fits_for_claim_at_po2(GIB, "risc0", 0, 0, 1, None, None));
+        // The prove path asks first, and keeps such a proof out of the memory line.
+        let src = include_str!("dispatcher.rs");
+        let prove = &src[src.find("    fn prove_on_slot(").unwrap()..];
+        let asked = prove
+            .find("if let Some(short) = self.host_never_holds(key, po2) {")
+            .unwrap();
+        let line = prove
+            .find("self.memory_held_for_waiter(key, want, po2, abort_at)")
+            .unwrap();
+        assert!(asked < line);
+        assert!(src.contains("if self.host_never_holds(key, po2).is_none() {\n                self.note_memory_waiter("));
+    }
+
     #[test]
     fn each_card_is_charged_its_own_commit() {
         let pool = pool(&["risc0:cuda:0", "risc0:cuda:1"]);
-        let total = crate::memory::commit_figures().map_or(u64::MAX, |c| c.total);
         let default = |po2: Option<u8>| {
             let base = crate::memory::unmeasured_commit_for("risc0");
             po2.map_or(base, |p| crate::memory::peak_for_po2(base, p))
-                .min(crate::memory::max_admissible_budget(total))
         };
         assert_eq!(
             pool.slot_commit_peak("risc0:cuda:0", Some(20)),
@@ -27196,25 +30825,45 @@ mod learned_host_peak_tests {
             Some(19),
             16 * GIB,
         );
-        let learned = (18 * GIB).min(crate::memory::max_admissible_budget(total));
+        let learned = 18 * GIB;
         assert_eq!(pool.slot_commit_peak("risc0:cuda:1", Some(19)), learned);
         // Card 0 has none: the backend's figure is the larger.
         assert_eq!(
-            pool.backend_commit_peak_in("risc0", Some(19), total),
+            pool.backend_commit_peak_in("risc0", Some(19), u64::MAX),
+            learned.max(default(Some(19)))
+        );
+        // On a host that can commit too little for card 0's figure but enough for card 1's, the
+        // backend's figure is card 1's: card 0 never runs a proof there. When neither fits, the
+        // larger stands (and the job is refused).
+        let between = learned + crate::memory::DEFAULT_HOST_RESERVE_BYTES + GIB;
+        assert!(default(Some(19)) + crate::memory::DEFAULT_HOST_RESERVE_BYTES > between);
+        assert_eq!(
+            pool.backend_commit_peak_in("risc0", Some(19), between),
+            learned
+        );
+        assert_eq!(
+            pool.backend_commit_peak_in("risc0", Some(19), GIB),
             learned.max(default(Some(19)))
         );
         // A proof that ran the host short raises the card's charge, never lowers it: an eighth above
         // what was learned, and no less than the published figure.
         let before = pool.slot_commit_peak("risc0:cuda:1", Some(19));
-        pool.raise_learned_after_shortage("risc0:cuda:1", Some(19));
+        pool.raise_learned_within(
+            "risc0:cuda:1",
+            Some(19),
+            zkminer_prover_protocol::types::HostMemoryKind::Commit,
+            u64::MAX,
+        );
         let after = pool.slot_commit_peak("risc0:cuda:1", Some(19));
         assert!(after >= default(Some(19)), "{after} < the published figure");
-        assert!(
-            after > before || before == crate::memory::max_admissible_budget(total),
-            "{after} did not rise from {before}"
+        assert!(after > before, "{after} did not rise from {before}");
+        pool.raise_learned_within(
+            "risc0:cuda:1",
+            Some(19),
+            zkminer_prover_protocol::types::HostMemoryKind::Commit,
+            u64::MAX,
         );
-        pool.raise_learned_after_shortage("risc0:cuda:1", Some(19));
-        assert!(pool.slot_commit_peak("risc0:cuda:1", Some(19)) >= after);
+        assert!(pool.slot_commit_peak("risc0:cuda:1", Some(19)) > after);
         // A card whose only figure is at a larger po2 is charged that figure at a smaller one; a
         // shortage there raises from it, not from nothing (which hid it behind the published one).
         crate::memory::note_learned_peak(
@@ -27227,33 +30876,100 @@ mod learned_host_peak_tests {
             40 * GIB,
         );
         let before = pool.slot_commit_peak("risc0:cuda:0", Some(20));
-        pool.raise_learned_after_shortage("risc0:cuda:0", Some(20));
+        pool.raise_learned_within(
+            "risc0:cuda:0",
+            Some(20),
+            zkminer_prover_protocol::types::HostMemoryKind::Commit,
+            u64::MAX,
+        );
         let after = pool.slot_commit_peak("risc0:cuda:0", Some(20));
         assert!(
-            after > before || before == crate::memory::max_admissible_budget(total),
+            after > before,
             "a shortage at po2 20 lowered the charge from {before} to {after}"
         );
     }
 
-    /// A worker that died while the host was out of memory raises its card's figure only when the
-    /// proof went over what it was charged: a shortage from elsewhere leaves the figure alone (it
-    /// only ever rises, so each such raise would stay for good), as the out-of-memory error path does.
+    /// A worker that died while the host was out of memory raises its card's figure unless, by the
+    /// miner's own reading, the commit went to something other than its processes while the proof
+    /// stayed within what it was charged (the death path), or the proof stayed within it (the
+    /// out-of-memory error path, reached only when the commit went elsewhere).
     #[test]
     fn a_shortage_from_outside_does_not_raise_the_cards_figure() {
         let src = include_str!("dispatcher.rs");
         let src = &src[..src
             .find("fn a_shortage_from_outside_does_not_raise_the_cards_figure")
             .unwrap()];
-        let raise = "self.raise_learned_after_shortage(key, po2);";
+        let raise = "self.raise_learned_after_shortage(\n";
         let calls: Vec<usize> = src.match_indices(raise).map(|(i, _)| i).collect();
         assert_eq!(calls.len(), 2, "one raise per shortage path");
-        for at in calls {
+        let gates = ["if seen_short && !within {", "if !within {"];
+        for (at, gate) in calls.into_iter().zip(gates) {
             let before = &src[..at];
-            let gate = before.rfind("if !outside {").expect("each raise is gated");
+            let start = before.rfind(gate).expect("each raise is gated");
             assert!(
-                !before[gate..].contains('}'),
-                "the raise at byte {at} is not inside `if !outside`"
+                !before[start..].contains('}'),
+                "the raise at byte {at} is not inside `{gate}`"
             );
+        }
+        // Each gate's `within` is the miner's reading that the shortage was not the proof's.
+        assert!(src.contains(
+            "let within = foreign && self.stayed_within_charge(key, po2, want, &low_water);"
+        ));
+        assert!(src.contains("let within = self.stayed_within_charge(key, po2, want, &low_water);"));
+    }
+
+    /// A measure worker's death is the host's only when the miner's own reading puts the shortage
+    /// outside its processes (this measurement's sections among them) and its job, sections
+    /// counted, stayed within its charge; the slot still counts it, which throttles a storm.
+    #[test]
+    fn a_measurement_that_took_commit_itself_is_never_the_hosts() {
+        let src = include_str!("dispatcher.rs");
+        let exec = &src[src.find("    pub fn execute_cycles(").unwrap()..];
+        let exec = &exec[..exec.find("\n    pub fn ").unwrap_or(exec.len())];
+        let death = exec
+            .find("&& crate::memory::measure_death_is_the_hosts(")
+            .expect("a death is judged");
+        let before = &exec[..death];
+        assert!(before[before.rfind("if limit_hit.is_none()").unwrap()..]
+            .contains("&& low_water.foreign_shortage()"));
+        let after = &exec[death..];
+        let verdict = &after[..after.find("return Err(").unwrap()];
+        assert!(verdict.contains("Self::mark_slot_failed(&mut slot, entry);"));
+        assert!(!verdict.contains("mark_slot_dead"));
+    }
+
+    /// One shortage on an unlearned SP1 card of an ordinary 64 GB PC raises only the figure that
+    /// ran short, and never to where the PC could no longer admit SP1 at all: it stays claimable.
+    #[test]
+    fn one_shortage_does_not_switch_a_backend_off() {
+        use zkminer_prover_protocol::types::HostMemoryKind;
+        let pool = pool(&["sp1:cuda:0"]);
+        let key = "sp1:cuda:0";
+        // A "64 GB" PC: 63.8 GiB of RAM; with no page file it commits about as much.
+        let ram = 63 * GIB + 4 * GIB / 5;
+        let commit_total = ram;
+        let ram_ceiling = crate::memory::max_admissible_budget(ram);
+        let commit_ceiling = commit_total - crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let ram_before = pool.slot_host_need(key, None);
+        // A commit shortage: the commit figure rises, within what the PC can commit; RAM untouched.
+        pool.raise_learned_within(key, None, HostMemoryKind::Commit, commit_ceiling);
+        assert_eq!(pool.slot_host_need(key, None), ram_before);
+        assert!(pool
+            .learned_peaks
+            .lock()
+            .unwrap()
+            .get(&pool.learn_key(key))
+            .is_none());
+        assert!(!crate::memory::commit_never_admitted(
+            pool.slot_commit_peak(key, None),
+            commit_total
+        ));
+        // RAM shortages, as many as it takes: the RAM figure rises, never past what the PC admits.
+        for _ in 0..5 {
+            pool.raise_learned_within(key, None, HostMemoryKind::Ram, ram_ceiling);
+            let need = pool.slot_host_need(key, None);
+            assert!(need <= ram_ceiling, "{need} > {ram_ceiling}");
+            assert!(!crate::memory::ram_never_admitted(need, ram));
         }
     }
 
@@ -27673,12 +31389,67 @@ mod learned_host_peak_tests {
         );
     }
 
+    /// The miner's own stop ends the workers on purpose (`intentional_kill`, before each end), so a
+    /// proof it cut short reads no host shortage into the death and teaches its card nothing.
+    #[test]
+    fn a_stop_ends_its_workers_on_purpose() {
+        let src = include_str!("dispatcher.rs");
+        let stop = src
+            .split_once("    pub fn shutdown_all(&self) {")
+            .expect("shutdown_all")
+            .1;
+        let stop = &stop[..stop.find("\n    }\n").expect("its end")];
+        let mark = "entry.intentional_kill.store(true, Ordering::Release);";
+        assert_eq!(stop.matches(mark).count(), 2, "phases 2 and 3");
+        let last = stop.rfind(mark).unwrap();
+        assert!(
+            last < stop
+                .find("crate::stop::end(\"\", pid, expected_start);")
+                .unwrap()
+        );
+    }
+
     /// A slot with no live worker has nothing to learn from (and off Windows nothing is learned).
     #[test]
     fn nothing_is_learned_without_a_live_worker() {
         let pool = pool(&["risc0:cuda:0"]);
         pool.learn_host_peak("risc0:cuda:0", Some(20), None, None);
         assert!(pool.learned_peaks.lock().unwrap().is_empty());
+    }
+
+    /// Windows: a settled proof teaches its card what it held less what its own guest held (its
+    /// measurement), so a job whose guest held tens of GiB charges the card's next jobs no more than
+    /// an ordinary one; without that measurement it raises the card's figures by an eighth at most.
+    #[test]
+    fn a_settled_proof_teaches_its_card_without_its_guests_own_memory() {
+        if !cfg!(windows) {
+            return;
+        }
+        const GIB: u64 = 1 << 30;
+        let key = "sp1:cuda:0";
+        let peaks = |ram: u64, commit: u64| ProofHostPeaks {
+            key: key.to_string(),
+            po2: None,
+            ram: Some(ram),
+            commit: Some(commit),
+        };
+        let figure = |pool: &WorkerPool| {
+            let card = pool.learn_key(key);
+            let ram = pool.learned_peaks.lock().unwrap()[&card][&crate::memory::BASELINE_PO2];
+            let commit = pool.learned_commit.lock().unwrap()[&card][&crate::memory::BASELINE_PO2];
+            (ram, commit)
+        };
+        let pool = pool(&[key]);
+        pool.learn_from_settled_proof(&peaks(37 * GIB, 64 * GIB), 0);
+        let ordinary = figure(&pool);
+        // A guest that held 30 GiB in its proof, as its measurement said.
+        pool.learn_from_settled_proof(&peaks(67 * GIB, 94 * GIB), 30 * GIB);
+        assert_eq!(figure(&pool), ordinary);
+        // The same with no measurement to go by: an eighth over what the card had, not 67/94.
+        pool.learn_from_settled_proof(&peaks(67 * GIB, 94 * GIB), 0);
+        let (ram, commit) = figure(&pool);
+        assert_eq!(ram, ordinary.0 / 8 * 9);
+        assert_eq!(commit, ordinary.1 / 8 * 9);
     }
 
     /// Windows: what a slot's worker holds is its process tree's commit, read under the worker's
@@ -27764,6 +31535,8 @@ mod recycle_tests {
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),
@@ -27798,16 +31571,16 @@ mod recycle_tests {
         assert_eq!(pool.test_pid("risc0:cuda:1"), Some(4_000_000_002));
         // Busy: the dispatch clears it when it sees the death, and reports it once, for that pid.
         assert_eq!(pool.test_pid("risc0:cuda:0"), Some(4_000_000_001));
-        assert!(!pool.take_recycled("risc0:cuda:0", 4_000_000_009));
-        assert!(!pool.take_recycled("risc0:cuda:1", 4_000_000_002));
-        assert!(pool.take_recycled("risc0:cuda:0", 4_000_000_001));
-        assert!(!pool.take_recycled("risc0:cuda:0", 4_000_000_001));
+        assert!(!pool.take_recycled("risc0:cuda:0", (4_000_000_009, 1)));
+        assert!(!pool.take_recycled("risc0:cuda:1", (4_000_000_002, 1)));
+        assert!(pool.take_recycled("risc0:cuda:0", (4_000_000_001, 1)));
+        assert!(!pool.take_recycled("risc0:cuda:0", (4_000_000_001, 1)));
         drop(busy);
         // Idle: cleared now, and nothing is left to report.
         let stopped = pool.stop_slots(&["risc0:cuda:1".to_string()]);
         assert_eq!(stopped.len(), 1);
         assert_eq!(pool.test_pid("risc0:cuda:1"), Some(0));
-        assert!(!pool.take_recycled("risc0:cuda:1", 4_000_000_002));
+        assert!(!pool.take_recycled("risc0:cuda:1", (4_000_000_002, 1)));
         // A slot with no worker is not stopped.
         assert!(pool.stop_slots(&["risc0:cuda:1".to_string()]).is_empty());
     }
@@ -27829,8 +31602,30 @@ mod recycle_tests {
             .find("let proof_pid = entry.pid.load(Ordering::SeqCst);")
             .unwrap();
         assert!(pid < prove.find("handle.recv_proof(").unwrap());
-        assert!(prove.contains("if self.take_recycled(key, proof_pid) {"));
+        assert!(prove.contains(
+            "let proof_worker = (proof_pid, entry.pid_starttime.load(Ordering::Acquire));"
+        ));
+        assert!(prove.contains("if self.take_recycled(key, proof_worker) {"));
         assert!(prove.contains("return Err(anyhow::Error::new(WorkerRecycled {"));
+    }
+
+    /// A worker stopped by the outage recycle is known by its pid AND its start time: a later worker
+    /// of the slot that got the same pid back (Windows reuses pids within a few hundred starts) and
+    /// really dies is not reported as recycled (a free retry and a false note).
+    #[test]
+    fn a_recycled_worker_is_known_by_its_start_time_not_its_pid_alone() {
+        let pool = pool_with(&[("risc0:cuda:0", 4_000_000_001)]);
+        pool.workers["risc0:cuda:0"]
+            .pid_starttime
+            .store(111, Ordering::Release);
+        let busy = pool.workers["risc0:cuda:0"].slot.lock().unwrap();
+        assert_eq!(pool.stop_slots(&["risc0:cuda:0".to_string()]).len(), 1);
+        drop(busy);
+        assert!(
+            !pool.take_recycled("risc0:cuda:0", (4_000_000_001, 222)),
+            "the same pid, another process"
+        );
+        assert!(pool.take_recycled("risc0:cuda:0", (4_000_000_001, 111)));
     }
 
     /// With no worker holding sockets, only idle workers are stopped: a busy slot keeps its proof.
@@ -28054,6 +31849,8 @@ mod sp1_metal_coexist_tests {
                         spawn_env: HashMap::new(),
                         consecutive_failures: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_failure: None,
                         declined: None,
                         last_spawn_error: None,
@@ -28939,5 +32736,65 @@ mod sp1_proof_charge_tests {
                 }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_bound_tests {
+    use super::*;
+
+    /// An estimate made from a figure no benchmark measures (a wrap of 8.5e18 s in a saved file)
+    /// was added to the clock as it was, and the addition panicked in every proof's dispatch. It
+    /// is held where it enters, and then fits no deadline.
+    #[test]
+    fn an_estimate_the_clock_cannot_carry_is_held_and_fits_no_deadline() {
+        let estimates = HashMap::from([
+            ("risc0:cuda:0".to_string(), Duration::MAX),
+            ("risc0:cuda:1".to_string(), Duration::from_secs(60)),
+        ]);
+        with_slot_estimates(estimates, || {
+            assert_eq!(slot_estimate("risc0:cuda:0"), Some(MAX_SLOT_ESTIMATE));
+            assert_eq!(slot_estimate("risc0:cuda:1"), Some(Duration::from_secs(60)));
+            let in_an_hour = Instant::now() + Duration::from_secs(3600);
+            assert!(!finishes_in_time("risc0:cuda:0", Some(in_an_hour)));
+            assert!(finishes_in_time("risc0:cuda:1", Some(in_an_hour)));
+        });
+        let now = Instant::now();
+        let in_an_hour = Some(now + Duration::from_secs(3600));
+        assert!(!affords_first(Some(Duration::MAX), in_an_hour, now));
+        assert!(affords_first(
+            Some(Duration::from_secs(60)),
+            in_an_hour,
+            now
+        ));
+    }
+
+    /// A worker's stage counts are its own word: whatever they extrapolate to, the card's
+    /// expected free time stays a time the clock can carry.
+    #[test]
+    fn stage_counts_never_put_a_proofs_end_past_the_clock() {
+        use zkminer_prover_protocol::types::{ProveStage, StageReport};
+        let report = |stage, done, total| StageReport {
+            stage,
+            done,
+            total,
+            total_final: true,
+        };
+        let t0 = Instant::now();
+        let mut track = EtaTrack::default();
+        let first = report(ProveStage::Prove, 0, u32::MAX);
+        assert_eq!(
+            eta_from_progress(&mut track, first, t0, |_| Duration::MAX),
+            None
+        );
+        let later = t0 + Duration::from_secs(3600);
+        let second = report(ProveStage::Prove, 1, u32::MAX);
+        let eta =
+            eta_from_progress(&mut track, second, later, |_| Duration::MAX).expect("an estimate");
+        assert_eq!(eta, later + MAX_SLOT_ESTIMATE * 2);
+        let finish = report(ProveStage::Finish, 0, 0);
+        let eta =
+            eta_from_progress(&mut track, finish, later, |_| Duration::MAX).expect("an estimate");
+        assert_eq!(eta, later + MAX_SLOT_ESTIMATE);
     }
 }

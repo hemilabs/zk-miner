@@ -266,6 +266,12 @@ pub struct RawFacts {
     /// that is not believed: why ([`crate::nat64::unheld`]; every IPv6 destination is refused on
     /// any host meanwhile: review round 5, cross-1).
     pub nat64_unheld: Option<String>,
+    /// Windows: the host's IPv4 goes out through a CLAT and no NAT64 prefix is known (none
+    /// configured, none learned from its DNS servers), while the CLAT takes the network's prefix
+    /// from router advertisements, which are not read there: every IPv6 destination is refused
+    /// until `[egress] nat64_prefixes` names it
+    /// ([`crate::nat64::refuses_ipv6_behind_unknown_clat`]).
+    pub clat_prefix_unknown: bool,
     /// [IPv4, IPv6]: a default gateway of the family whose link-layer address was known has no
     /// neighbour entry now, and did not resolve when asked (Linux, review round 6, bypass-2 =
     /// cross-5: the first reads after a move over a link that went down, to a network numbered
@@ -304,6 +310,8 @@ pub struct HostFacts {
     nat64_unsettled: bool,
     /// [`RawFacts::nat64_unheld`].
     nat64_unheld: Option<String>,
+    /// [`RawFacts::clat_prefix_unknown`].
+    clat_prefix_unknown: bool,
     /// The uplink signature NAT64 discovery runs on for facts read from this host, whose unheld
     /// marks are read live ([`Self::nat64_unheld`]).
     nat64_uplink: Option<u64>,
@@ -568,12 +576,16 @@ fn warn_tunnelled_ipv4_without_nat64(v4_links: &[crate::routes::Link], clat: boo
         && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
         let names: Vec<&str> = v4_links.iter().map(|l| l.name.as_str()).collect();
+        let learned = if crate::nat64::READS_PREF64 {
+            "none learned from DNS64 or router advertisements"
+        } else {
+            "none learned from DNS64; router advertisements are not read on this platform"
+        };
         tracing::warn!(
             "network guard: this host's IPv4 default route goes through {} (a tunnel or a CLAT, \
-             464XLAT) and no NAT64 prefix is known (none configured, none learned from DNS64 or \
-             router advertisements). If that interface is a CLAT, name the network's NAT64 \
-             prefix in [egress] nat64_prefixes: an address under it can carry a private IPv4 \
-             address",
+             464XLAT) and no NAT64 prefix is known (none configured, {learned}). If that \
+             interface is a CLAT, name the network's NAT64 prefix in [egress] nat64_prefixes: an \
+             address under it can carry a private IPv4 address",
             names.join(", ")
         );
     }
@@ -583,8 +595,9 @@ fn warn_tunnelled_ipv4_without_nat64(v4_links: &[crate::routes::Link], clat: boo
 /// networks behind the same router address apart): macOS adds the configuration daemon's
 /// network signatures ([`macos_uplink_signature`]), Linux the addressing of the uplink's
 /// interfaces ([`uplink_addressing`]) and the default gateways' link-layer addresses
-/// ([`MacHistory::signature`]); elsewhere the routes alone. Public-address discovery and NAT64
-/// discovery both run per signature.
+/// ([`MacHistory::signature`]), Windows the uplink's interface changes and the gateways'
+/// link-layer addresses ([`windows_signature`]); elsewhere the routes alone. Public-address
+/// discovery and NAT64 discovery both run per signature.
 #[cfg(target_os = "macos")]
 fn host_uplink_signature(
     table: &RouteTable,
@@ -602,8 +615,9 @@ fn host_uplink_signature(
 /// The uplink as each family sees it (review round 6, cross-4): its signature per family
 /// (`[IPv4, IPv6]`: public-address discovery runs per family, NAT64 discovery on the IPv6 one),
 /// and per family whether a default gateway whose link-layer address was known shows none now
-/// (Linux, review round 6, bypass-2 = cross-5: the neighbour table emptied by a link that went
-/// down; that family's connections are refused until it resolves again, which the read asks for).
+/// (Linux and Windows; review round 6, bypass-2 = cross-5: the neighbour table emptied by a link
+/// that went down; that family's connections are refused until it resolves again, which the read
+/// asks for).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct UplinkId {
     pub families: [u64; 2],
@@ -684,12 +698,13 @@ pub(crate) static LAST_NEIGHBOURS_READ: std::sync::Mutex<Option<Vec<GatewayIdent
 type GatewayIdentity = (IpAddr, u32, Option<Vec<u8>>);
 
 /// How long a facts read waits for a gateway whose entry went missing to resolve again.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub(crate) const RESOLVE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Linux: one empty UDP datagram to gateway `gw` (port 9, discard) out of interface `ifindex`, so
-/// that the kernel resolves its link-layer address (ARP, NDP); nothing waits for an answer.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Linux and Windows: one empty UDP datagram to gateway `gw` (port 9, discard) out of interface
+/// `ifindex`, so that the kernel resolves its link-layer address (ARP, NDP); nothing waits for an
+/// answer.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn ask_for_neighbour(gw: IpAddr, ifindex: u32) {
     let (bind, to): (std::net::SocketAddr, std::net::SocketAddr) = match gw {
         IpAddr::V4(a) => ((std::net::Ipv4Addr::UNSPECIFIED, 0).into(), (a, 9).into()),
@@ -770,8 +785,107 @@ fn linux_signature(
     history.signature(h.finish(), &gateways, readable, now)
 }
 
+/// See the macOS one. With the routes alone (Windows' signature before), two networks behind
+/// routers of the same address (two home networks behind 192.168.1.1) were one uplink, and on a
+/// move between them the old network's confirmed public address counted on the new one for up to
+/// [`crate::public::DISCOVERY_TTL`]. As on Linux, a default gateway whose link-layer address was
+/// known and that has no neighbour entry now is asked for one and the table read again, for up to
+/// [`RESOLVE_WAIT`]; one still without is unresolved (its family refused meanwhile).
+#[cfg(windows)]
+fn host_uplink_signature(
+    table: &RouteTable,
+    internet: &[u32],
+    _addresses: &[IpAddr],
+    nexthops: &[crate::routes::Nexthop],
+) -> io::Result<UplinkId> {
+    static HISTORY: std::sync::Mutex<MacHistory> = std::sync::Mutex::new(MacHistory::new());
+    let changes = crate::routes::interface_changes();
+    let mut history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let read = |h: &mut MacHistory| {
+        windows_signature(
+            h,
+            table,
+            internet,
+            nexthops,
+            crate::routes::read_neighbours(),
+            &changes,
+            Instant::now(),
+        )
+    };
+    let mut id = read(&mut history);
+    if id.unresolved.contains(&true) {
+        let t = Instant::now();
+        for (gw, ifindex) in default_gateways(table, nexthops) {
+            ask_for_neighbour(gw, ifindex);
+        }
+        while id.unresolved.contains(&true) && t.elapsed() < RESOLVE_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            id = read(&mut history);
+        }
+    }
+    Ok(id)
+}
+
+/// Windows: [`host_uplink_signature`] with the neighbour table read as `neighbours`
+/// (`GetIpNetTable2`; an error counts as no entry, warned about once), at `now`: the routes
+/// ([`uplink_signature`]) and how many times each of the uplink's interfaces connected or
+/// disconnected since the guard began to listen (`changes`,
+/// [`crate::routes::interface_changes`]: a move goes with a link that went down, which the
+/// signature then sees even when the new network looks like the old, or no gateway's link-layer
+/// address is known) are the base; the default gateways' link-layer addresses tell networks of
+/// the same base apart ([`MacHistory::signature`], as on Linux).
+#[cfg(any(test, windows))]
+fn windows_signature(
+    history: &mut MacHistory,
+    table: &RouteTable,
+    internet: &[u32],
+    nexthops: &[crate::routes::Nexthop],
+    neighbours: io::Result<Vec<crate::routes::Neighbour>>,
+    changes: &[(u32, u32)],
+    now: Instant,
+) -> UplinkId {
+    use std::hash::{Hash, Hasher};
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let readable = neighbours.is_ok();
+    let neighbours = neighbours.unwrap_or_else(|e| {
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "network guard: the neighbour table (GetIpNetTable2) could not be read ({e}); the \
+                 default gateways' link-layer addresses are taken as unknown"
+            );
+        }
+        Vec::new()
+    });
+    let gateways = gateway_identities(table, nexthops, &neighbours);
+    let mut uplinks: Vec<u32> = gateways.iter().map(|g| g.1).collect();
+    uplinks.extend(internet);
+    uplinks.extend(
+        table
+            .routes()
+            .iter()
+            .filter(|r| r.is_default_like() && r.ifindex != 0)
+            .map(|r| r.ifindex),
+    );
+    let mut changed: Vec<(u32, u32)> = changes
+        .iter()
+        .copied()
+        .filter(|(i, _)| uplinks.contains(i))
+        .collect();
+    changed.sort();
+    changed.dedup();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    uplink_signature(table, internet).hash(&mut h);
+    changed.hash(&mut h);
+    history.signature(h.finish(), &gateways, readable, now)
+}
+
 /// See the macOS one.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
 fn host_uplink_signature(
     table: &RouteTable,
     internet: &[u32],
@@ -879,12 +993,12 @@ fn macos_uplink_signature(base: u64, networks: &[String]) -> u64 {
     h.finish()
 }
 
-/// Linux: the link-layer address of each default gateway, from the neighbour table: for every
-/// default gateway ([`default_gateways`], a nexthop object's included), `(gateway, interface,
-/// its link-layer address)`, the address `None` when the table holds no usable entry for that
-/// gateway on that interface (incomplete, failed, garbage-collected, never resolved yet).
-/// Sorted.
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+/// Linux and Windows: the link-layer address of each default gateway, from the neighbour table:
+/// for every default gateway ([`default_gateways`], a nexthop object's included), `(gateway,
+/// interface, its link-layer address)`, the address `None` when the table holds no usable entry
+/// for that gateway on that interface (incomplete, failed, garbage-collected, never resolved
+/// yet). Sorted.
+#[cfg(any(test, target_os = "linux", target_os = "android", windows))]
 pub(crate) fn gateway_identities(
     routes: &RouteTable,
     nexthops: &[crate::routes::Nexthop],
@@ -902,27 +1016,28 @@ pub(crate) fn gateway_identities(
         .collect()
 }
 
-/// Linux: how many reads in a row, and how long, a default gateway must show another
+/// Linux and Windows: how many reads in a row, and how long, a default gateway must show another
 /// link-layer address than the one known before it counts as another network
 /// ([`MacHistory::signature`]).
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(test, target_os = "linux", target_os = "android", windows))]
 pub(crate) const MAC_CHANGE_READS: u32 = 3;
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(test, target_os = "linux", target_os = "android", windows))]
 pub(crate) const MAC_CHANGE_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Linux: the default gateways' link-layer addresses as the facts reads have seen them, per
-/// base (the routes and the uplink's addressing; the last few), for [`MacHistory::signature`].
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+/// Linux and Windows: the default gateways' link-layer addresses as the facts reads have seen
+/// them, per base (the routes and the uplink's addressing or interface changes; the last few),
+/// for [`MacHistory::signature`].
+#[cfg(any(test, target_os = "linux", target_os = "android", windows))]
 #[derive(Debug, Default)]
 pub(crate) struct MacHistory {
     bases: Vec<MacsOf>,
 }
 
 /// One gateway's link-layer address (a gateway: its address and interface).
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(test, target_os = "linux", target_os = "android", windows))]
 type GatewayMac = ((IpAddr, u32), Vec<u8>);
 
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(test, target_os = "linux", target_os = "android", windows))]
 #[derive(Debug)]
 struct MacsOf {
     base: u64,
@@ -937,14 +1052,15 @@ struct MacsOf {
     candidate: Vec<((IpAddr, u32), Vec<u8>, Instant, u32)>,
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(test, target_os = "linux", target_os = "android", windows))]
 impl MacHistory {
     pub(crate) const fn new() -> Self {
         MacHistory { bases: Vec::new() }
     }
 
-    /// Linux: the uplink signature for `base` (the routes and the uplink's addressing) and the
-    /// default gateways' link-layer addresses ([`gateway_identities`]). Two networks whose
+    /// Linux and Windows: the uplink signature for `base` (the routes and, on Linux, the uplink's
+    /// addressing; on Windows its interface changes) and the default gateways' link-layer
+    /// addresses ([`gateway_identities`]). Two networks whose
     /// routers have the same address on the same interface and whose hosts are numbered alike
     /// (two home networks behind 192.168.1.1) have the same base; their routers' link-layer
     /// addresses differ (review round 2, bypass-2; Linux reads them unprivileged, unlike macOS).
@@ -1059,7 +1175,7 @@ impl MacHistory {
             tracing::warn!(
                 "network guard: no default gateway's link-layer address is in the neighbour table; \
                  two networks behind the same gateway address are told apart by their routes and \
-                 addressing alone until one is"
+                 addressing (on Windows, interface changes) alone until one is"
             );
         }
         let families = [false, true].map(|v6| {
@@ -1144,6 +1260,7 @@ impl HostFacts {
             unreadable: None,
             nat64_unsettled: false,
             nat64_unheld: None,
+            clat_prefix_unknown: false,
             nat64_uplink: None,
             nexthops: Vec::new(),
         }
@@ -1234,6 +1351,7 @@ impl HostFacts {
             unreadable: None,
             nat64_unsettled: raw.nat64_unsettled,
             nat64_unheld: raw.nat64_unheld,
+            clat_prefix_unknown: raw.clat_prefix_unknown,
             nat64_uplink: None,
             nexthops: raw.nexthops,
         }
@@ -1264,6 +1382,12 @@ impl HostFacts {
     /// route ([`RawFacts::nat64_unsettled`]).
     pub(crate) fn nat64_unsettled(&self) -> bool {
         self.nat64_unsettled
+    }
+
+    /// Whether the host goes out through a CLAT whose NAT64 prefix is not known and cannot be
+    /// learned here ([`RawFacts::clat_prefix_unknown`]: Windows).
+    pub(crate) fn clat_prefix_unknown(&self) -> bool {
+        self.clat_prefix_unknown
     }
 
     /// Why a NAT64 prefix named on the uplink could not be held ([`RawFacts::nat64_unheld`]),
@@ -1540,6 +1664,17 @@ impl HostFacts {
         warn_tunnelled_ipv4_without_nat64(&v4_links, clat);
         let (nat64_unsettled, nat64_unheld) =
             nat64_unsettled_on(&table, &nexthops, signature, clat);
+        // Windows: behind a CLAT, whose prefix comes from router advertisements the guard does
+        // not read there, IPv6 is refused while no prefix is known.
+        let clat_prefix_unknown = crate::nat64::refuses_ipv6_behind_unknown_clat(
+            crate::nat64::Uplink {
+                signature,
+                routed: [table.routes_family(false), table.routes_family(true)],
+                clat,
+            },
+            !crate::nat64::in_force().is_empty(),
+            crate::nat64::READS_PREF64,
+        );
         let public = if opts.discover_public_addresses {
             // Addresses confirmed under another uplink (a new default gateway, a VPN that came
             // up) are not this one's: discovery runs again, and meanwhile they are not known.
@@ -1564,6 +1699,7 @@ impl HostFacts {
                 pppoe_sessions: crate::routes::pppoe_sessions(),
                 nat64_unsettled,
                 nat64_unheld,
+                clat_prefix_unknown,
                 gateway_unresolved: uplink.unresolved,
             },
             opts,
@@ -1632,7 +1768,10 @@ impl HostFacts {
 }
 
 /// Files whose `nameserver` lines name DNS servers this host uses: the resolver's own, and the
-/// upstream servers behind a local stub (systemd-resolved's, NetworkManager's).
+/// upstream servers behind a local stub (systemd-resolved's, NetworkManager's). Not on Windows,
+/// which has none: each would be a file at the current drive's root that any local account may
+/// create, so no Windows code can come to read one.
+#[cfg(not(windows))]
 pub const RESOLV_CONF_PATHS: &[&str] = &[
     "/etc/resolv.conf",
     "/run/systemd/resolve/resolv.conf",
@@ -3474,6 +3613,70 @@ mod tests {
         assert_ne!(
             h2.signature(7, &[], true, t0),
             h2.signature(8, &[], true, t0)
+        );
+    }
+
+    /// Windows: two networks whose routers share an address (two home networks behind
+    /// 192.168.1.1, on one Wi-Fi adapter: the same routes, the same interface) have one routes
+    /// signature, which was all Windows read: on a move the old network's confirmed public address
+    /// counted on the new one. Their routers' link-layer addresses (`GetIpNetTable2`) tell them
+    /// apart now, per family; and an uplink interface that connected or disconnected in between
+    /// (`interface_changes`) is another uplink even when no address is known, another
+    /// interface's change is not. A known gateway with no entry is unresolved. Pure.
+    #[test]
+    fn two_networks_behind_the_same_router_address_are_two_uplinks_on_windows() {
+        use crate::routes::Neighbour;
+        use std::time::Duration;
+        let gw = ip("192.168.1.1");
+        let gw6 = ip("fe80::1");
+        let table = RouteTable::new(vec![
+            Route::via(p("0.0.0.0/0"), gw, 12),
+            Route::via(p("::/0"), gw6, 12),
+            Route::on_link(p("192.168.1.0/24"), 12),
+        ]);
+        let n = |addr: IpAddr, ll: Option<&[u8]>| Neighbour {
+            ifindex: 12,
+            addr,
+            lladdr: ll.map(<[u8]>::to_vec),
+        };
+        let home = [0xa4, 0x2b, 0xb0, 0, 0, 1];
+        let cafe = [0x3c, 0x84, 0x6a, 0, 0, 2];
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let sig = |h: &mut MacHistory, ns: Vec<Neighbour>, changes: &[(u32, u32)], t: u64| {
+            windows_signature(h, &table, &[12], &[], Ok(ns), changes, at(t))
+        };
+        let at_home = || vec![n(gw, Some(&home)), n(gw6, Some(&home))];
+        let at_cafe = || vec![n(gw, Some(&cafe)), n(gw6, Some(&home))];
+        let mut h = MacHistory::new();
+        let home_sig = sig(&mut h, at_home(), &[], 0);
+        assert_eq!(home_sig.unresolved, [false, false]);
+        assert_eq!(sig(&mut h, at_home(), &[], 100), home_sig, "stable");
+        // The routes alone cannot tell the café from home; its router's address does, for IPv4
+        // (whose gateway it is) and not for IPv6 (whose gateway did not change).
+        let cafe_sig = sig(&mut h, at_cafe(), &[], 200);
+        assert_ne!(cafe_sig.families[0], home_sig.families[0]);
+        assert_eq!(cafe_sig.families[1], home_sig.families[1]);
+        // A link that went down and up on the uplink: another uplink, MAC or none.
+        let mut h = MacHistory::new();
+        let before = sig(&mut h, Vec::new(), &[], 0);
+        let flapped = sig(&mut h, Vec::new(), &[(12, 2)], 100);
+        assert_ne!(flapped.families, before.families);
+        assert_eq!(
+            sig(&mut h, Vec::new(), &[(12, 2), (40, 7)], 200).families,
+            flapped.families,
+            "another interface's change is not the uplink's"
+        );
+        // A known gateway with no entry in a table that was read: unresolved, that family only.
+        let mut h = MacHistory::new();
+        sig(&mut h, at_home(), &[], 0);
+        let missing = sig(&mut h, vec![n(gw6, Some(&home))], &[], 100);
+        assert_eq!(missing.unresolved, [true, false]);
+        // A table that cannot be read changes nothing.
+        let denied = Err(io::Error::from_raw_os_error(5));
+        assert_eq!(
+            windows_signature(&mut h, &table, &[12], &[], denied, &[], at(200)).unresolved,
+            [false, false]
         );
     }
 

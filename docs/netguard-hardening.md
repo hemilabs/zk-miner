@@ -58,9 +58,12 @@ they can be, so their tests run on every platform.
    signature starts a round at once, an IPv6-only host that found nothing asks again every 15 s,
    one round runs at a time. Until the round for a new signature has finished, a host with IPv6
    and no IPv4 route refuses every IPv6 destination (`Denied::Nat64Unsettled`, now on every
-   platform). The servers in use are asked first (macOS: configd's global resolvers; elsewhere
-   the `resolv.conf` files' `nameserver` lines in file order, `/etc/resolv.conf` first), servers
-   of an unrouted family are skipped, and the list is cut to 8 only after ordering. Linux also
+   platform). The servers in use are asked first (macOS: configd's global resolvers; Windows:
+   none, as it has no such list, and `/etc/resolv.conf` there would be a file at the current
+   drive's root that any local account may create; elsewhere the `resolv.conf` files'
+   `nameserver` lines in file order, `/etc/resolv.conf` first), but only those the host's own
+   list holds (a server only that list names is not asked), servers of an unrouted family are
+   skipped, and the list is cut to 8 only after ordering. Linux also
    reads PREF64 (RFC 8781), below. Before, Linux learned at startup and every 300 s from the
    first 8 of the sorted list, IPv4 first. Since review round 4 the registry is per uplink and
    per source, configured prefixes always in force (below).
@@ -169,11 +172,11 @@ type-checked (`cargo check` and `clippy --all-targets`) with stub C compilers.
 |---|---|---|---|---|
 | 1 facts unreadable refuse | new: `FactsCell` single flight and grace, `FactsUnreadable`, `unreadable_reason` | same (shared code) | unchanged (the code it came from) | run on Linux (aarch64, x86_64) and macOS: `a_failing_refresh_refuses_after_its_grace_and_recovers` (staged failure through the test seam); Windows type-checked |
 | 2 single flight, bounded wait, off the runtime | new: as macOS; admit loops in `spawn_blocking` | same | `spawn_blocking` is new | run: `stale_facts_are_re_read_once_for_every_caller`, `a_slow_refresh_holds_only_the_caller_that_runs_it`, `the_admit_loop_runs_off_the_runtime`, `the_server_check_runs_off_the_runtime` |
-| 3 gateway link-layer address in the signature | new (`RTM_GETNEIGH`) | n/a (routes alone, as before) | unchanged (configd) | pure: `two_networks_behind_the_same_router_address_are_two_uplinks_on_linux` (every platform); Linux live: `neighbour_messages_parse`, `this_hosts_neighbour_table_is_read` (unprivileged dump, the gateway's address read); after `ip neigh flush` one DNS query brought the IPv4 gateway's entry back, the IPv6 one stayed missing (`vm-neigh-flush.log`) |
+| 3 gateway link-layer address in the signature | new (`RTM_GETNEIGH`) | n/a then (routes alone); since: `GetIpNetTable2` gateway addresses through the same `MacHistory`, and the uplink interface's connect/disconnect count from `NotifyIpInterfaceChange` (`windows_signature`; pure test `two_networks_behind_the_same_router_address_are_two_uplinks_on_windows`) | unchanged (configd) | pure: `two_networks_behind_the_same_router_address_are_two_uplinks_on_linux` (every platform); Linux live: `neighbour_messages_parse`, `this_hosts_neighbour_table_is_read` (unprivileged dump, the gateway's address read); after `ip neigh flush` one DNS query brought the IPv4 gateway's entry back, the IPv6 one stayed missing (`vm-neigh-flush.log`) |
 | 4 only an acknowledged FIN (removed by the S3 review) | new: shared `confirm_once`, `TcpState`, `TCP_INFO` parsed from bytes, `TCP_CLOSE` read with `SO_ERROR` | n/a (no check connection) | same decisions, now shared | pure on every platform: `the_check_reads_only_an_acknowledged_fin_as_an_answer`, `linux_tcp_info_is_read_within_what_the_kernel_wrote`; Linux live: `linux_tcp_info_is_the_kernels` (glibc's offsets on x86_64), `linux_a_reset_and_a_completed_close_read_apart`, `a_peer_that_closes_first_is_never_far` (loopback, and NIST's daytime server: "closed"), `the_check_connection_finds_a_local_listener_near`, `a_near_listener_that_drops_syns_for_a_while_is_near` |
 | 5 unmap in the primitives | new | new (probe) | unchanged | run: `a_mapped_address_is_probed_as_its_ipv4_address` (Linux and macOS: `[::ffff:1.1.1.1]:443` at hop limit 2 is unreachable, never connected) |
 | 6 checked again once made | new | new | **new** | run on Linux and macOS: `a_route_that_changes_between_the_check_and_the_connection_drops_it` (fetch refused, server got no request), `a_connection_that_left_by_another_path_is_refused` (real socket addresses), `the_vetted_source_is_the_kernels`; every guarded fetch in the suite and `zkminer-chain`'s real downloads go through the layer. The broker connector's re-check is type-checked only: no broker test reaches a connection that the public floor admits (loopback stands in, and the floor refuses it); its suite, run as x86_64 Linux under Rosetta, passes as at af17e48 (below) |
-| 7 NAT64 per uplink, server order, PREF64 | new; PREF64 listener | per uplink and order (no PREF64) | unchanged but the signature computed once per read | pure: `a_new_uplink_is_asked_for_its_prefix_at_once`, `a_new_uplink_signature_is_unsettled_at_first`, `a_new_ipv6_only_uplink_is_unsettled_until_its_round_ends`, `ipv6_is_refused_while_a_new_uplinks_nat64_prefix_is_learned`, `the_active_and_routed_servers_are_asked_first`, `resolv_conf_servers_keep_their_order`, `pref64_options_of_router_advertisements_are_read`; Linux live: `the_pref64_listener_joins_unprivileged`, and with a staged RA carrying PREF64 `2001:db8:6464::/96` on a veth whose other end sat in a network namespace, the unprivileged test received and learned it (`vm-pref64-ra.log`) |
+| 7 NAT64 per uplink, server order, PREF64 | new; PREF64 listener | per uplink and order (no PREF64; since, behind a CLAT with no prefix known, IPv6 refused: `refuses_ipv6_behind_unknown_clat`) | unchanged but the signature computed once per read | pure: `a_new_uplink_is_asked_for_its_prefix_at_once`, `a_new_uplink_signature_is_unsettled_at_first`, `a_new_ipv6_only_uplink_is_unsettled_until_its_round_ends`, `ipv6_is_refused_while_a_new_uplinks_nat64_prefix_is_learned`, `the_active_and_routed_servers_are_asked_first`, `resolv_conf_servers_keep_their_order`, `pref64_options_of_router_advertisements_are_read`; Linux live: `the_pref64_listener_joins_unprivileged`, and with a staged RA carrying PREF64 `2001:db8:6464::/96` on a veth whose other end sat in a network namespace, the unprivileged test received and learned it (`vm-pref64-ra.log`) |
 | 8 default-like answer held by the facts | new | same (no oracle there) | unchanged | run: `a_new_uplink_is_refused_until_the_facts_hold_it`, `the_kernels_answer_per_destination_is_judged` (changed, below); the real-host tests on the VM's kernel |
 | 9 positive control, second attempt (removed by the S3 review) | new (control); new (attempt) | new (attempt) | unchanged; message shortened | pure: `a_fin_acknowledged_at_no_hop_limit_is_never_far`, `a_probe_that_timed_out_is_asked_again_once`; Linux live: `the_check_connection_finds_a_public_host_far` (1.1.1.1 acknowledged the restored FIN: far), `a_peer_that_never_acknowledges_a_fin_is_not_far` (an S3 front end: refused, the message naming S3) |
 | 10 CI | workflow added | n/a | diff above | `actionlint` clean; the strict suite run in the VM (no global IPv6) |
@@ -732,9 +735,12 @@ Exceeded only for packets they forward (RFC 1812 5.3.1), not for their own addre
 through policy routing or a VRF leak; (3) the real connection follows the probe's path (the pin;
 a stateless per-packet balancer, a transient loop or a route change can still break it); (4) the
 kernel's matching of the ICMP error to the probe (on macOS through a private `TCP_INFO` layout).
-"Within `N` hops" means `N - 1` TTL-decrementing routers before the destination. Boxes that hide
-hops (a double NAT behind the ISP's router, a VM's NAT, a VPN, a userspace NAT64) move the limit:
-`near_hop_limit` 2 then does not reach the ISP's first box. The default stays 2 (raising it
+"Within `N` hops" means `N - 1` TTL-decrementing routers before the destination. Boxes that route
+and hide hops (a double NAT behind the ISP's router, a VM's NAT that routes, a VPN, a userspace
+NAT64) move the limit: `near_hop_limit` 2 then does not reach the ISP's first box. A VM's NAT that
+re-creates each connection from the host (desktop hypervisors' NAT mode: VirtualBox, VMware
+Workstation or Fusion, Parallels Desktop) answers every probe itself: every destination is near
+there, at any limit (`zkminer doctor` asks a real path). The default stays 2 (raising it
 refuses more far destinations on paths with silent hops). Paths whose first hops send no Time
 Exceeded refuse every destination.
 

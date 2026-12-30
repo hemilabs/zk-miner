@@ -115,7 +115,7 @@ impl Worker {
             input_data: input.to_vec(),
             po2: Some(po2),
             program_id: Some(fibonacci().1),
-            witness,
+            witness: witness.map(Box::new),
             measured: None,
             output: Default::default(),
         });
@@ -180,14 +180,88 @@ fn bundle(dir: &Path, w: &[u8], prefix: &[u8], journal: &[u8]) -> WitnessProve {
     }
 }
 
+/// The directory the miner names for a proof's segments.
 fn segments(dir: &Path) -> PathBuf {
     dir.join("segments").join("risc0-cpu-0")
 }
 
+/// Where the worker writes them: a directory of that name inside its own segment directory
+/// (`<segment directory>/inline/<pid>-<start>`), once a proof made it.
+fn written(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir.join("segments").join("inline"))
+        .ok()?
+        .flatten()
+        .map(|own| own.path().join("risc0-cpu-0"))
+        .find(|proof| proof.exists())
+}
+
+/// A worker told the segment directory that cannot make its own directory there (a file where the
+/// folder of the workers' own directories goes) declines its handshake, saying why, instead of
+/// answering it and then refusing every witness proof after its job was claimed.
+#[test]
+fn a_worker_without_its_segment_directory_declines_its_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+    std::fs::write(dir.path().join("segments").join("inline"), b"planted").unwrap();
+    let mut cmd = Command::new(WORKER);
+    cmd.env_clear()
+        .env(
+            zkminer_prover_protocol::types::WITNESS_READ_DIR_ENV,
+            dir.path(),
+        )
+        .env(
+            zkminer_prover_protocol::types::WITNESS_SEGMENT_DIR_ENV,
+            dir.path().join("segments"),
+        )
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // And the profile's folders (a test harness may point them at a home of its own).
+    for var in [
+        "PATH",
+        "SystemRoot",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ZKVAL_ISOLATED",
+    ] {
+        if let Some(value) = std::env::var_os(var) {
+            cmd.env(var, value);
+        }
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    write_message(
+        &mut stdin,
+        &WorkerCommand::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    let answer: Result<WorkerResponse, _> = read_message(&mut stdout);
+    drop(stdin);
+    let mut said = String::new();
+    let _ = child.stderr.take().unwrap().read_to_string(&mut said);
+    let _ = child.wait();
+    let answer = answer.unwrap_or_else(|e| panic!("{e}; its stderr:\n{said}"));
+    match answer {
+        WorkerResponse::Error { message, .. } => {
+            assert!(
+                message.contains("segment directory") && message.contains("witness"),
+                "{message}"
+            )
+        }
+        other => panic!("answered the handshake: {other:?}"),
+    }
+}
+
 /// A journal other than the bundle's is `JournalDiverged` with what the run committed, and no proof
 /// starts: with every proving attempt rigged to fail (`RISC0_TEST_INJECT_INVALID`), an attempt would
-/// have answered an error instead. A stale segment from an earlier proof is wiped, and the directory
-/// is left empty.
+/// have answered an error instead. The segments go inside the worker's own directory, which is left
+/// empty; what is at the path the miner names is not touched.
 #[test]
 fn a_wrong_journal_hash_is_journal_diverged_and_nothing_is_proven() {
     let dir = tempfile::tempdir().unwrap();
@@ -198,8 +272,8 @@ fn a_wrong_journal_hash_is_journal_diverged_and_nothing_is_proven() {
         b"the bundle's journal",
     );
     std::fs::create_dir_all(segments(dir.path())).unwrap();
-    let stale = segments(dir.path()).join("7.bincode");
-    std::fs::write(&stale, b"left by a crashed worker").unwrap();
+    let elsewhere = segments(dir.path()).join("7.bincode");
+    std::fs::write(&elsewhere, b"another worker's").unwrap();
 
     let mut worker = Worker::start(dir.path(), &[("RISC0_TEST_INJECT_INVALID", "100")]);
     let started = Instant::now();
@@ -230,12 +304,12 @@ fn a_wrong_journal_hash_is_journal_diverged_and_nothing_is_proven() {
         !log.contains("TEST INJECTED") && !log.contains("re-proving"),
         "a proof started:\n{log}"
     );
-    assert!(!stale.exists(), "the stale segment was wiped");
-    assert_eq!(
-        std::fs::read_dir(segments(dir.path())).unwrap().count(),
-        0,
-        "emptied after"
+    assert!(
+        elsewhere.exists(),
+        "the worker wrote outside its own directory"
     );
+    let own = written(dir.path()).expect("the proof's directory, inside the worker's own");
+    assert_eq!(std::fs::read_dir(own).unwrap().count(), 0, "emptied after");
 }
 
 /// A W that is not the bundle's is refused with `InputMismatch`, before any execution; a missing one
@@ -271,7 +345,7 @@ fn a_tampered_w_is_input_mismatch() {
         kind(worker.prove(4, &fibonacci().0, &[], Some(witness.clone()), 20)),
         ErrorKind::InputMismatch
     ));
-    assert!(!segments(dir.path()).exists(), "nothing was executed");
+    assert!(written(dir.path()).is_none(), "nothing was executed");
     // Gone: unreadable, not corrupt.
     std::fs::remove_file(&witness.input_path).unwrap();
     assert!(matches!(
@@ -318,7 +392,9 @@ fn a_matching_journal_is_proven_from_the_one_execution_across_retries() {
     );
     assert_eq!(log.matches("re-proving").count(), 3, "{log}");
     assert_eq!(
-        std::fs::read_dir(segments(dir.path())).unwrap().count(),
+        std::fs::read_dir(written(dir.path()).expect("the proof's directory"))
+            .unwrap()
+            .count(),
         0,
         "emptied after"
     );
@@ -358,7 +434,9 @@ fn a_matching_journal_is_proven_on_the_cpu() {
         other => panic!("{other:?}\n{}", worker.log()),
     }
     assert_eq!(
-        std::fs::read_dir(segments(dir.path())).unwrap().count(),
+        std::fs::read_dir(written(dir.path()).expect("the proof's directory"))
+            .unwrap()
+            .count(),
         0,
         "emptied after"
     );

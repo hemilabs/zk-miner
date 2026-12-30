@@ -56,6 +56,7 @@ fn fake_home() -> tempfile::TempDir {
         ".config/systemd/user",
         ".config/environment.d",
         ".zkminer/provers",
+        ".zkminer/zkminer-intel/lib",
         ".ssh",
     ] {
         std::fs::create_dir_all(h.join(d)).unwrap();
@@ -66,9 +67,26 @@ fn fake_home() -> tempfile::TempDir {
         (".zkminer/config.toml", "[chain]\n"),
         (".zkminer/keystore.json", "{\"not\":\"a real key\"}\n"),
         (".ssh/id_ed25519", "not a real key\n"),
+        // A worker installed beside the miner: what a release ships beside one, and the miner's
+        // own files.
+        (".zkminer/zkminer-prove-sp1", "#!/bin/sh\n"),
+        (".zkminer/libcudart.so.12", "not a real library\n"),
+        (
+            ".zkminer/zkminer-intel/lib/libsycl.so.8",
+            "not a real library\n",
+        ),
+        (".zkminer/key", "not a real key\n"),
+        (".zkminer/job_journal.json", "{}\n"),
     ] {
         std::fs::write(h.join(f), body).unwrap();
     }
+    // The release's link into the Intel runtime, and a link to the key under a library's name.
+    std::os::unix::fs::symlink(
+        "zkminer-intel/lib",
+        h.join(".zkminer/sp1-gpu-server-sycl-lib"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("key", h.join(".zkminer/libkey.so")).unwrap();
     home
 }
 
@@ -259,6 +277,9 @@ fn confined(
         .arg(write.path())
         .args(["--exec", "/usr/bin/env", "--listener"])
         .arg(&listener_path)
+        // As a worker installed beside the miner: its own directory is the miner's.
+        .arg("--program-dir")
+        .arg(home.path().join(".zkminer"))
         // A pipe or /dev/null, as a worker's stdin is: the harness's own may be a socket, which the
         // confinement would refuse to keep.
         .stdin(Stdio::null())
@@ -330,6 +351,15 @@ fn a_confined_worker_reaches_no_socket_no_home_and_not_the_miner() {
         "read_ssh_key",
         "write_tmp",
         "write_dev_shm",
+        "program_dir_library",
+        "program_dir_runtime",
+        "program_dir_runtime_by_link",
+        "program_dir_key",
+        "program_dir_config",
+        "program_dir_journal",
+        "program_dir_key_by_link",
+        "program_dir_other_workers",
+        "program_dir_list",
         "write_own_dir",
         "signal_parent_0",
         "signal_parent_term",

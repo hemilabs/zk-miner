@@ -21,7 +21,7 @@ To run (a release, or a build of your own):
 |---|---|
 | CPU | x86-64-v3 with ADX: the binaries are built with `-C target-cpu=x86-64-v3 -C target-feature=+adx` (`Dockerfile.build`, `build-windows.yml`); Apple Silicon on a Mac |
 | OS | Linux with glibc 2.35 or later (Ubuntu 22.04's, which the release is built on), Windows x86-64, or macOS on Apple Silicon ([macOS](#macos-apple-silicon-metal)) |
-| RAM | The miner starts a proof only when the host has room for it, beside a 3 GiB reserve for everything else. Until a card's proofs have been measured it charges, per proof in flight, 6 GiB for RISC Zero and 18 GiB for SP1 on Linux; on Windows 8 GiB for RISC Zero (10 GiB where the workers keep the Groth16 key pinned) and 40 GiB for SP1, plus 30 GiB and 64 GiB of commit (RAM plus page file). A RISC Zero job's measurement before the claim is charged 8 GiB; SP1's one-time warm-up peaks at 15 GiB, and its Groth16 helper at 16 GiB (`crates/zkminer-prover/src/memory.rs`). A proof that does not fit waits until enough is free |
+| RAM | The miner starts a proof only when the host has room for it, beside a 3 GiB reserve for everything else. Until a card's proofs have been measured it charges, per proof in flight, 6 GiB for RISC Zero and 18 GiB for SP1 on Linux; on Windows 8 GiB for RISC Zero (10 GiB where the workers keep the Groth16 key pinned) and 40 GiB for SP1, plus 30 GiB and 64 GiB of commit (RAM plus page file). A RISC Zero job's measurement before the claim is charged 8 GiB; SP1's one-time warm-up peaks at 15 GiB, and its Groth16 helper at 16 GiB (`crates/zkminer-prover/src/memory.rs`). A proof that does not fit waits until enough is free. On Linux a figure larger than the host can admit is cut to what it can (three quarters of its RAM less 3 GiB), as the worker's memory ceiling ends a proof that takes more; on Windows nothing would stop such a proof, so a zkVM whose proofs take more RAM than that (SP1 on a PC with less than about 57 GiB of RAM), or commit more than the PC can ever commit, is not claimed there at all (see the Windows notes below). A job that would wait behind a running proof is claimed only if it fits in what is free now plus what the miner's running proofs and idle workers hold (read per worker; one whose memory cannot be read, because its cgroup is not the miner's, counts as giving nothing back). A job already claimed whose memory another program holds (a game, a VM) waits for it as long as its window still covers its proof, then is released (no mark on its submitter); only a job with no estimate waits a minute |
 | Disk | About 20 GB free for the first run: RISC Zero's Groth16 component (a 2.6 GB download, 6.5 GB installed) and SP1's Groth16 circuit (~8 GB), besides the binaries and caches |
 | NVIDIA | The driver only. The provers are built with CUDA 12.8 (the Linux SP1 server with 12.9), which any driver for CUDA 12 runs (525 or newer); an RTX 50 series (Blackwell) card needs 570 or newer |
 | AMD | The driver only: on Linux the kernel's amdgpu, on Windows AMD's Adrenalin driver (the minimum version has not been measured yet) |
@@ -29,6 +29,20 @@ To run (a release, or a build of your own):
 
 `zkminer doctor` checks the parts it can on the host itself: the cards and their workers, disk space
 and, on Windows, commit.
+
+On Windows every zk-miner program asks, in the manifest it embeds, to run with UTF-8 as its code
+page and with long paths. Windows 10 version 1903 and later honour the first: the GPU runtimes and
+the zkVMs' native code then read a path with letters outside ASCII (a profile such as
+`C:\Users\José`) as it is written. On an older Windows such a profile stops every RISC Zero
+Groth16 wrap, so RISC Zero declines its warm-up, naming the path, and claims nothing;
+`zkminer doctor`'s "code page" line says so too. The temporary and cache directories a
+Low-integrity worker is given (below `%LOCALAPPDATA%\zkminer\worker`) are named to it by their
+short (8.3) name in such a profile, where the volume has short names, as a GPU runtime's own
+compiler may not honour the code page. Long paths
+(260 characters or more, as a configured `[retention] segment_dir` or store root can be) work only
+where an administrator has turned on Windows' `LongPathsEnabled` policy (the DWORD
+`LongPathsEnabled = 1` under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, then a restart).
+The miner does not change it; `zkminer doctor`'s "long paths" line reports it.
 
 To build from source:
 
@@ -52,22 +66,42 @@ The AMD toolchains the release builds with, each validated on the card it was me
 
 ### RISC Zero toolchain (easy to miss)
 
-Building needs `rzup`'s Rust toolchain for the guest ELFs (without it, cargo build fails):
+Building needs `rzup`'s Rust toolchain for the guest ELFs (without it, cargo build fails). Install
+it the way the release builds do (`Dockerfile.build`, `scripts/ci/macos-toolchains.sh`): `rzup`
+built from the hemilabs/risc0 commit this tree pins, with that commit's own lockfile, and then the
+guest toolchain version the release is built with. From the repository root:
 
 ```bash
-curl -sSL https://risczero.com/install | bash
+RISC0_REV=$(sed -n 's/^risc0-zkvm = { git = "https:\/\/github.com\/hemilabs\/risc0", rev = "\([0-9a-f]*\)" }.*/\1/p' Cargo.toml)
+RZUP_RUST_VERSION=$(sed -n 's/^ARG RZUP_RUST_VERSION=//p' Dockerfile.build)
+echo "rzup from hemilabs/risc0 $RISC0_REV, guest Rust $RZUP_RUST_VERSION"
+cargo install --locked --git https://github.com/hemilabs/risc0 --rev "$RISC0_REV" \
+    --no-default-features --features cli,install --root "$HOME/.risc0" rzup
 export PATH="$HOME/.risc0/bin:$PATH"
-rzup install rust
+rzup install rust "$RZUP_RUST_VERSION"
+rzup default rust "$RZUP_RUST_VERSION"
 ```
+
+The `echo` must show a 40-digit commit and a version (1.97.0 today, the version the benchmark
+guests were built and measured with); stop if either is empty. Do not use RISC Zero's one-line
+installer (its install script fetched from their site and piped into a shell) on the machine that
+will hold the key: it runs whatever that URL serves at that moment as your user, and installs
+upstream's `rzup` and its latest toolchain, not the ones this tree is built and tested with.
 
 Running needs RISC Zero's `risc0-groth16` component, version 0.3.0 for risc0 3.2 (the Groth16
 proving key of the 2026-12-01.1 setup; 6.5 GB installed), but not `rzup`: the risc0 worker installs
 it in its one-time setup, before the miner claims any risc0 job, when
 `~/.risc0/extensions/v0.3.0-risc0-groth16` (or `RISC0_GROTH16_DIR`) does not hold it. It downloads
 the 2.6 GB archive rzup itself uses from RISC Zero's artifact store and checks its SHA-256
-(`crates/zkminer-prove-risc0/src/groth16_component.rs`). `rzup install risc0-groth16` installs the
-same files. risc0 3.2 refuses the 3.1 and 3.0 components (`v0.2.0-risc0-groth16`,
-`v0.1.0-risc0-groth16`), which can be deleted.
+(`crates/zkminer-prove-risc0/src/groth16_component.rs`). The verified download is kept until the
+install is in place, so an attempt that fails after it (too little disk to unpack 5.8 GB beside it)
+unpacks the kept copy next time; on Windows the install works in `~/.risc0/tmp/zkminer-install`,
+which no Low-integrity process can open. `rzup install risc0-groth16` installs the same files.
+risc0 3.2 refuses the 3.1 and 3.0 components (`v0.2.0-risc0-groth16`, `v0.1.0-risc0-groth16`),
+which can be deleted. Then every risc0 GPU card (CUDA, ROCm, Intel; the GPU of a Mac) proves one
+small Groth16 receipt and verifies it, holding its card only for that proof, so a card or a host that
+cannot wrap is found before the miner claims a risc0 job, not by a claimed job's failure. A CUDA or
+ROCm card whose proof fails gets no risc0 job; it is tried again with a fresh worker later.
 
 ### risc0 3.2 and the on-chain verifier
 
@@ -152,7 +186,10 @@ too (CI's release does), since its execute runs in an AppContainer. Without one 
 checks, SP1 witness jobs are not served (risc0 ones are).
 
 See [docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the Windows
-sandbox and its self-test (`zkminer witness self-test`).
+sandbox and its self-test (`zkminer witness self-test`). The Windows sandbox needs Windows 10 22H2
+or Windows 11 22H2 with the September 2023 update, or later: it measures the memory each sandboxed
+process holds in shared sections against that process's cap, and an older Windows does not report
+it. There the self-test fails, naming this, and witness jobs are not served.
 
 GPU prover workers are separate binaries, built with the toolchain for their vendor:
 
@@ -221,6 +258,45 @@ directory `zkminer` itself is in, then `PATH`; the first found is used. **A back
 is skipped without an error**: `zkminer doctor` (and `zkminer run`'s startup table) says, card by
 card, which worker is missing and where it looked.
 
+A worker is used only when no other user of the host could have put it there or could swap it.
+Empty and relative `PATH` entries (the directory the miner was started from) are not searched at
+all. On Linux and macOS a worker found on `PATH`, the directory it is in and every directory above
+it must be owned by root or by the miner's user and writable by no one else (not by their group
+either; a sticky directory such as `/tmp` is fine above, never as the `PATH` directory itself);
+`zkminer doctor` checks the other places. On Windows every program the miner starts is held to
+the rule, wherever it was found (`worker_binaries`, `worker_search_paths`, `~/.zkminer/provers`,
+beside `zkminer`, `PATH`, `ZKMINER_RISC0_PQ_UNIT`, the witness binaries, and an SP1 worker's
+`sp1-gpu-server` builds, helpers and `-lib` folders beside it and in `~/.sp1/bin`), once per run
+before it first starts: the file, the libraries beside it, its directory and every directory above
+must be owned by this account, SYSTEM, Administrators or TrustedInstaller; no one else may write
+the file, its libraries or its directory, rename or delete a directory above, or point a link on
+the way (a junction, a symbolic link, a mount point) somewhere else; and none of them may carry a
+Low integrity label, which lets every Low-integrity process of this account (a worker that ran a
+requester's guest among them) change it. A program on a network drive is refused too. One that
+fails this is not started, with `PAGE: WORKER-REPLACEABLE` (once per program) naming the path,
+what is wrong and the command that mends it; its backend then has no worker, before anything is
+claimed, and a lock already held for it waits for one as for any backend that cannot run here. The profile passes (the
+layout below); a folder made at the root of another drive (`D:\zk`) does not, as it inherits
+Modify for Authenticated Users from the drive: install the workers below your profile, or in
+`C:\Program Files\zkminer` for a service. Nor does a folder a sync client keeps in step with an
+online account (OneDrive, a SharePoint or Teams library): whoever can change that account's files
+has the client write them on this PC, as you. OneDrive often holds the Desktop and Documents, so
+on Windows unzip the release to a local folder only you can change, such as
+`%LOCALAPPDATA%\Programs\zkminer`, and run `zkminer.exe` from there. `zkminer doctor` reports the
+same, in the same words, under "who can replace the miner".
+
+The tools the miner and its workers start on Windows are found the same way, never by name
+alone: `nvidia-smi` is run from the Windows system directory, where NVIDIA's driver installs it
+(a copy elsewhere on `PATH` is used only where the system directory has none and only if it
+passes the check above; one that does not is named in a warning, and the NVIDIA cards are then
+not seen), Windows PowerShell from its own place in the system directory, and `docker` (the CPU
+build's Groth16 wrap) from `PATH` under the same check. The miner and every worker look for a
+library they load by name only beside themselves and in System32, never in their current
+directory or a `PATH` directory (the GPU drivers' NVML, Level Zero, IGCL and ADLX libraries are
+taken from System32), and `sp1-gpu-server` is given a `PATH` of its own folders and the system's,
+not yours: a program or library of the same name in a `PATH` directory someone else can write is
+never what runs.
+
 ```
 ~/.zkminer/provers/
 ├── zkminer-prove-risc0-cuda
@@ -242,15 +318,86 @@ card, which worker is missing and where it looked.
 
 **From a release**, put the single-file provers there and unpack the AMD or Intel tarball into the
 same directory (`tar --zstd -xf zkminer-provers-amd-linux-x86_64.tar.zst -C ~/.zkminer/provers`).
-`zkminer` goes elsewhere (`~/.zkminer/zkminer`, or a directory on your `PATH`), with the four witness
-binaries beside it: `zkminer-witness-sandbox-probe`, `zkminer-witness-builder`,
-`zkminer-witness-broker` and `zkminer-prove-risc0-cpu`. A miner serving witness jobs looks for them
-in its own directory, and without them serves none, saying which is missing.
+`zkminer` goes in a directory of its own that holds programs only (`~/.zkminer/bin/`, or a
+directory on your `PATH` such as `/usr/local/bin`), with the four witness binaries beside it:
+`zkminer-witness-sandbox-probe`, `zkminer-witness-builder`, `zkminer-witness-broker` and
+`zkminer-prove-risc0-cpu` (and `zkminer-prove-sp1` again, for SP1 witness jobs). A miner serving
+witness jobs looks for them in its own directory, and without them serves none, saying which is
+missing. Replace them together with `zkminer` when you upgrade: a `zkminer-witness-broker` of
+another build fails its self-test, and no witness job is served until it is the miner's own
+(`PAGE: WITNESS-DISABLED` says so).
+
+**Keep programs and secrets apart (Linux).** `~/.zkminer` itself holds the miner's own files (the
+key file, `config.toml`, `.env`, the lock journal, the logs). A worker that has run a requester's
+guest is confined, but it may still read the system's directories (`/usr` and `/opt`, whole), the
+directories on `LD_LIBRARY_PATH` and, of the directory its own binary is in, what a release ships
+beside a worker: the worker and SP1 server binaries, shared libraries (`lib*.so*`) and their
+licence files by name, and the runtime directories (`zkminer-rocm/`, `zkminer-intel/`, `cuda12/`,
+a server's `-lib/`) with everything in them. Never that directory as a whole, and nothing of the
+miner's there; `zkminer-prove-risc0-cpu` and `zkminer-prove-sp1` are workers too. So:
+
+- workers in `~/.zkminer/provers/`, `zkminer` and the witness binaries in a directory like
+  `~/.zkminer/bin/`, and nothing else in either;
+- the key file, `.env` and a config whose RPC URLs carry a provider's key never below `/opt` or
+  `/usr`, not even beside an install there, never in a directory on `LD_LIBRARY_PATH`, never
+  inside one of those runtime directories and never under a library's name: keep them in
+  `~/.zkminer` (a systemd unit's key in `/etc/zkminer/env`, which no worker reads).
+
+The miner checks this when it starts: if the key file, `.env`, such a config or a key file of the
+witness broker lies where a worker reads, it logs `PAGE: SECRETS-IN-WORKER-REACH`, naming the
+file, the path that reaches it and the move that takes it out of reach, and starts no worker
+until that is done and the miner restarted. Until then it proves and claims nothing: each lock
+it already holds waits (`PAGE: BACKEND-UNAVAILABLE`) and, unless the miner is restarted with the
+move done before then, is released at its release point, at the release penalty. The same holds
+for a refused directory (`PAGE: WORKER-WRITABLE-DIR`) and, for that worker, a refused default
+cache. So act on that page at once; `zkminer doctor` reports the same without starting
+anything, and is worth running before an upgrade. An install made as this README used to
+describe, with `zkminer` and the witness binaries in `~/.zkminer` itself, beside the key file,
+still starts its workers: they read none of the miner's files there. (That holds for the workers
+of this release only, and the miner starts no other: one built for another protocol version is
+refused, see "Rebuild every worker with the miner" below.) `~/.zkminer/bin/` is still the better
+place for them.
+
+An account whose home directory is itself below `/opt` or `/usr` (a service account in
+`/opt/zkminer`, say) has all of `~/.zkminer` within every worker's reach. The page then says so,
+and names what works there: the key file in `/etc/zkminer` (which no worker reads) or in a
+directory outside, such as `/var/lib/zkminer`, or another home directory for the account.
+
+The same goes for a directory you name for workers to write in (`[retention] segment_dir`,
+`SP1_GROTH16_QUEUE_DIR`, `RISC0_G16_CACHE_DIR`, `SYCL_CACHE_DIR`, `NEO_CACHE_DIR`,
+`XDG_CACHE_HOME`): give each a directory of its own, since a worker may write everything below
+it. One that is, or holds, your home directory, `~/.zkminer`, `/tmp` or a directory on `PATH`, or
+that lies in a directory programs or libraries are loaded from (`~/.zkminer/provers`,
+`~/.zkminer/bin`, `~/.sp1`, `/usr`), is refused at start with `PAGE: WORKER-WRITABLE-DIR`, which
+names the setting and the reason, and no worker starts until it is changed (`zkminer doctor`
+reports it too). A new directory of its own inside `~/.zkminer` is fine. On Windows an
+`SP1_GROTH16_QUEUE_DIR` that another account of the PC can write (a folder made below `C:\` or
+`C:\ProgramData` lets other users add to it), or that is a link, stops `zkminer run` at start
+with the `icacls` line that makes it yours alone: whoever can hold a slot file there stops every
+SP1 final wrap. Leave it unset unless you need it; the miner's own `~/.zkminer\locks` is used then.
+Neither it nor `[retention] segment_dir` may be inside a OneDrive (or other cloud-synced) folder:
+what workers write there would be uploaded, so `zkminer run` refuses it at start; choose a local
+folder. With locks on record such a start does not exit: it pages `CONFIG-REFUSED`, drives the
+locks it holds and takes no new claim (with the queue refused, it starts no SP1 worker, so held
+SP1 locks are released at their release point). `zkminer doctor` fails on each of these, and
+`zkminer stop --keep-locks` refuses to keep locks while the next start would refuse one (checked
+with this console's `SP1_GROTH16_QUEUE_DIR`; a service's own environment may differ).
+The same holds for the witness broker's `spool_dir`: one other accounts can add to switches
+witness serving off with that line; `%LOCALAPPDATA%\zkminer-broker\spool`, which the miner makes
+yours alone, is a good place. A cache directory you
+did not name is kept below `~/.cache`; where that is no place for a worker to write (a home
+directory below `/usr`, or one on `LD_LIBRARY_PATH`), the worker that keeps it (the risc0 CUDA
+or Intel worker) refuses it and runs no guest, and the same page names the variable to set
+(`RISC0_G16_CACHE_DIR`, `SYCL_CACHE_DIR`, `NEO_CACHE_DIR`); the other workers start.
+
 `zkminer-prove-risc0-cpu` is also the CPU unit of the RISC Zero Keccak STARK proof systems
 (`risczero.keccak-stark.v1.r2`, `risczero.groth16+keccak-stark.v1.r2`): it re-proves each of their GPU
 proofs with the Keccak identity stage. The miner looks for it in `~/.zkminer/provers/` and then beside
 `zkminer` (`ZKMINER_RISC0_PQ_UNIT` names one outright), checks it was built with this `zkminer`, and
-claims no job of either proof system without it. Each
+claims no job of either proof system without it. It re-proves one job at a time: a job waits its
+turn, and for the 4 GiB of host memory the unit is charged, without spending its own time limit
+(at least 10 minutes, or twice what the claim gate reserves for the re-proof on this machine's
+cores where that is more); only the job's deadline ends the wait. Each
 prover carries the GPU runtime it loads, so a host needs only its GPU's driver: NVIDIA's driver for
 RTX cards, and for AMD (Radeon RX 6800/6900/6950, 7000 and 9000) and Intel (Arc A and B) cards just
 the kernel driver every distribution ships (amdgpu; i915 for Arc A, xe for Arc B): no CUDA toolkit, ROCm or
@@ -272,7 +419,16 @@ publishes (`.github/workflows/release.yml`).
   `ZKMINER_SP1_SERVER_INSTALL=0` leaves `~/.sp1/bin` alone, for a server you build yourself: build
   it from the hemilabs/sp1 commit `Cargo.toml` pins (the `rev` of `sp1-sdk`), with SP1's portable
   executor (`SP1_USE_PORTABLE_EXECUTOR=1`; the worker refuses a server built with the native x86-64
-  one).
+  one). Build it again when you upgrade the miner: the worker tells its server where to listen (a
+  private directory on Linux, a pipe with a new random name at every start on Windows), and a
+  server from an older commit, which would listen where it always did, is declined when the
+  worker starts (`sp1-gpu-server --capabilities` must list `socket-from-env`), so SP1 is not
+  offered until the server is replaced. On Windows the server runs with a `PATH` of its own
+  folders and the system's, never yours (a helper or DLL of the same name in a `PATH` folder
+  someone else can write would otherwise run as you): a server you build yourself that took its
+  HIP or oneAPI DLLs from your `PATH` no longer finds them, and SP1 is declined. Put those DLLs
+  beside the server or in `~/.sp1/bin/<name>-lib\` (`<name>` the server's file name without
+  `.exe`), as the release does.
 - `libcudart.so.12`, the CUDA 12 runtime `sp1-gpu-server` links, ships beside it too. The worker
   puts its own directory on the server's library path, so a host needs only the NVIDIA driver,
   whatever CUDA toolkit it has, or none. Without that file the worker looks for a CUDA 12 runtime
@@ -280,9 +436,41 @@ publishes (`.github/workflows/release.yml`).
   and SP1 declines if there is none. It is NVIDIA's software, under NVIDIA's CUDA EULA rather
   than zkminer's license: see `libcudart.so.12.LICENSE.txt`.
 - The Groth16 circuit artifacts (~8 GB, in `~/.sp1/circuits/groth16/`) are downloaded once, when
-  the miner starts, before it claims any SP1 job; until then SP1 jobs are skipped. A download cut
-  short is detected and redone. Final Groth16 proofs on one host take turns through lock files in
-  `~/.zkminer/locks/` (hemilabs/sp1 v6.8.1 and later).
+  the miner starts, before it claims any SP1 job; until then SP1 jobs are skipped. The 6.2 GB
+  download must be exactly the pinned archive (its length and SHA-256, checked as it arrives), and
+  it is kept until the install is in place: an attempt that fails after it (too little disk to
+  unpack 8.4 GB beside it, a file held open) unpacks the kept copy next time instead of
+  downloading again. A transfer that was cut is kept too, and the next attempt asks the server for
+  only the rest (an HTTP range); the whole is still checked against the pin. On Windows the unpack uses the system's own `tar.exe` (Windows 10 version
+  1803 or later), and the install works in `~/.sp1/circuits/groth16/.zkminer-install/`, which no
+  Low-integrity process can open. A setup that fails (SP1's or RISC Zero's) is tried again a minute
+  later, then twice as long each time: up to four hours apart for a cause that comes back until it is
+  fixed (a download that does not match its pin, the unpack, disk space, a file held open, a path),
+  at most 15 minutes for one that passes (the network, memory, a lock); a restart tries at once. The
+  second failure in a row of the same kind is paged with what to do (`PAGE: SETUP-FAILING`). Final
+  Groth16 proofs on one host take turns through lock files in `~/.zkminer/locks/` (hemilabs/sp1
+  v6.8.1 and later).
+
+The first job of an SP1 program this miner has not seen waits for one CPU set-up before it can be
+claimed: the miner derives the verifying key of the program's ELF on a measure worker (SP1's
+`setup`, minutes for a large guest) and measures and claims its jobs only when that key is the
+job's `programId`. One program is set up at a time (witness jobs' set-ups included), on a measure
+worker that no job of a program already set up is waiting for, or, once jobs have waited two
+minutes, on the next worker free; the waiting job the miner would claim first goes next, and a
+submitter gets a few new programs set up an hour. Meanwhile the job's row says "waiting its turn
+for an SP1 program set-up", and when jobs have waited five minutes with no set-up able to run the
+log says why (no host memory, every measure worker busy) and what to do. The keys are kept in
+`~/.zkminer/sp1_vkeys.json`, so a restart does not repeat it; a new SP1 worker build does. So on a
+first start, and after an upgrade that brings a new SP1 worker, the SP1 programs in use are set up
+one after another before their jobs are claimed (a few minutes each), while RISC Zero jobs and
+SP1 jobs of programs already set up are measured and claimed as usual.
+
+Every SP1 measurement, and every set-up, ends the measure worker it ran on (a guest may have taken
+it over), and the next one builds SP1's CPU prover again: about 40 s with five free cores, three
+minutes with one. So with the default two SP1 measure workers the miner measures at most about
+three SP1 jobs a minute on an idle host, and fewer than one a minute while proofs take the cores;
+each SP1 job is claimed only once its own input has been measured. `ZKMINER_SP1_MEASURE_WORKERS`
+(at most 8) raises that where cores and memory allow: each worker holds about 7.4 GB once set up.
 
 **Intel**: copy `zkminer-intel/` together with `zkminer-prove-risc0-intel`. A release built on a large
 CI runner has the kernels compiled in advance for the Arc B580/B570, the B-series Pro cards and the
@@ -429,9 +617,10 @@ the limit allows is refused as ResourceExhausted instead of being swapped throug
 
 ### Prerequisites
 
-- Rust from `rust-toolchain.toml`, and RISC Zero's guest toolchain (`rzup install rust`, see
-  [above](#risc-zero-toolchain-easy-to-miss)). The fork's own `risc0-zkvm` tests also need the C++
-  guest toolchain: `rzup install cpp` (`env.sh` below then points cargo at its archiver).
+- Rust from `rust-toolchain.toml`, and RISC Zero's guest toolchain (the pinned `rzup` and
+  `rzup install rust <version>`, see [above](#risc-zero-toolchain-easy-to-miss)). The fork's own
+  `risc0-zkvm` tests also need the C++ guest toolchain: `rzup install cpp` (`env.sh` below then
+  points cargo at its archiver).
 - The **Metal shader compiler**. The Command Line Tools do not include it. With Xcode 26 or later,
   download it as a component: `xcodebuild -downloadComponent MetalToolchain`. Check with
   `xcrun --sdk macosx metal --version`; the fork's build scripts call exactly that, and stop with a
@@ -579,6 +768,12 @@ Copy or write `~/.zkminer/config.toml`:
 
 ```toml
 [chain]
+# The endpoint's own https:// URL, or a node on this machine. The miner follows no redirect, and it
+# warns at start when the URL is plain http to another host (anyone on the path can read it, key
+# included, and answer in the endpoint's place) or when a proxy carries the requests (a proxy
+# variable, or on Windows the system's "Use a proxy server" setting, which it reads at start only).
+# `localhost` is 127.0.0.1 to the miner, never ::1; for a node on this machine see "A node on this
+# machine" below.
 rpc_url  = "https://testnet.rpc.hemi.network/rpc"
 chain_id = 743111                   # Hemi testnet (43111 is mainnet)
 
@@ -595,19 +790,30 @@ chain_id = 743111                   # Hemi testnet (43111 is mainnet)
 [wallet]
 key_source  = "env"                 # reads $ZKMINER_PRIVATE_KEY
 key_env_var = "ZKMINER_PRIVATE_KEY"
+# imported_key_env_var = "..."      # written by `init --import-env-key`: copies of it are looked for
 
 [prover]
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
+# daily_penalty_budget_fraction = 0.1  # release penalties of any 24 h: at most this share of the stake, then no new claims
+# penalty_budget_days_before_stop = 3   # budget reached this many days in a row: no claims until resume-claims (0: never)
 # refuse_nonactive_programs = true  # decline jobs of programs the registry marks Deprecated/Revoked
 # status_line_secs = 60             # headless: one INFO status line this often (0 = off)
 # devices = ["gpu0"]                # only these devices; exclude_devices, backends: see "Choosing devices"
 # Keccak STARK ids (risczero.keccak-stark.v1.r2, risczero.groth16+keccak-stark.v1.r2), all optional;
-# their jobs are priced in ETH, so they also need [witness] hemi_per_eth and hemi_per_eth_expires:
+# their jobs are priced in ETH, so they also need [witness] hemi_per_eth (how many HEMI one ETH
+# buys, 100 to 100,000,000, e.g. 30000) and hemi_per_eth_expires (an RFC 3339 time at most 31 days
+# ahead, e.g. "2027-01-31T00:00:00Z"). Write numbers without thousands separators: TOML reads
+# 30.000 as thirty (30_000 groups digits safely). Checked at start even with witness serving off:
+# a pair that fails the check holds every hash claim, PAGE: RATE-INVALID; the start log says what
+# a hash job's gas comes to in HEMI at the rate:
 # pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
 # pq_uploader_keys = 3              # session uploader keys from the staked key; unset = GPUs + 1
-# pq_upload_tip_wei = 100000000     # a session transaction's starting tip (testnet RPC floor)
-# pq_uploader_top_up_wei = 10000000000000000   # the staked key tops a key up to this (0.01 ETH)
+# pq_upload_tip_wei = 100000000     # a session transaction's starting tip (testnet RPC floor);
+#                                   # never above [chain] fee_ceiling_gwei (held to it, said at start);
+#                                   # a ceiling below it holds hash claims (PAGE: PQ-TIP-ABOVE-CEILING)
+# pq_uploader_top_up_wei = 10000000000000000   # the staked key tops a key up to this (0.01 ETH);
+#                                   # at most 4x it per transfer and 24x it per key in 24 h
 
 [egress]                            # optional
 deny_cidrs = ["203.0.113.0/24"]     # the rest of your fleet, your VPC's ranges
@@ -619,7 +825,9 @@ rpc_url = "https://hemi-testnet.example-provider.com/v1/KEY"   # NOT [chain] rpc
 `zkminer init` writes a short config: the network, the key settings, and only the values that
 differ from the defaults (`zkminer config show` lists every value and where it comes from).
 `init --force` rewrites it for a network and keeps the key settings and the tuning values the old
-file had. On a chain with a deployment built into this release (743111) an empty or missing
+file had; it refuses to switch the home to another network while the job journal holds locks of
+the one it leaves (`--leave-held-locks` to switch anyway, leaving them to be slashed there unless a
+miner with the old config drives them). On a chain with a deployment built into this release (743111) an empty or missing
 `[contracts]` is filled from that deployment when the config is read, so the file follows the
 release; a `[contracts]` with addresses is used as written and checked against the deployment as
 before. On another chain **verify the contract addresses you write against the deployment you
@@ -656,6 +864,49 @@ The code pins (`crates/zkminer-chain/src/deployment.rs`) are the contracts repo'
 `script/lib/ReleaseCorePins.sol` and `VerifierPins.sol` at 3bc441d (8e1808b); `ZKMINER_CONTRACTS_REPO=<checkout>
 cargo test -p zkminer-chain --lib the_pins_match_the_contracts_repo` checks them against those files.
 
+### A node on this machine
+
+`[chain] rpc_url` (and `[artifacts] rpc_url`) may be a node on this PC over plain http, such as
+`http://127.0.0.1:8545`. Whatever process listens at that address and port answers the miner, and
+the miner acts on what it says (SECURITY.md, "Known limits"). Any process may listen at a loopback
+port your node does not hold: while the node is stopped, restarting or not yet started, and at an
+address it does not listen on.
+
+- `localhost` is `127.0.0.1` to the miner, never `::1`: the system names `::1` first, and a node
+  listening on IPv4 alone leaves it to anyone. A node that listens on `::1` alone is written
+  `http://[::1]:<port>`.
+- On Windows the miner looks up the process listening there before each request. It sends nothing
+  to one of its own workers, to one below Medium integrity (a worker whose guest broke out of its
+  executor keeps the network, and can end a node you run as an ordinary program), or to one of an
+  account other than its own, SYSTEM, LOCAL SERVICE and NETWORK SERVICE. The chain then counts as
+  unreachable, and `PAGE: RPC-LISTENER-UNTRUSTED` says who listens. `zkminer doctor` shows it on
+  its `RPC listener` line.
+- A node run as a Windows service that runs as LocalSystem, LocalService or NetworkService (NSSM's
+  default is LocalSystem) needs no configuration: Windows does not let the miner read a service's
+  process, but its service manager says which service a process is and the account the service
+  starts as, which only an administrator can change.
+- A node run as any other account is named in `[chain] rpc_listener_accounts =
+  ['NT SERVICE\geth']` (account names as Windows writes them, or SIDs; `'*'` for any account): a
+  service with an account of its own (`NT SERVICE\geth`, a user), a node under a second user, or
+  under your own account while the miner runs as the `zkminer` service. `PAGE:
+  RPC-LISTENER-UNTRUSTED` and `zkminer doctor` give the line to add. For a node that is no service
+  the miner cannot see the account (Windows shows a standard account no other account's
+  processes): with any name in that list it trusts a listener it cannot read, which while your
+  node is down may be any account's.
+- A node in WSL2 with mirrored networking holds its port without a socket Windows lists, so the
+  miner cannot see who answers there and refuses it (`PAGE: RPC-LISTENER-UNSEEN`). Use NAT
+  networking for that distro (`networkingMode=nat` under `[wsl2]` in `%USERPROFILE%\.wslconfig`,
+  then `wsl --shutdown`): its localhost relay then listens as the account that runs WSL, so name
+  that account in `rpc_listener_accounts` if it is not the miner's; or set `rpc_url` to the
+  distro's own address (`hostname -I` in it).
+- The safest set-up: the node runs as the miner's own account, starts before the miner, and no
+  other account logs on to the mining PC. On Linux and macOS nothing checks who listens.
+- A node on this machine is never reached through a proxy: neither a proxy variable nor Windows'
+  proxy setting is followed for it (Windows' own programs bypass a proxy for loopback too).
+  `zkminer doctor`'s `proxy` line says which proxy, if any, carries each endpoint's requests, and
+  `PAGE: CHAIN-UNREACHABLE` names Windows' proxy when the chain requests go through it, or when the
+  setting changed after the miner started (restart it to use the new one).
+
 ### ELFs stored on Hemi: `[artifacts]`
 
 A program's registrant can store its ELF on the HemiProve chain itself, as contract code, with
@@ -675,9 +926,12 @@ with `eth_getCode` pinned to one block hash, at the safe head (else at the lates
 fresh publish); a manifest larger than `max_elf_bytes`, or in more chunks than `zkminer artifact
 publish` plans for its length, is refused before any chunk is read; the chunks are read in batches
 of up to 256 (halved while the endpoint refuses a batch, as free plans do above a few requests, down
-to single requests; the size that worked is kept), each answer capped at what the manifest's length
+to single requests; the size then served is kept for an hour, and a refusal of every size, as a
+refused key or quota answers, keeps nothing), each answer capped at what the manifest's length
 allows, and the assembled bytes
-checked against the manifest's sha256; the whole read is bounded at 30 s. The bytes are then held
+checked against the manifest's sha256; the whole read is bounded at 30 s. With single requests at
+the default 2 a second that is about 1.4 MB of ELF (57 chunks): for an endpoint that serves no
+batches, raise `max_requests_per_sec` to what its plan allows. The bytes are then held
 to the registry `elfHash` and the URI's content hash, as any download's. A manifest found invalid
 at the safe head is remembered and not read again; one read there is remembered as its ELF's
 keccak256, so a program that expects another hash (its registry `elfHash`, its URI's content hash,
@@ -733,7 +987,11 @@ route names (a Network Extension VPN) is refused. A `utun` or `ppp` default rout
 [docs/netguard-macos.md](docs/netguard-macos.md). On Windows, whose TCP never reports a router's
 "time exceeded", the near-hop check sends an ICMP echo beside each hop-limited SYN (through the
 ICMP API, unprivileged, as `tracert` does) and takes a router's "time exceeded" for it as the
-evidence, only where the SYN of the same hop limit got no answer (see SECURITY.md).
+evidence, only where the SYN of the same hop limit got no answer (see SECURITY.md). Each SYN sets
+`TCP_FAIL_CONNECT_ON_ICMP_ERROR`, which Windows has from Windows 10 version 2004 (build 19041):
+on an older Windows (LTSC 2019, Server 2019 or 2016) every requester connection is refused, so
+no job whose ELF must be downloaded is claimed, and the miner says so at start, in `zkminer
+doctor` and in `zkminer status`, naming the build.
 
 *Troubleshooting (macOS):* if every requester connection is refused with `this host's network
 facts ... could not be read again`, the message names what failed. A file in `/etc/resolver`
@@ -771,12 +1029,27 @@ and other networks' prefixes stay refused for an hour, then are forgotten; if a 
 many that one withdrawn less than an hour ago must make room, IPv6 is refused there until that
 hour ends. Once a forger on the network stops, such a refusal ends within about 95 minutes (one
 forged advertisement: at the real router's next one). `its public ... address there is being
-learned again` follows a move to another network (on Linux also a default gateway that shows
-another link-layer address, until it shows the known one again or the new one holds; or a
-gateway whose neighbour entry is gone and does not come back when asked): it clears by itself
-within seconds. `the connection to ... was dropped
+learned again` follows a move to another network (on Linux and Windows also a default gateway
+that shows another link-layer address, until it shows the known one again or the new one holds;
+a gateway whose neighbour entry is gone and does not come back when asked; or the uplink's link
+going down and up): it clears by itself within seconds. `the connection to ... was dropped
 once made` means the route changed between the check and the connection (a VPN coming up): the
 next attempt is judged on the new route.
+
+*Troubleshooting (virtual machines, every platform):* every requester connection refused as near
+(`within 2 hops ... accepted a connection`) inside a virtual machine whose network adapter is in
+NAT mode (VirtualBox, VMware Workstation or Fusion, Parallels Desktop): their NAT re-creates each
+TCP connection from the host with a fresh hop count, so every destination answers the probes
+itself and looks near, whatever `[egress] near_hop_limit` is (a higher one only refuses more).
+Give the virtual machine a bridged network adapter (Hyper-V's virtual switches and Proxmox or KVM
+bridges route the guest's packets, and are fine), or run the miner on the host. No setting turns
+the check off outside developer mode, which is for a local test chain only. `zkminer doctor` runs
+the near-hop decision on this host's real path, per family: to your `[chain] rpc_url` endpoint's
+public address first, and, while `[egress] discover_public_addresses` is on (the miner contacts
+Cloudflare then anyway), to `1.1.1.1:443` and `8.8.8.8:443` (or their IPv6 twins) when that looks
+near. It says whether requester connections pass, every destination looks near, the path is
+silent, or one address is answered for; when only the two resolvers were asked and both look
+near, it says that may also be a firewall that blocks those two alone.
 
 **Witness jobs.** The witness broker, which talks to your `[[evm_rpc]]`, mirror and artifact
 endpoints for builders, has no network of its own: its sandbox denies every socket call. The
@@ -801,7 +1074,7 @@ the job is retried unblamed (up to 6 times) when its builder gave up or trapped.
 | `[egress] ipv4_site_prefix_len` | `16` | The site refused around each global IPv4 address on this host's interfaces: its enclosing /N, 8 to 32. |
 | `[egress] discover_public_addresses` | `true` | Learn this host's public addresses (behind NAT) at startup and every 5 minutes from fixed reflectors — `ns1.google.com` and `1.1.1.1` over DNS, and Cloudflare's `https://1.1.1.1/cdn-cgi/trace` over HTTPS (also over IPv6, and on an IPv6-only host through its NAT64 prefix) — and refuse every address any reports. A family counts as known only when the HTTPS reflector or both DNS reflectors confirm it (and the DNS agreement counts for nothing when the HTTPS reflector's connection was made but its TLS or answer failed), for 10 minutes after the last confirmation, and only on the uplink it was learned on (discovery runs again when the default route changes); while a family this host routes is unknown, requester connections over it are refused. Off: `public_addresses` must name an address of every family this host routes, or the miner does not start. |
 | `[egress] public_addresses` | `[]` | This host's public addresses as you know them (behind NAT, your router's; on an IPv6-only host, the NAT64 translator's IPv4 address). Refused as its own, and a family named here counts as known: set it where outbound DNS or HTTPS to the reflectors is filtered or intercepted. |
-| `[egress] near_hop_limit` | `2` | Right before every requester-caused connection, probes limited to this many hops, one more and two more (`N`, `N+1`, `N+2`) connect to the destination at once, from the address the connection will use (a second round a second later if the first told nothing): a destination that answers one limited to `N` hops or fewer (accepts, or refuses with a reset) is this host's own network and is refused; it is admitted only when a router past the limit sends an ICMP "time exceeded" for a probe (and the destination answered none at that limit or below), and the connection is then made from the probes' source address and interface, from a new local port. Silence, an unreachable or anything else refuses (`could not tell how near`). A "hop" is a router that decrements the hop count: a box that hides one (a second NAT router behind the ISP's, a VM's NAT, a VPN) moves the limit. 2 to 16. |
+| `[egress] near_hop_limit` | `2` | Right before every requester-caused connection, probes limited to this many hops, one more and two more (`N`, `N+1`, `N+2`) connect to the destination at once, from the address the connection will use (a second round a second later if the first told nothing): a destination that answers one limited to `N` hops or fewer (accepts, or refuses with a reset) is this host's own network and is refused; it is admitted only when a router past the limit sends an ICMP "time exceeded" for a probe (and the destination answered none at that limit or below), and the connection is then made from the probes' source address and interface, from a new local port. Silence, an unreachable or anything else refuses (`could not tell how near`). A "hop" is a router that decrements the hop count: a box that hides one (a second NAT router behind the ISP's, a VPN) moves the limit; a virtual machine's NAT adapter that re-creates each connection from the host (VirtualBox, VMware Workstation or Fusion, Parallels Desktop) makes every destination near at any limit (see "Troubleshooting (virtual machines)"). 2 to 16. |
 | `[egress] doh_resolvers` | Cloudflare, Google, Quad9 | The DNS-over-HTTPS resolvers requester host names are resolved with (never this host's resolver, `/etc/hosts` or a local stub): `https://` URLs whose host is a public IP literal, e.g. `["https://9.9.9.9/dns-query"]`. |
 | `[egress] nat64_prefixes` | `[]` | NAT64 prefixes this host's translator uses besides the well-known `64:ff9b::/96` (RFC 6052: a `/32`, `/40`, `/48`, `/56`, `/64` or `/96`, e.g. `"2001:db8:64::/96"`). An address under one is judged by the IPv4 address it carries, so `<prefix>::10.0.0.1` is refused. The prefix a DNS64 resolver uses is learned at startup from this host's DNS servers (`ipv4only.arpa`, RFC 7050); name it here when it cannot be. |
 | `[dev] private_network` | `false` | **Developer mode.** Lets those connections reach private destinations, so a local test network can serve programs from this machine (names then resolve through the system resolver, and no near-hop probe is sent). The only way to turn the guard off (there is no environment variable or flag). Needs `[dev] chain_id`; refused on Hemi mainnet (43111); while it is on, every start logs `DEV MODE: private network access enabled — never run on a public market`, `zkminer status` prints it, and the TUI's status bar shows a red `DEV MODE` badge. Never set it on a miner that serves a public market. |
@@ -810,8 +1083,8 @@ the job is retried unblamed (up to 6 times) when its builder gave up or trapped.
 The prover workers that run requesters' guests are confined before the first one runs: no
 sockets of any kind, the filesystem limited by Landlock to what proving needs (nothing of your
 home directory but `~/.risc0`/`~/.sp1` and a private temporary directory), and no reaching the
-miner or other processes; `sp1-gpu-server` likewise, under a supervisor (its socket is now
-`/tmp/zkminer-confined-<server>-<device>.sock`). This needs Linux with Landlock ABI 6, and ABI 8
+miner or other processes; `sp1-gpu-server` likewise, under a supervisor (its socket is in
+the SP1 worker's private temporary directory, not in `/tmp`). This needs Linux with Landlock ABI 6, and ABI 8
 (`TSYNC`) for the SP1 worker and GPU workers that start threads before their first guest; a worker
 that cannot confine itself refuses to run guests. Workers (and the witness sandboxes) also refuse
 to run guests while **any network or remote-capable FUSE filesystem, or an automount map, is
@@ -860,7 +1133,7 @@ zkminer run                   # interactive TUI
 zkminer -v run --headless     # headless; -v shows per-job claim/skip reasoning
 zkminer run --watch-only      # watch the market; claim, sign and send nothing
 zkminer stop                  # stop the running miner (drain); --keep-locks, --abandon, --force-exit, --wait
-zkminer resume-claims         # allow new claims again after the slash latch stopped them
+zkminer resume-claims         # allow new claims again after the slash latch or the daily penalty budget stopped them
 zkminer unstake 100           # request 100 HEMI back (or --all for all free stake, --cancel to undo)
 zkminer withdraw              # 7 days after an unstake: withdraw it, and any payouts the router holds
 ```
@@ -905,18 +1178,100 @@ for the GPUs it found; and when the stake-wide cap holds claims back, the dashbo
 ### ETH for gas
 
 The node admits a transaction only while the balance covers its gas limit at its fee cap, and a
-fulfil is sent with a 10M gas limit (`[chain] fulfill_gas_limit`). So the miner claims only while
+fulfil is sent with a 10M gas limit (`[chain] fulfill_gas_limit`, a floor; above 30M, the block gas
+limit, it is refused at start). So the miner claims only while
 the key's ETH covers the fulfil of every lock it holds plus one more claim (300k gas) and its fulfil,
 at today's fee; below that it holds new claims and logs `FUNDS-SHORT` in ETH, with the address and
 what to send (a `PAGE: FUNDS-SHORT` when even the locks already held are short of their fulfils).
-Keep about **0.05 ETH per lock held at once**: 10.3M gas at the 4 gwei fee ceiling the fulfil ladder
-may climb to (`[chain] fee_ceiling_gwei`) is 0.041 ETH. Without look-ahead the miner holds one lock
-per GPU; with `queue_horizon_secs` it may hold up to 3 x `max_concurrent_proofs`, so up to about
-0.15 ETH per GPU. What a job really spends is much less: its claim and fulfil use about 1M gas,
-about 0.00024 ETH at the fees `hemiprove-abi/INTERACTION_GUIDE.md` works with. `zkminer status`
-and `zkminer doctor` print the need at today's fees; `zkminer stake` refuses before sending anything
+Keep about **0.05 ETH per lock held at once** while the base fee is low, and more when it is
+high. The node checks the balance against each transaction's gas limit times its max fee, for every
+transaction of the key it holds at once, and the max fee is about 2 x the chain's base fee plus the
+tip (`[chain] fee_ceiling_gwei` bounds only the tip): 10.3M gas at a 4 gwei max fee is 0.041 ETH. The
+miner never bids a max fee above nine tenths of the balance over the gas limit (4.5 gwei for a fulfil
+at 0.05 ETH), and a fulfil whose max fee is under the base fee is not mined: in a base-fee spike,
+fund the key for 10M gas x (2 x the base fee + the tip) per lock held. Without look-ahead the miner
+holds one lock per GPU; with `queue_horizon_secs` it may hold up to 3 x `max_concurrent_proofs`, so
+up to about 0.15 ETH per GPU at a low base fee. What a job really spends is much less: its claim and
+fulfil use about 1M gas, about 0.00024 ETH at the fees `hemiprove-abi/INTERACTION_GUIDE.md` works
+with. `zkminer status` and `zkminer doctor` print the need at today's fees; `zkminer stake` refuses before sending anything
 when the ETH cannot pay the approve and the stake, and warns after a stake when the balance is below
 one claim's need.
+
+That guide is the contracts' own, kept here as it was published, and where it sends a transaction
+by hand (its manual `releaseJob` step) it shows `cast send --private-key "$PK"`. Never send with
+the prover's key that way: a command's arguments are visible to every user of the host (`ps`,
+`/proc/<pid>/cmdline`) for as long as `cast` waits for the receipt, and the key is the stake. Give
+`cast` the key through a keystore it decrypts itself: `cast wallet import <name> --interactive`
+once (it asks for the key and a password at a prompt), then `cast send --account <name> ...` with
+the rest of the guide's arguments. As the guide says, stop the miner first (`zkminer stop
+--keep-locks`): one sender per key.
+
+`[chain] fee_ceiling_gwei` (default 4) is a hard limit on the tip: no transaction of the key carries
+a priority fee above it, whatever the RPC endpoint reports. A transaction that stays unmined is
+re-sent with a higher tip, up to the ceiling and no further, each time with a max fee from the base
+fee of that moment, up to what the node admits for the balance. A fulfil stops two 12.5% steps
+below the ceiling (about 79%), so that its own release can still out-bid it; from there it is
+re-published as it is, with its max fee raised to half of what the balance still admits after the
+key's other pending transactions and one release, so that a base fee that keeps rising does not
+leave it unminable while other locks' fulfils and releases can still be sent. Transactions of one key are mined in nonce order, so
+a fulfil held there also holds every later transaction of the key: when another lock's release is
+due first (the lock nearest its deadline goes first), that release takes the held fulfil's nonce
+and the fulfil goes on at a fresh one. The self-transfers the miner sends to keep its nonces in
+order (a filler, a gap fill) are raised the same way while they stay unmined. While the going tip is
+above the ceiling (a fee spike) the miner's transactions wait, and a lock whose fulfil and release
+both wait past its deadline is slashed: raise `fee_ceiling_gwei` if you want the miner to bid
+higher in a spike, and fund the key for it (`fulfill_gas_limit` x the ceiling per lock held). A
+fulfil that reaches its top bid while the tip is still above it stops new claims and pages
+`NONCE-JAMMED` at once, with the time to act by. A fixed `[chain] gas_price_gwei` is every
+transaction's first tip, and a fulfil bids at most about 0.79 x the ceiling (3.16 gwei at
+the default), so a fixed price from about 0.7 x the ceiling up leaves a fulfil no step: it is
+never re-sent higher, and one held out by higher tips is never out-bid by its own ladder. From
+about 0.89 x the ceiling up, claims and releases have no step either: an unmined claim is given up
+after its first rung. A price at or above the ceiling also raises the ceiling to itself, so a
+fulfil is then sent at 0.79 x the price. The miner says so at start and
+`zkminer doctor` warns of it; leave `gas_price_gwei` unset, or set `fee_ceiling_gwei` to at least
+twice it.
+
+The ceiling is read at start: to bid higher in a spike, raise `fee_ceiling_gwei`, then `zkminer stop
+--keep-locks` and start again. The journal keeps each lock's finished proof (except a witness lock's,
+which is proven again from its bundle), and `~/.zkminer/lock-sends` the last fulfil and release
+signed for it. Before it sends anything, the next start sends a pending fulfil or release again as it
+was signed; the lock then goes on at that nonce, re-bid up to the new ceiling, and the nonce is never
+filled with a self-transfer.
+A keep-locks stop still releases, at the old ceiling, the locks too close to their deadline to keep
+(those releases are re-bid the same way at the next start), so stop early in a spike, and fund the
+key for the higher bids.
+
+The Keccak STARK ids send their sessions from uploader keys the miner derives from the prover key
+(one per GPU, plus one; their addresses are logged at start), and the prover key keeps them funded:
+a key below its floor is topped up to `[prover] pq_uploader_top_up_wei` (0.01 ETH). Nothing sweeps
+that ETH back, so what leaves the prover key is bounded by your figures, not by what the RPC
+reports: one transfer never brings a key above 4 times the top-up level, a key is sent at most 24
+times that level in any 24 hours (0.24 ETH per key by default), a key gets no second transfer until
+its balance, read at the first one's block, shows it, and the prover key keeps what the fulfils of
+the locks it holds need. Each transfer is recorded in `~/.zkminer/pq-seals/top-ups-<chain id>.json`,
+so a restart does not forget them. When a bound stops a top-up the miner pages and says what to do:
+`PQ-TOPUP-LIMIT` (the 24-hour total), `PQ-TOPUP-UNSEEN` (a mined transfer the key's balance does not
+show: check the RPC), `PQ-TOPUP-RESERVE` (send ETH to the prover key), `PQ-TOPUP-CAPPED` (fees above
+what four top-ups cover), `PQ-TOPUP-PENDING` (a transfer neither mined nor replaced, or unreadable,
+for ten minutes), `PQ-TOPUP-RECORD` (the record of transfers is there and cannot be read, for example
+while another program holds it open, or after going back from a newer release that wrote it in a
+newer format: nothing is sent, nor written over it, until it reads again; the page says what to do). A
+transfer the node answers with an error stays on the record unless the error refuses the
+transfer itself (nonce, fee, funds, gas): an answer such as a forwarding endpoint's timeout may come
+after the transfer was taken. Every transfer the node may have taken counts toward the 24-hour
+total, also one replaced by the miner's own self-transfers during a stall, so a long stall can use
+up the day's total without funding anything (`PQ-TOPUP-LIMIT` for up to 24 hours after). The key
+goes on with what it holds, no Keccak STARK job is claimed while
+no key can pay for a session, and a held Keccak STARK lock whose session finds no key that can is
+released at the penalty, as before when no key could be funded. You may always send ETH to an
+uploader address yourself, or raise `pq_uploader_top_up_wei`, which raises both bounds.
+Each session transaction is recorded in `~/.zkminer/pq-seals` before it is sent, and so is the
+seal a session is resumed from, so that a restart knows what is pending. A record that cannot be
+written (a full disk; on Windows, another program holding the file open) is tried again, then
+paged (`PQ-RECORD-UNWRITABLE`), and the session goes on from memory rather than give up a finished
+proof; a crash before records can be written again leaves the restart without them, and the job
+is proven again. Free space on that disk as the page says.
 
 `run --watch-only` runs every check up to the claim against the live market and logs each
 job's verdict instead of claiming it: `WATCH <job>: WOULD CLAIM at …` for a job this miner
@@ -964,6 +1319,16 @@ Worth knowing:
 - **If the miner sits idle with jobs available, suspect collateral.** Available
   collateral is `staked − locked`, and a claimed job that passes its deadline locks
   collateral permanently. This surfaces as a throttled warning at default verbosity.
+- **A job that would wait for a GPU is sized on the wait too.** A job claimed behind other work
+  (look-ahead's queue, `[prover] queue_horizon_secs`, or a backend that proves fewer jobs at once
+  here than there are GPUs, such as SP1 on a Windows host with about 100 GB of RAM) is claimed only
+  if `[prover] deadline_safety_margin` (default 1.5) times the wait and its own proof together fits
+  its window: the work ahead is an estimate too, and a GPU that runs slow is late on both. Each SP1
+  proof ahead also counts its set-up and Groth16 wrap: at least the 120 s its own window allows for
+  them, more where several SP1 proofs here may wait their turn for the shared wrap. With look-ahead
+  on, a GPU still proving a job that has run past even that margin takes no queued job until that
+  proof ends, and the jobs it holds back say "waiting for a proof running past its estimate". A
+  job waiting for its turn, or retried on another GPU, holds no GPU meanwhile.
 - **Stopping can cost locks, so choose how.** Releasing a lock costs 5% of its collateral
   at its deadline and up to 30% with the whole fulfilment window left. There are three ways
   to stop:
@@ -972,15 +1337,22 @@ Worth knowing:
   - **Keep locks**: stop claiming and exit without releasing (exit status 75), after any proof
     already being submitted lands; a lock too close to its deadline for a restart to release
     it in time is released first. That takes seconds to several minutes. The next start picks
-    the locks up from `~/.zkminer/job_journal.json`, re-proves each one that still has time,
-    and releases the rest. Use it for restarts and upgrades, and start again by the time it
-    prints (the earliest kept lock's cutoff less ~15 minutes for the restart and a release): a
-    lock left past its deadline is slashed.
+    the locks up from `~/.zkminer/job_journal.json`: it fulfils a lock whose proof was finished
+    with the journal's record of that proof (a fulfil still pending is sent again and re-bid at
+    its own nonce), proves again each other lock that still has time, and releases the rest.
+    Use it for restarts and upgrades, and start again by the time it prints (the earliest kept
+    lock's cutoff less ~15 minutes for the restart and a release): a lock left past its
+    deadline is slashed.
   - **Abandon**: release everything now, then exit.
 
   In the dashboard, `q` or Ctrl+C asks which one when jobs are held: `d` drain, `k` keep
-  locks, `a` abandon, `Esc` to keep mining. The dashboard stays open while the miner stops,
-  and `a`, `k` and `x` (force exit) still change course; a second Ctrl+C does nothing.
+  locks, `a` abandon (then `y` to confirm), `Esc` to keep mining. The dashboard stays open while
+  the miner stops, and `a`, `k` and `x` (force exit) still change course, each confirmed with
+  `y`; a second Ctrl+C does nothing. An answer that comes within 0.4 s of its question, or of
+  the key before it, chooses nothing and closes the question. Keys that arrive faster than
+  anyone types, as text pasted into a Windows console does (it sends a paste as key presses),
+  only move between tabs and type into the Logs filter: a paste never stops the miner, stakes,
+  changes a setting or acknowledges a page.
 
   From another terminal or a script, `zkminer stop` drains, `zkminer stop --keep-locks` keeps
   the locks, `zkminer stop --abandon` releases everything and `zkminer stop --force-exit`
@@ -990,9 +1362,15 @@ Worth knowing:
   **To change the config**, edit it, then `zkminer stop --keep-locks` and start the miner again
   (a supervisor with `Restart=on-failure` does that for you): the miner reads its config at start
   (only `[witness] enabled` is read again while it runs), and a keep-locks stop hands the held jobs to the next start instead of releasing them.
-  At start it scans the chain for the jobs it locked (`recovery scan: blocks A..=B` in the log,
-  progress every few chunks, and `Recovering locks` on the dashboard's status bar), then drives
-  them on. `zkminer status --locks` lists what the journal holds meanwhile.
+  On Windows save it in place (Notepad does): an editor that saves by writing a new file and
+  renaming it over the old one (Vim by default) leaves the new file without the label that keeps
+  the Low-integrity workers out until the miner finds it (before its next worker, within 2
+  minutes, `PAGE: SECRET-WAS-OPEN`).
+  At start it first drives on the locks its journal names. Then it reads the chain for jobs it
+  locked that the journal does not know, newest blocks first and a part every half minute while
+  it mines (`recovery scan: blocks A..=B` in the log, progress every few chunks, and `Recovering
+  locks` on the dashboard's status bar until all of it is read). `zkminer status --locks` lists
+  what the journal holds meanwhile.
 
   Signals, for headless and supervised runs: SIGINT (Ctrl+C) drains, a second one abandons,
   a third exits at once. A signal during a drain already under way counts as the second: a
@@ -1002,8 +1380,17 @@ Worth knowing:
   never abandon (only `zkminer stop --abandon` or `a` does); the third still exits at once.
   Closing the dashboard's terminal (SIGHUP) starts a drain if no stop was chosen, and
   otherwise changes nothing. SIGTERM, the default stop signal of systemd, `docker stop` and
-  Kubernetes, releases every held lock at once, because a supervisor kills the process
-  before any drain could finish. [`contrib/zkminer.service`](contrib/zkminer.service) sets
+  Kubernetes, starts releasing every held lock at once, because a supervisor kills the process
+  before any drain could finish. The releases go out nearest deadline first, each lock's reads
+  and send before the next lock's, but each takes some 7 requests of the endpoint's budget
+  (about 2 s at the default 4 per second): within docker's default 10 s some 4 locks are
+  released, within Kubernetes' default 30 s some 14; the rest stay held for the next start. Give
+  the supervisor a longer stop timeout if more are held, or stop the miner yourself first. A
+  claim still on its way when a stop releases the locks is
+  waited for (30 s under a supervisor, the claim's whole ladder otherwise) and then released
+  with them; one that has not been mined by then stays in the job journal and the miner exits
+  with 75: start it again, or that lock is slashed at its deadline.
+  [`contrib/zkminer.service`](contrib/zkminer.service) sets
   `KillSignal=SIGINT`, `KillMode=mixed` and a long `TimeoutStopSec`, so `systemctl stop`
   drains, and `Restart=on-failure`, so `zkminer stop --keep-locks` restarts it in place. It
   also sets `Delegate=cpu memory pids`, which gives every worker a memory ceiling, and
@@ -1027,11 +1414,58 @@ Worth knowing:
   `~/.zkminer`), narrows the container further. Restart in place with
   `docker exec <container> zkminer stop --keep-locks` (not `--wait`, which ends with the
   container); for a new image, start the new container on the same volume promptly. On
-  Windows, the workers have consoles of their own, so Ctrl+C reaches only the miner.
-  Closing the console window or shutting Windows down gives the miner only seconds, so it
-  stops as keep-locks: the locks stay held for the next start (if Windows delivers the event,
-  a lock too close to its deadline is released), and its workers end with it. Start it again
-  soon, or stop it with `zkminer stop` first.
+  Windows, the workers have consoles of their own, so Ctrl+C reaches only the miner. In a console
+  you sit at (not a service), Ctrl+C is also the copy key (Windows Terminal sends it whenever
+  nothing is selected; copy with Ctrl+Shift+C), so there the ladder goes only as fast as you
+  deliberately take it: the first Ctrl+C or Ctrl+Break keeps the locks when any are held (a drain
+  when none are; for a drain with locks held, run `zkminer stop`), presses less than a second
+  apart count as one, and releasing the locks, then a force exit, each take another press between
+  3 and 30 s after the miner said so (after a first Ctrl+C that keeps the locks, the miner waits
+  out those 30 s before it exits, so that the press can still release them). A service wrapper's Ctrl+C only ever drains, however often
+  it comes. A miner started with `start /b` (or by a program that starts it in a process group of
+  its own) in a console it shares ignores Ctrl+C, as Windows passes that on, and Ctrl+C there is
+  the foreground program's: stop it with Ctrl+Break or `zkminer stop`. In a console of its own, or
+  as a service, the miner turns Ctrl+C back on at start. Closing the console window gives the
+  miner only seconds, so it stops as keep-locks: the locks stay held for the next start (the locks
+  too close to their deadline are released first, at once, before it waits for any proof being
+  submitted, also when the window closes during a stop already under way), and its workers end
+  with it. Nothing starts an interactive miner again after that,
+  so an unattended Windows miner belongs in the service set-up (below), not in a terminal window:
+  a terminal can be closed, by you or by a program, and the locks then wait for you. Windows
+  Terminal (the default terminal of Windows 11 22H2 and 23H2, and on Windows 10 if you use it) is
+  closed by the Microsoft Store whenever it updates itself; the miner warns at start when it runs
+  in it. A close with locks held pages `LOCKS-KEPT` with the time to start again by, so the alert
+  reaches `pages.log` and the event log, not only the window that closed. A dashboard
+  that can no longer draw (its console's host process was ended, which sends no event, or it
+  failed) does not stop the miner on Windows: it carries on without it as a headless miner would,
+  mining and driving its locks, and pages `DASHBOARD-GONE`; stop it with `zkminer stop`. With
+  Low-integrity workers the miner labels its console's host, and the terminal program that started
+  it (as a service, the service host that started the miner), as it labels itself, so that no
+  worker can end them. A classic console window (Console Host) holds a program's output while a
+  selection is open, and one click in the window opens one: the miner turns QuickEdit off while it
+  runs and puts it back as it exits. On any OS a console that takes no output (the Pause key,
+  Ctrl+S, a pipe nobody reads) costs only console lines: the miner writes them from a thread of
+  its own, drops what does not fit in its queue, says how many once output flows again, and its
+  log files keep everything it logged or said from the moment logging started (its stop messages
+  and reports included; a worker's output the miner forwards on request is the console's only). Signing out, restarting or shutting Windows down ends the miner
+  without warning (Windows does not tell a program that loads its graphics libraries, as the miner
+  does, that it is shutting down): it releases nothing, its locks stay in the journal, and a proof
+  it was in the middle of counts as an interrupted one. Windows Update restarts a PC by itself.
+  Nothing starts the miner again unless you set that up: run it as the service below (it starts at
+  boot, before anyone signs in), or start it again yourself by the time `zkminer status` prints. A
+  restart of Windows does not wait for a service's drain either: Windows gives a service about
+  20 seconds (NSSM takes no longer preshutdown notice, whose default would be 10 s), so while
+  Windows is shutting down the service's stop is a keep-locks stop, which first releases each lock
+  too close to its deadline to outlast the restart and keeps the rest for the next start. Before a
+  restart you choose, `zkminer stop --keep-locks --wait`; keep automatic restarts out of the hours
+  the miner holds locks. **Shut down is not a stop for a service:** with fast startup (Windows'
+  default) Shut down from the Start menu or the power button hibernates the service miner with its
+  locks and proofs and restores it at the next power-on as if no time had passed. Each lock whose
+  deadline passed meanwhile is lost (the miner pages `SLEPT-WHILE-HOLDING` as it resumes) and it
+  carries on with the rest; Restart does stop it. Before you turn a PC off, `zkminer stop --wait`
+  as the service account, then `nssm stop zkminer`, and never start the same key on another PC
+  while this one may be switched on again. To be told when no miner is running with locks held, schedule `zkminer
+  status` (exit status 2) every few minutes; the event-log alert cannot say it.
 
   Exit status 75 means it stopped with locks still held (or by keep-locks): start it again
   well before their deadlines. A miner killed outright (SIGKILL) picks its locks up the same way.
@@ -1045,7 +1479,52 @@ Worth knowing:
   rarely waits that long, and whatever it cuts off keeps its locks. So stop the miner first
   and let it finish, or `zkminer stop --abandon`, or, for maintenance you'll be back from
   soon, `zkminer stop --keep-locks --wait && sudo systemctl stop zkminer` (within the 10 s
-  before systemd restarts it). For a Windows service, see the next point.
+  before systemd restarts it). On Windows, see the next two points.
+- **Windows: sleep, restarts, the clock and antivirus.** While the miner holds a claimed job (or
+  is sending a claim) it asks Windows not to fall asleep by itself, renews the request every
+  minute and after a wake, and withdraws it when it holds none: an idle miner lets the PC sleep
+  on its usual timer, and a sleeping miner sees no jobs. Windows ignores the request for a sleep
+  someone asks for (the Start menu, the power button, closing a lid), at a critical battery
+  level, and on a Modern Standby laptop on battery five minutes after its sleep timer. A lock
+  whose deadline passes while the PC sleeps loses its whole bond; at the wake the miner drives
+  what is left. Set Sleep and Hibernate to Never while it mines, keep a laptop open and on mains,
+  and do not mine on battery: on battery Windows runs programs at their most efficient speed, so
+  the miner claims nothing new while the PC runs on its battery (`PAGE: ON-BATTERY`; held locks are
+  still driven; `ZKMINER_MINE_ON_BATTERY=1` claims anyway), and it takes itself and its workers out
+  of Windows' power throttling. Nothing starts an interactive miner again after a restart, a
+  sign-out or a power cut: run it as the service below (it starts at boot, before anyone signs
+  in), or as a logon task for the signed-in user. Make it in Windows PowerShell without Task
+  Scheduler's defaults, which end a task after 72 hours and when a laptop goes onto battery, in a
+  task folder of your own name (any account can make a task or folder in the root first, so not
+  `\zkminer`):
+
+  ```powershell
+  $me = "$env:USERDOMAIN\$env:USERNAME"
+  $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+  Register-ScheduledTask -TaskPath "\zkminer-$env:USERNAME\" -TaskName miner -Settings $s `
+    -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $me) `
+    -Principal (New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited) `
+    -Action (New-ScheduledTaskAction -Execute conhost.exe -Argument '"C:\Program Files\zkminer\zkminer.exe" run --headless')
+  $t = Get-ScheduledTask -TaskPath "\zkminer-$env:USERNAME\" -TaskName miner
+  $t.Principal.UserId; $t.Settings.ExecutionTimeLimit   # your account; PT0S
+  ```
+
+  `conhost.exe` gives the miner the classic console, which a Windows Terminal update cannot close
+  (with Terminal as the default terminal, a console program the task starts directly may be handed
+  to it). If registering says "Access is denied", or "Cannot create a file when that file already
+  exists" and the task is not one you made before, another account took that name: pick another. Task
+  Scheduler is believed to restart a task only when it cannot be started, not when the miner
+  exits: schedule `zkminer status` as below to be told. A start made before the network is up waits
+  for the chain while it holds locks, and pages `CHAIN-UNREACHABLE` after a minute. A PC clock
+  that jumps ahead by more than a job's remaining time makes the miner release the job at the
+  penalty; a clock more than 15 hours off is not corrected by Windows itself (a dual-boot PC, a
+  dead clock battery): set it by hand (`PAGE: CLOCK-SKEW` says which way it is off). Keep your
+  antivirus on: a program it removes from `~/.zkminer\elfs` is simply never claimed, and the
+  risc0 workers write a proof's segment files masked, so no requester can put a byte pattern of
+  its choosing on the disk. If it removes or blocks the miner or a worker binary, every job of
+  that backend held is lost: restore the file, report the false positive to the vendor, and look
+  at its history after the first day.
 - **A Windows service runs as a dedicated standard user, with its key in a file.** The miner's
   workers run requesters' guest programs as the account the miner runs as, so give the miner an
   account of its own with no other rights. `zkminer run` refuses LocalSystem, LocalService and
@@ -1054,7 +1533,9 @@ Worth knowing:
   It refuses an administrator's account as a service too (UAC filters no service logon), and a
   start that cannot tell which account it runs as. `zkminer simulate`, which runs requesters'
   guests as well, refuses the same accounts.
-  `ZKMINER_DANGEROUSLY_ALLOW_PRIVILEGED_ACCOUNT=1` runs it anyway, paged at every start. An
+  `ZKMINER_DANGEROUSLY_ALLOW_PRIVILEGED_ACCOUNT=1` runs it anyway, paged at every start. On
+  Windows Server the built-in Administrator runs every program elevated by default: do not mine
+  as it, make a standard user, or use the service recipe (Windows service). An
   elevated (administrator) console is paged (`PAGE: ELEVATED`), not refused, and so is an
   administrator's OpenSSH, WinRM or PsExec logon or a "highest privileges" scheduled task (only a
   token with the SERVICE group counts as a service); an administrator's console that is not
@@ -1062,7 +1543,12 @@ Worth knowing:
   them, starting no worker, pages `PRIVILEGED-ACCOUNT` every 5 minutes, and releases each one only
   as its cutoff comes near (the release penalty is the job's flat one, 5% by default, the same as
   at once), so stopping it and starting the miner as the right account in the meantime still
-  proves them. While it holds locks it keeps the PC awake, as the miner does (`PAGE:
+  proves them, but only if that account signs with the same key: copy the key, `job_journal.json`
+  and `slash_latch.json` into its `.zkminer` first (Moving from LocalSystem, below, "Keep the
+  address"). With a new key nothing proves them: leave the refused process to release them, or
+  release them now with `zkminer run --release-held`. Stop a refused service with `nssm stop
+  <service>` (it ends at once, keeping its locks): `zkminer stop --keep-locks` exits 75, which a
+  service set to restart starts again. While it holds locks it keeps the PC awake, as the miner does (`PAGE:
   SLEPT-WHILE-HOLDING` if it did not run for minutes anyway), and it keeps the slash latch (below)
   current. `zkminer stop --keep-locks` stops it keeping what is left, `zkminer stop` (a drain)
   lets it go on releasing each lock near its cutoff and exit once none is left, `zkminer stop
@@ -1076,7 +1562,7 @@ Worth knowing:
   copy nssm.exe "C:\Program Files\zkminer\"
   cd "C:\Program Files\zkminer"
   .\nssm install zkminer "C:\Program Files\zkminer\zkminer.exe" run --headless
-  .\nssm set zkminer ObjectName .\zkminer <password>
+  .\nssm edit zkminer
   .\nssm set zkminer AppStopMethodConsole 3900000
   .\nssm set zkminer AppExit Default Restart
   .\nssm set zkminer AppExit 0 Exit
@@ -1090,6 +1576,17 @@ Worth knowing:
   New-EventLog -LogName Application -Source zkminer
   sc.exe privs zkminer SeChangeNotifyPrivilege/SeCreateGlobalPrivilege/SeIncreaseWorkingSetPrivilege
   ```
+
+  `net user zkminer * /add` asks for the new account's password at a prompt, and `nssm edit
+  zkminer` opens NSSM's dialog: on its Log on tab choose "This account", enter `.\zkminer` and
+  that password twice, and press "Edit service" (NSSM then also grants the account "Log on as a
+  service"). Do not give the password as an argument (`nssm set zkminer ObjectName .\zkminer
+  <password>`): PowerShell keeps every line typed in the administrator's history file
+  (`ConsoleHost_history.txt`), where any program the administrator runs can read it, and that
+  password is all that stands between those programs and the miner's key file. Where there is no
+  desktop for the dialog (PowerShell remoting), ask for it at a prompt instead: `$c =
+  Get-Credential .\zkminer`, then `.\nssm set zkminer ObjectName .\zkminer
+  ($c.GetNetworkCredential().Password)`, which keeps it out of the history.
 
   A local account's password expires after 42 days by default, and a service whose password has
   expired fails to log on at its next start: nothing runs, and every lock kept for that start is
@@ -1118,9 +1615,34 @@ Worth knowing:
   Install the miner, its workers and `nssm.exe` (the program the service actually starts) in a
   directory only administrators can write (`C:\Program Files\zkminer`), not in a new folder under
   `C:\`, which every local user can write to: a user who can replace any of them runs code as
-  the miner's account, key included. Keep a `--config` file there too, or in the account's own
-  `.zkminer`. `zkminer doctor` fails when any of these, or its directory, can be written by
-  anyone but SYSTEM, Administrators, TrustedInstaller and the miner's account. NSSM grants the account "Log on as a service". Its home is `C:\Users\zkminer`, so the
+  the miner's account, key included. Keep its config in the account's own `.zkminer` (`zkminer
+  init` run as the account writes it there, private to it), not in `C:\Program Files\zkminer`:
+  a file made there inherits reading for every local user and for every AppContainer (`ALL
+  APPLICATION PACKAGES`), and an AppContainer, the witness sandboxes among them, reads a file
+  its DACL grants whatever the label the miner sets, so they and every other account could read
+  the RPC URLs and the provider keys in them. A config the account does not own that others can
+  open is paged at start (`PAGE: CONFIG-READABLE`, with the `icacls` commands that make it the
+  account's and SYSTEM's alone) and fails `zkminer doctor`, witness serving's self-test fails
+  naming it, and no witness sandbox starts beside it; one the account owns is made private at
+  start. `zkminer doctor` fails when any of these, or its directory, is owned or can be
+  written by anyone but SYSTEM, Administrators, TrustedInstaller and the miner's account, or
+  stands below a directory someone else owns or may rename. `zkminer run` itself (as a service or
+  not) refuses to start with a configuration file or key file that another account, or a
+  Low-integrity process of this one, could replace, or one below such a directory, a link others
+  can re-point or a Low label (`PAGE: CONFIG-REPLACEABLE`, naming the file and the command that
+  mends it): whoever can replace the configuration chooses the RPC endpoint and the programs the
+  miner runs. With locks in the journal it does not end there: as with any refused config, it
+  drives them and claims nothing until it is mended and started again. It does so on the last
+  config that started (`~/.zkminer/last-good-config.toml`) where the configuration file itself is
+  the one refused and that copy passes the check, otherwise on the configuration as read at that
+  start with its fee ceiling and gas price held to the built-in 4 gwei; and it signs only with a
+  key from the environment, a key file that passes, or the key the locks belong to (otherwise it
+  ends the start, and the locks wait for one that can drive them). NSSM grants the account "Log on
+  as a service". On a domain PC a Group Policy that defines that right replaces NSSM's grant at
+  its next refresh, and the service then fails to log on at its next start (error 1069) with
+  every lock it kept: ask the administrator to add the account to that policy (`gpresult /h`
+  shows which one defines it). `zkminer doctor` checks the right, and a service miner pages
+  `SERVICE-LOGON-RIGHT` at start and daily when the account does not hold it. Its home is `C:\Users\zkminer`, so the
   miner keeps its `.zkminer` there; run `zkminer` commands for it as that account (`runas
   /user:zkminer cmd`, then `zkminer init`, `zkminer doctor`, `zkminer stop`). Give it its key in
   a key file (`key_source = "file"`), never in its environment: NSSM keeps `AppEnvironmentExtra`
@@ -1130,44 +1652,140 @@ Worth knowing:
   an ACL for that account and SYSTEM only, labelled unreadable to Low-integrity processes from
   its creation. A key you already give as the variable is kept with `zkminer init
   --import-env-key` (it reads the variable from its own environment or the registry, writes the
-  key file, prints its address, and deletes nothing); a plain `zkminer init` refuses while such a
-  variable is set, rather than make a new key, and `--generate-key` makes one only when asked.
-  Delete the variable only after `zkminer status` shows the same address, and consider the key
-  exposed (plan to rotate it). `init` keeps an existing key file only if it is owned by the
+  key file, prints its address and the command that deletes each copy of the variable, and
+  deletes nothing); a plain `zkminer init` refuses while such a variable is set, rather than make
+  a new key, and `--generate-key` makes one only when asked. Delete every copy only after `zkminer
+  status` shows the same address, and consider the key exposed (plan to rotate it): each is a
+  full copy of the key. The config remembers the variable's name (`imported_key_env_var`), and
+  the miner looks for copies under it, under `key_env_var` and under `ZKMINER_PRIVATE_KEY`
+  whatever the key source: one kept in your user environment (`setx`), the machine's (`setx
+  /M`) or a service's (NSSM's `AppEnvironmentExtra`) keeps the Low-integrity workers, which can
+  read each of them, from starting until it is deleted (the machine's and a service's are paged
+  as well: every user of the PC reads them), and each fails `zkminer doctor`. Every command that
+  starts a process removes those variables from its own environment first, so no worker
+  inherits one. `init` keeps an existing key file only if it is owned by the
   account (or Administrators) and its ACL grants no one but the account, SYSTEM and
-  Administrators. For a key file made another way, `icacls <file>
-  /inheritance:r /grant:r zkminer:(R,WO)` leaves only the account on it. Keep `WO`: the miner
+  Administrators (read from the file's security descriptor itself), and, as it did not write
+  it, only once you type `yes` at the terminal: another account may have put it there. For a key file made another way, `icacls "<file>"
+  /inheritance:r /grant:r "zkminer:(R,WO)" "*S-1-5-18:F"` leaves only the account and SYSTEM on it
+  (quoted as here, the line works in cmd and in PowerShell; SYSTEM is named by its SID, as it is
+  called otherwise on a Windows in another language, `Système` in French, where a name makes
+  icacls fail with error 1332 and change nothing). Keep `WO`: the miner
   labels the key file so that its Low-integrity workers cannot read it, which needs the right to
   change the file's owner (the account's own files have it). A key file it can neither label nor,
   as its owner, open to labelling is paged (`PAGE: SECRETS-UNLABELLED`) and no worker starts
-  until it is fixed. `zkminer doctor` says when the miner's account is refused or elevated,
-  which dangerous privileges it holds, when the key file cannot be labelled, and when the key's
-  variable is kept in the machine's, a service's or the user's environment; the miner's start-up
-  pages each.
+  until it is fixed. The label keeps out only the miner's own Low-integrity workers: who else may
+  read the key file is its ACL's, and a key file another account of the PC may read (a folder
+  made below `C:\` lets Users read what is made in it) is paged at every start (`PAGE:
+  KEY-FILE-READABLE`, with the `icacls` lines that fix it). `zkminer doctor` says when the miner's
+  account is refused or elevated, which dangerous privileges it holds, when the key file cannot be
+  labelled or other accounts may read it, and when the key's variable is kept in the machine's, a
+  service's or the user's environment; the miner's start-up pages each.
 
   On Windows the workers run at Low integrity. They read neither the key file, `.env`, the job
-  journal nor PowerShell's command histories (which the miner labels too: a key typed at a
-  prompt stays in them); an `env` key's variable kept in your registry environment (`setx`),
-  which they could read, keeps them from starting (`PAGE: SECRETS-UNLABELLED`, with the command
-  that deletes it). They cannot open or end the miner, nor open each other or the threads each starts; and
+  journal, the config file (whose RPC URLs may carry a provider's key) nor PowerShell's command
+  histories (which the miner labels too: a key typed at a prompt stays in them; a history on a
+  network share, with AppData redirected to a server, keeps no label that holds, so the miner
+  reads it instead: while it names the key's variable no Low worker starts, and the page gives
+  the commands that clear it; otherwise it is warned of; and where policy turns on PowerShell
+  script block logging or transcription, as DISA STIG and CIS L2 do, a key typed into PowerShell
+  is also kept in the PowerShell Operational event log, which no label closes and every account
+  that signs in here may read: for a key given as a variable the miner pages it, `PAGE:
+  KEY-IN-POWERSHELL-LOG` once for a key (the miner cannot tell whether it went through PowerShell), with the rotation and the `wevtutil cl` that clears the log, and doctor
+  says it. Never type or paste the key into PowerShell; use a key file), nor the witness
+  broker's config and key files (given a DACL that grants them to the miner and the broker's
+  AppContainer only: the broker runs at Low too, and the DACL's grant to its capability is what
+  lets it in and keeps the workers out); a copy of the
+  key's variable kept in your registry environment (`setx`), which they could read, keeps them
+  from starting, whatever the key source (`PAGE: SECRETS-UNLABELLED`, with the command that
+  deletes it). `~/.zkminer` itself is labelled too: a worker can neither list it nor hold it
+  open (which would keep the miner from saving its journal), and every file made directly in it
+  later (a `.env`, a config an editor rewrote, a restored key file) is born closed to them; its
+  `provers` keeps a label of its own that lets the workers load their libraries, so keep no
+  program directly in `~/.zkminer`. The miner looks at these labels again before every Low worker
+  and every 2 minutes: one lost since (a save that writes a new file and renames it, a restore, an
+  unpack) is put back and paged (`PAGE: SECRET-WAS-OPEN`), as a worker that ran meanwhile could
+  have read the file; rotate a key it held. `zkminer init` labels what it writes the same way.
+  `zkminer doctor` fails while one of them is unlabelled and a miner runs; with none running it
+  says it is labelled at the next start (as after an upgrade, or for a file written by hand).
+  The default key file `~/.zkminer\key`, `.env` and `~/.zkminer\config.toml` are labelled whatever
+  the config says (one left there after the key moved holds a key all the same). They cannot open
+  or end the miner, nor open each other or the threads each starts; and
   they write only where Low processes may (their temporary, cache and segment directories, which
-  the miner repairs before each Low worker it starts). What their first warm-up downloads or builds
+  the miner makes and checks before each Low worker it starts; none of them can change such a
+  directory itself, only what is in it, and one an older version's worker spoiled is set aside and
+  made again, with `PAGE: LOW-DIR-REPAIRED`). What their first warm-up downloads or builds
   in your profile (the SP1 server in `~/.sp1/bin`, the Groth16 artifacts in `~/.risc0` and
   `~/.sp1/circuits`) the miner installs itself, at Medium, before it. What they still can do: use
-  the network, see and end the processes a sibling starts (SP1's `sp1-gpu-server`) and use the
-  temporary and cache directories every Low worker shares. It fails closed: a worker that cannot
+  the network, read your other profile files that carry no such label or DACL (keep secrets out
+  of them, or label them), see and end the processes a sibling starts (SP1's `sp1-gpu-server`)
+  and use the
+  temporary and cache directories every Low worker shares, and the `inline` folder of the witness
+  proofs' segment directory (`[retention] segment_dir`; every risc0 worker's own directory is in
+  it, and nothing else there is Low-writable), where one can read or spoil another job's segments.
+  Builds before this one labelled whatever `segment_dir` or `SP1_GROTH16_QUEUE_DIR` named
+  Low-writable, the directory the miner itself is in included, and that label stays after the
+  setting is changed: a setting that names such a directory is refused at start, and if the
+  directory still carries exactly the label the miner put there, the miner takes it off (Medium
+  again, for everything below it) and says so; one no setting names any more is found when a
+  program below it is to be started, which is then refused with the `icacls ... /setintegritylevel
+  (OI)(CI)M` command that resets it. Either way delete every file in it you did not install and
+  unpack the release over it (or into a new directory): files a Low-integrity process added while
+  the label was there get the Medium label with the rest and are not told apart (a file beside a
+  program that still carries a Low label is refused). Low workers can also end your other programs
+  and read their command lines (pass no secret to a program on its command line); the miner labels
+  the terminal program around its console (and, as a service, the service host) as it labels
+  itself where it may, and one ended anyway stops the miner as a closed window does. And they
+  share your desktop: they can open windows that look like any other and, per Windows'
+  documentation, read the keyboard's state. Never type a key or a password into a window that
+  appears while the miner mines; a miner run as a service is not on your desktop. It fails closed:
+  a worker that cannot
   start at Low is never started at Medium instead; its slot proves nothing, with `PAGE:
   LOW-IL-WORKER-FAILED` naming the worker binary and its last words (`PAGE: LOW-IL-WARMUP-FAILED`
-  for one whose warm-up fails), and the miner tries it again at Low with back-off. A job whose
+  for one whose warm-up fails), and the miner tries it again at Low with back-off. Most such
+  failures pass by themselves (a slow start from a cold or busy disk or an antivirus scan, a
+  display driver update); one at every start is worth `zkminer doctor` and a report with the
+  worker's last words, not `ZKMINER_WINDOWS_LOW_IL_WORKERS=0` (below). On an AMD card,
+  close the Radeon Developer Service and AMD's profiling tools while the miner runs: the HIP
+  runtime obeys whoever serves their pipe and checks nothing, so the miner starts no AMD worker
+  (and lists no AMD GPU at its start) while that pipe is served by any program of a user's, yours
+  included (`PAGE: AMD-DEVDRIVER-PIPE`, naming the process); and a folder `sys` at the root of the
+  drive the workers run from, which no part of Windows uses, keeps the RISC Zero AMD worker from
+  starting unless only administrators could have made it (`PAGE: KFD-TREE-PLANTED`, with the
+  commands that remove it or lock it down). A lock held for such a card waits meanwhile and is
+  released at its release point. Every worker is created in a job of its own, which keeps it from
+  the desktop and the clipboard and ends what it starts; a miner started inside another program's
+  job that limits the user interface (some launchers, remote-application shells and supervisors do
+  that) cannot give it those limits: the workers then run in jobs with every other limit, and
+  `PAGE: WORKER-UI-LIMITS-OFF` says so (start the miner outside that program to have them back).
+  Microsoft documents that no such job nests under any job; Windows 11 nests it under one without
+  user-interface limits, and a Windows that follows the documentation gets the same fallback,
+  paged with its build (not tested on Windows 10 yet). A worker that cannot be created in any job
+  of its own is not started (`PAGE: WORKER-JOB-REFUSED`). The workers share one more job, which
+  keeps them at the Normal priority class and lets them use together all of the PC's logical CPUs
+  but one, so the miner always has one to itself (a worker's CPU-bound phases, SP1's execution and
+  risc0's witness generation, run up to that share slower on a busy CPU). Where Windows refuses a
+  CPU cap (Dynamic Fair Share Scheduling, on by default on a Remote Desktop session host), the
+  workers run without it and `PAGE: CPU-CAP-UNAVAILABLE` says so. A worker the miner ended that
+  does not exit (a call into a GPU driver that does not recover keeps a process from exiting) is
+  not waited for: its slot starts no new worker on that card and claims nothing until the process
+  is gone, and after 30 s that is paged (`PAGE: WORKER-UNKILLABLE`; restart the PC if it stays).
+  Out of memory to commit, Windows refuses new threads: the miner does not start a worker or a
+  Keccak STARK stage without the thread that watches it, and pages that once
+  (`PAGE: THREAD-REFUSED`). A job whose
   proof (once a worker accepted it) the miner has died in the middle of three runs in a row (a
   crash, or a guest that broke out and ended it) is released, with `PAGE: JOB-CRASH-LOOP`, rather
   than proven again, and is not claimed again for a week (nor its submitter's jobs of the same
   program for a day). No job is claimed and no proof started while the journal cannot be saved or
   `~/.zkminer`'s disk has less than 2 GiB free (`PAGE: JOURNAL-UNWRITABLE`, `PAGE: DISK-LOW`):
-  a proof whose start is not recorded would never reach that limit. If a zkVM
-  works on your card only at Medium, `ZKMINER_WINDOWS_LOW_IL_WORKERS=0` runs every worker at
-  Medium, where a guest that breaks out can read the key: it is paged at every start (`PAGE:
-  MEDIUM-WORKERS`) and `zkminer doctor` warns. The workers hold one rarely granted group of your
+  a proof whose start is not recorded would never reach that limit. A lock already held waits for
+  room, except within about 22 minutes of its cutoff, where waiting could only release it: it is
+  proven if its start can still be recorded (a few kilobytes). A proof start whose save fails once
+  the proof is running is saved again every 30 s until it is on disk.
+  `ZKMINER_WINDOWS_LOW_IL_WORKERS=0` runs every worker at Medium, where a guest that breaks out
+  reads the key: a last resort for a zkVM shown to fail at Low at every start on your card, never
+  a remedy for a failed start; it is paged at every start (`PAGE: MEDIUM-WORKERS`) and `zkminer
+  doctor` warns. The workers hold one rarely granted group of your
   token deny-only (`This Organization`, else the authentication package's, `LOCAL` or `Local
   account`), which keeps them out of the witness sandboxes' processes as they are created; if a
   worker fails on your host for want of it, `ZKMINER_WORKER_KEEP_MARKER=1` starts them with your
@@ -1178,11 +1796,19 @@ Worth knowing:
   worker can read an unlabelled copy through the snapshot: the key file as it was between `zkminer
   init` and the first run, an old `.env`, a PowerShell history from before the miner labelled it,
   or `NTUSER.DAT` from while a `setx` copy of the key's variable existed. At start (and in
-  `zkminer doctor`) the miner looks at the snapshots of those files' drive: an unlabelled copy of
-  the key file, or an unlabelled `.env` or history copy, or a snapshot hive's `Environment`, that
-  names the key's variable (it looks for the name only) keeps the workers from starting (`PAGE:
-  SECRETS-IN-SNAPSHOT`); a copy it cannot check is only paged (`PAGE: SNAPSHOT-UNCHECKED`) and
-  warned of. To remove them, as an administrator: `vssadmin list shadows` shows each snapshot's
+  `zkminer doctor`) the miner looks at the snapshots of those files' drive: a copy of the key
+  file a Low process can read (no label, or the label builds before this release set: no-read-up
+  without no-execute-up, which a Low process reads through an execute mapping), `~\.zkminer\key`
+  included whatever the config says now (a key moved from there left its copies), or such a
+  `.env` or history copy that names the key's variable (it looks for the name only, in plain text
+  and in UTF-16, which PowerShell's `>` writes), or a snapshot hive (or its `.LOG1`/`.LOG2`) that
+  holds a value of that name, even one deleted since whose bytes stay in the file, keeps the
+  workers from starting (`PAGE: SECRETS-IN-SNAPSHOT`); a copy it cannot check is only paged
+  (`PAGE: SNAPSHOT-UNCHECKED`) and warned of. An open copy of the config with an RPC URL that carries
+  a credential (user information, a query, or a token-like path segment such as `/v2/<key>`; the
+  built-in public endpoints carry none), or of a witness broker file from before the miner gave it its DACL, may hold a provider's
+  key, never the signing key: it is paged (`PAGE: PROVIDER-KEYS-IN-SNAPSHOT`, and a doctor
+  warning) and the workers start; replace the key at the provider, or delete the restore points. To remove them, as an administrator: `vssadmin list shadows` shows each snapshot's
   id and its "Shadow Copy Volume" (the `HarddiskVolumeShadowCopy<N>` device the page names), and
   `vssadmin delete shadows /shadow={id}` deletes one (or System Protection > Configure > Delete,
   which deletes every restore point of the drive). Those restore points are then gone. A key that
@@ -1191,7 +1817,8 @@ Worth knowing:
 
   Moving from LocalSystem: a miner started in the new account's home does not see the old
   journal (`C:\Windows\System32\config\systemprofile\.zkminer\job_journal.json`), so locks still
-  held there are never driven. Drain them first, from an administrator console:
+  held there are never driven, unless a miner signs with the old key (its recovery reads them from
+  the chain). Drain them first, from an administrator console:
 
   1. `nssm set zkminer AppExit 0 Exit` and `nssm set zkminer AppExit 130 Exit`, so that the
      miner's stop stops the service instead of restarting it.
@@ -1205,15 +1832,19 @@ Worth knowing:
   4. Move the key, or leave it behind; never delete the old copy before one of these is done:
      - **Keep the address.** As an administrator, copy
        `C:\Windows\System32\config\systemprofile\.zkminer\key` to `C:\Users\zkminer\.zkminer\key`
-       and run `icacls C:\Users\zkminer\.zkminer\key /inheritance:r /grant:r zkminer:(R,WO)
-       SYSTEM:F`. For a key in `AppEnvironmentExtra`, run `zkminer init --import-env-key` as the
-       account instead (it reads the service's environment). Then `zkminer doctor` as the account
-       must show the same address as before; only then delete the old copy.
+       and run `icacls "C:\Users\zkminer\.zkminer\key" /inheritance:r /grant:r "zkminer:(R,WO)"
+       "*S-1-5-18:F"` (SYSTEM by its SID). For a key in `AppEnvironmentExtra`, run `zkminer init --import-env-key` as the
+       account instead (it reads the service's environment). Copy `slash_latch.json`,
+       `job_journal.json` (step 3 left it holding nothing) and `logs\pages.log` from the old
+       `.zkminer` to the new one too: the slash latch is the home's, and a key that arrives with
+       no record of it, while the chain counts a slashed lock of it, starts with claims stopped
+       until `zkminer resume-claims`. Then `zkminer doctor` as the account must show the same
+       address as before; only then delete the old copy.
      - **Rotate.** While still LocalSystem, `psexec -s ... unstake --all`, `withdraw` 7 days on,
        move the HEMI, and only then delete the old copy; give the new account a new key
        (`zkminer init --generate-key` as the account).
-  5. Only then change the account (`nssm set zkminer ObjectName .\zkminer <password>`) and
-     `nssm start zkminer`.
+  5. Only then change the account (`nssm edit zkminer`, Log on tab, as above: the password is
+     typed into the dialog, not on a command line) and `nssm start zkminer`.
 
   A LocalSystem service upgraded in place to this build while it holds locks does not prove
   them: it holds them and releases each one near its cutoff (above), then exits with the refusal
@@ -1224,8 +1855,11 @@ Worth knowing:
 
   A service wrapper's stop (NSSM sends Ctrl+C, then kills the process after its timeout) starts
   a drain: keep NSSM's timeout long enough for one (`AppStopMethodConsole` above), or run
-  `zkminer stop --wait` (as the service account) first. To upgrade: `nssm stop zkminer` (it
-  waits for the drain), replace the files, `nssm start zkminer`.
+  `zkminer stop --wait` (as the service account) first. Under a service logon a Ctrl+C is only
+  ever a drain request: one that comes while a stop is already under way (`nssm stop` after
+  `zkminer stop`, a restart of Windows during a drain) changes nothing, where an interactive
+  miner's second Ctrl+C abandons; `zkminer stop --abandon` still releases everything. To
+  upgrade: `nssm stop zkminer` (it waits for the drain), replace the files, `nssm start zkminer`.
 - **Back the key up, but not as a plain file in a synced folder.** The key file is the only
   copy: stake and payouts belong to it. Put the key in a password manager, or copy the file to a
   removable drive you keep offline, and label that copy (a bare key file says nothing of what it
@@ -1233,32 +1867,87 @@ Worth knowing:
   and keeps old versions and deleted files for weeks, and on Windows a plain copy there has no
   label keeping the Low-integrity workers from reading it. `zkminer init` refuses to make a key
   file inside OneDrive (`%OneDrive%`, `%OneDriveCommercial%`), Dropbox, Google Drive, iCloud
-  Drive or Nextcloud folders, and `zkminer doctor` fails one that is there.
+  Drive or Nextcloud folders, or (Windows) any folder a sync client registers, such as the
+  SharePoint and Teams libraries OneDrive syncs; `zkminer doctor` fails one that is there, and
+  `zkminer run` pages it (`PAGE: KEY-IN-CLOUD-FOLDER`) when a key file was moved there later.
+- **Windows: a profile of the account's own.** `zkminer init` and `zkminer run` refuse a
+  temporary profile (Windows signs in with one when the account's own cannot be loaded, and
+  deletes it at sign-out: the key and the journal of held locks are in the real profile) and a
+  mandatory one (every change discarded at sign-out); for a roaming profile they warn, and doctor
+  too: the key file, the config, `.env`, the journal and some 20 GB of proving artifacts go to
+  the profile server and every PC the account signs in to. Run the miner as a local account
+  (the service set-up above), or have `.zkminer;.sp1;.risc0;.cache` added to "Exclude
+  directories in roaming profile".
 - **The journal belongs to one key.** `~/.zkminer/job_journal.json` records the address whose
   locks it holds. A miner started with another key while it holds locks refuses to start
   (`PAGE: KEY-CHANGED`): start it with the old key to drive them, or pass `zkminer run
   --forget-foreign-locks` to give them up (each is slashed at its deadline unless that key
-  drives it). `zkminer init --force` keeps the config's key settings unless given a key option.
+  drives it; those are the old address's losses, and do not stop the new one's claims as a slash
+  of its own does). Each entry also records the chain and router it was claimed through: a miner
+  started with a config for another deployment pages `JOURNAL-OTHER-DEPLOYMENT` and leaves those
+  entries as they are (it neither drives nor drops them; each is slashed there at its deadline
+  unless a miner with that deployment's config drives it), and `zkminer init` refuses to point the
+  home at another network while they are live. An entry written before entries recorded their
+  deployment is kept as unknown until its recorded deadline passes, then dropped with a log line,
+  again without counting as a lock lost. Use a home of its own for each deployment. `zkminer init
+  --force` keeps the config's key settings unless given a key option.
 - **One miner per key.** Two miners on one key drive the same locks and replace each
   other's transactions. `run` holds `~/.zkminer/miner.lock`, so a second one from the same
   home refuses to start (including while the first is still draining); it can't see one in
-  another home or on another host. `--watch-only` takes no lock.
+  another home or on another host. `--watch-only` takes no lock. Do not delete the lock file: on
+  Windows it cannot be deleted or renamed while a miner holds it (the file is in use by
+  zkminer.exe). An account with no home directory (no user profile) is refused at start rather
+  than given the current folder for its lock, journal and stop requests.
+  A miner in another home or on another host (a second PC, a cloned virtual machine or disk) is
+  noticed when recovery finds a lock of the key that this home's journal does not record and
+  that this miner cannot have claimed: one claimed while it ran (it records every claim before
+  sending it), or any while its journal is a copy from another machine (the journal is stamped
+  with the firmware's system UUID on Windows, `/etc/machine-id` on Linux: a snapshot of the same
+  machine restored keeps it, a clone does not; macOS has no stamp). Such a lock is neither proven
+  nor released here, and `PAGE: SECOND-SENDER` stops new claims until `zkminer resume-claims`;
+  locks the journal records are still driven. Stop the other miner. If none runs (the home was
+  moved, or restored from a copy), start once with `zkminer run --adopt` before the cutoff the page
+  names: the locks of the key claimed before that start are then taken up, and the journal becomes
+  this machine's (locks claimed while it runs are still judged: `--adopt` acts once). A journal
+  stamped by another machine is a copy of the home: its locks are neither proven nor released
+  (a `zkminer stop` releases none of them) and nothing is claimed, `PAGE: SECOND-SENDER` with
+  their cutoffs, until recovery has read the chain's history and found no lock of the key the
+  journal does not record; then it is taken as this machine's (a moved home) and its locks are
+  driven. A copy of a miner that is still running stays idle: stop it.
 - **`PAGE:` lines need a human.** They say claiming has stopped (the deployment or proof
   system failed its check, the protocol is paused, the clock is off, funds are short) or a
   lock is at risk. The dashboard shows them; headless, they go to stderr. Either way `zkminer
   run` also keeps its log in `~/.zkminer/logs/zkminer.log.<date>` (a file per UTC day, two weeks; worker output
   stays out of it) and every page in `~/.zkminer/logs/pages.log` (1 MB and one `.1`), with URLs
-  cut to their host in both (an RPC URL's key never reaches a file). On Windows each page also
+  cut to their host in both (an RPC URL's key never reaches a file). Neither stops the miner when
+  it cannot be written: a log file that cannot be opened (another program holds today's file
+  open, the folder is not writable) is paged (`LOG-FILE-UNWRITABLE`) and tried again every
+  minute; a page `pages.log` cannot take is marked in the log file, raises one
+  `PAGE: PAGES-UNWRITABLE`, and the next page written there follows a `PAGES-LOST` line that says
+  how many it missed; a `pages.log` a reader holds open is not rotated but appended to, up to
+  4 MB, until it can be. A page is a log line whose
+  message starts with `PAGE`, right after the timestamp and the `WARN` or `ERROR` level. A log
+  line may also quote what a worker or an RPC sent, and that text can hold the words `PAGE:`.
+  Every log event is written as one line (a line break or other control character inside it
+  becomes a space, and a line is cut at 16,384 characters), so quoted text never starts a line
+  of its own, but a search for `PAGE:` anywhere in a line still matches it. So alert on
+  `pages.log`, which holds only the miner's own pages, or on `zkminer status` (below), not on a
+  search of stderr, the journal or `service.log`; a rule that does read those must match `PAGE`
+  at the start of the message. On Windows each page also
   goes to the Application event log, source `zkminer`, at most once per code every 5 minutes,
-  with a fixed event id per code (`SLASHED` 100, `LOCK-LATE` 101, `JOB-CRASH-LOOP` 106,
-  `SECRETS-UNLABELLED` 110, `PRIVILEGED-ACCOUNT` 111, `PASSWORD-EXPIRES` 117, `STAKE-DROP` 140,
-  `SLEPT-WHILE-HOLDING` 141, `STAKE-REQUEST` 142, others 199; see
-  `crates/zkminer-cli/src/logging.rs`): a Task Scheduler task "On an event" (log Application,
-  source zkminer) or a monitoring agent can alert on them. `zkminer status` prints the last ten
+  with a fixed event id per code (every code that has one is in
+  [Page event ids](#page-event-ids-windows); any other code is 199). Alert on every event of
+  source `zkminer` (a Task Scheduler task "On an event", log Application, source zkminer, no event
+  id; or a monitoring agent's rule), not on a list of ids: a new code is not on your list. `zkminer status` prints the last ten
   pages and exits 2 while one is unacknowledged or locks are held with no miner running to drive
-  them (0 otherwise, 1 when it cannot run); `zkminer status --ack` acknowledges the pages shown.
+  them, also once their cutoffs have passed (they are being slashed unless settled: start the
+  miner, which clears what was settled) (0 otherwise, 1 when it cannot run); `zkminer status --ack` acknowledges every page up to the latest,
+  and first prints, beside the last ten, each earlier one not acknowledged yet (the latest of each
+  code, with how many more of it there were).
   The dashboard keeps each page of the run as a red line on every tab until `A` acknowledges it,
   in the same `pages.ack` (so `zkminer status` then counts it acknowledged too, and the reverse).
+  A page is stamped after the last acknowledgement even when the PC clock was set back since, so
+  a corrected clock never makes a new page count as acknowledged.
   The NSSM recipe above keeps the service's own stdout and stderr in the account's
   `.zkminer\logs\service.log` (a start-up error or a refusal is said there only), rotated at 10
   MB while the miner runs too (without `AppRotateOnline 1` NSSM rotates only when the service
@@ -1269,22 +1958,57 @@ Worth knowing:
   that does not rotate them while it runs, and of an unregistered event source.
   `PAGE: CHAIN-UNREACHABLE` says no chain read has succeeded for a minute while locks are held
   (repeated every 5 minutes): fulfils and releases go through the same RPC, so the locks can be
-  neither proven nor given back until it returns. `PAGE: LOCK-AT-RISK <job>` follows for each lock
+  neither proven nor given back until it returns. With no lock held it pages after 10 minutes
+  awake (a sleep of the PC is no outage), then hourly: nothing is at stake, but the miner claims
+  nothing until a read succeeds. `PAGE:
+  LOCK-AT-RISK <job>` follows for each lock
   whose cutoff comes inside its release margin meanwhile. The dashboard's link badge shows the age
   of the last chain read (`STALE`, then `DISCONNECTED` after 2 minutes). On Windows, where a Low
-  worker has the network, an outage of 10 minutes with locks held also checks the sockets each
-  worker holds (its job's processes included). Only a worker holding more than 8 TCP or 4 UDP
+  worker has the network, an outage of 10 minutes (awake, with no lock held), locks held or not,
+  also checks the sockets each
+  worker holds (its job's processes included; TCP sockets that are only bound count too, from the
+  table `Get-NetTCPConnection` shows as `Bound`). First the miner binds one TCP port of its own:
+  if none is free, this PC's ephemeral ports are gone, which no link outage does: the workers
+  holding sockets past the limits are stopped, busy or not; if none of them does, no proof is
+  stopped (another program, of any account, holds them, which the miner cannot stop), unless the
+  only-bound sockets could not be counted, when every worker is. `PAGE: PORTS-EXHAUSTED` says
+  which, with the command that names the holder.
+  Otherwise only a worker holding more than 8 TCP or 4 UDP
   sockets after its first 2 minutes is stopped, busy or not: `PAGE: WORKERS-RECYCLED` names the
   slot, its pids and its sockets. It starts again on demand, and a proof stopped this way is
   retried without counting against its job or card (twice per job at most). When no worker holds
   sockets, no proof is stopped (only idle workers), and `PAGE: CHAIN-UNREACHABLE` says the link
   or the RPC is down. Checks repeat at least 30 minutes apart, the gap doubling with each recycle
-  in the last 24 hours up to 4 hours. `ZKMINER_RECYCLE_TCP_MAX`, `ZKMINER_RECYCLE_UDP_MAX` and
+  in the last 24 hours up to 4 hours; a worker found holding sockets waits only 30 minutes after
+  the last such stop. `ZKMINER_RECYCLE_TCP_MAX`, `ZKMINER_RECYCLE_UDP_MAX` and
   `ZKMINER_RECYCLE_GRACE_SECS` change the limits.
+  `PAGE: MINER-TASK-DIED <task>` says one of the miner's own long-lived tasks (`brain`, `refresh`,
+  `chain-monitor`, `monitor-events`, `chain-watch`, and `pq-uploader-funding`, which keeps the
+  Keccak STARK uploader keys funded) ended by itself, which only a defect in the
+  miner does. The miner then stops to be started again: no new claims, the proofs in flight are
+  finished and fulfilled, the locks nothing works on any more are kept (one too close to its
+  deadline to survive a restart is released, as in a keep-locks stop), and it exits with 75. A
+  service with `Restart=on-failure` starts it again, and that start takes the kept locks up
+  again; without one, start it again yourself (its last lines say by when). `PAGE: MINER-PANIC`
+  reports any panic in the miner and where it happened (the same place at most every 10
+  minutes). A job whose task panicked (its proving thread included) is handed back to the
+  recovery pass and proven again, and is released with `PAGE: JOB-CRASH-LOOP` if its task panics
+  three times; a panic because Windows refused the miner a new thread (the commit limit) is not
+  counted against the job. A panic in the miner's own start or stop ends the process within 10
+  seconds (exit code 101): a service starts it again, otherwise start it yourself. Please report
+  either page.
   `PAGE: ESTIMATE-OVERRUN <card>` says jobs claimed on that card's benchmark rate overran their
   cutoff (a release penalty each) after its learned rate had refused them: the card is proving
   slower than benchmarked (a VRAM spill, heat, a smaller shard size). For the next 6 hours claims
   for it are sized on the learned rate; re-run `zkminer benchmark` once the cause is fixed.
+  `PAGE: FULFIL-REVERTED` names a lock whose fulfil was mined and reverted, and so were the two
+  sent after it, with nothing the miner could act on: the RPC returned no reason for the revert, or
+  the reason was the verifier's refusal while the Registry's state could not be read. A mined
+  revert leaves nothing pending, so each further send is a new transaction that pays its gas;
+  the miner sends no fourth. It keeps the lock, reads the reason again every 30 seconds and acts
+  on one it can read, and otherwise releases the lock at its release point (the release
+  penalty, 5% by default). Check that the endpoint answers `eth_call` at a recent block and
+  returns revert data. The count is kept in memory: a restart allows the lock three more.
 - **After a slash the miner stops claiming until you say so.** `PAGE: SLASHED` says a lock of
   this prover was slashed (the on-chain `jobsSlashed` rose, the staking contract's `StakeReduced`
   event marked a reduction as a slash, a lock ended past its deadline with no release of ours on
@@ -1300,6 +2024,35 @@ Worth knowing:
   still fulfilled or released. The page repeats every 30 minutes while it holds; `zkminer status`
   shows it and exits 2, `zkminer doctor` fails on it, and the dashboard shows `SLASHED`. Find out
   why the lock was lost (the link, the RPC, the card) before resuming: see the cut-off point below.
+  The record is the home's, one entry per chain and key, and losing it resumes no claims that a
+  slash the chain counts stopped (a `STAKE-DROP` trip of a key the chain counts no slash of is
+  lost with the file, so copy it when you move): a
+  `slash_latch.json` that cannot be read (or that a newer zkminer wrote) holds every chain and key
+  of the home, and the miner does not write over it; `resume-claims` then moves it aside (to
+  `slash_latch.json.unusable-<time>`, kept) and writes a clear one, after which a key whose chain counts
+  a slashed lock trips again at its next reading (no record of it) and needs a second `resume-claims`. A key with no record in the
+  home (a new home, a key moved from another account or PC, a deleted record) trips at the first
+  reading if the chain already counts a slashed lock of it, since nothing here says whether that
+  slash was looked into: when you move a miner to another home, copy `slash_latch.json` with the
+  key. `PAGE: LATCH-MARK-MOVED` says the block the latch last read was far ahead of what the
+  endpoint now serves (a reset test chain, a fork, a wrong answer): check `[chain] rpc_url`.
+- **The daily penalty budget.** A release is not a slash, so the latch lets it through; but a
+  requester whose jobs measure clean and fail after the claim can force one release after another,
+  each costing 5% of a lock of up to half the stake. The same record counts every penalised release
+  of this miner (whatever its cause: a proof that failed, too little GPU or host memory, a stage
+  after the proof, a crash loop, a stop that releases) over the last 24 hours. The first one of a
+  day is paged (`PAGE: RELEASE-PENALTY`). When they come to `[prover] daily_penalty_budget_fraction`
+  of the stake (default `0.1`, a tenth; `0` stops at the first, `1` sets no bound), `PAGE:
+  PENALTY-BUDGET` says so and new claims wait, across restarts, until the penalties of the last 24
+  hours fall under it again or `zkminer resume-claims` (which then counts from that moment). Locks
+  already held are still proven, fulfilled or released. A release whose penalty could not be read
+  is read again from the router's events; still unread after an hour, it counts as 2.5% of the
+  stake. When the budget is reached on `[prover] penalty_budget_days_before_stop` days in a row
+  (default 3; `0`: never), claiming stops until `zkminer resume-claims` (`PAGE: PENALTY-BUDGET`).
+  `zkminer status` and `zkminer doctor` show the day's count. The post-claim failure holds (a
+  submitter whose job failed after the claim, a program that failed for two submitters, the hour's
+  hold after three programs failed) are kept in the same file, so a restart no longer clears them;
+  `zkminer resume-claims` does (after your own cards failed, for instance).
 - **Drain before an upgrade that changes the `sys_rand` rule.** risc0 guests' randomness is a
   public function of the program and input (`crates/zkminer-prover-protocol/src/sys_rand.rs`), so
   a measurement and the proof after it agree on any host, and no key needs keeping (an old
@@ -1318,7 +2071,9 @@ Worth knowing:
 - **One job locks at most half the stake, and so do one program's and one submitter's jobs
   together.** A submitter chooses a job's collateral rate (up to 500%) and its maximum price, and a
   forced release burns a share of what is locked. The cap is `ZKMINER_MAX_JOB_COLLATERAL_FRACTION`
-  (default `0.5`; `0` turns it off) of the total stake, but never less than the deployment's
+  (a fraction: default `0.5`, `0.05` for 5%, `0` turns it off; any other value, such as `5`
+  meant as 5%, is not taken: the miner warns, `zkminer doctor` fails, and the cap is 5% until it
+  is fixed) of the total stake, but never less than the deployment's
   per-job floor (`MIN_COLLATERAL_AMOUNT`, 100 HEMI on 743111), so a stake of 100–199 HEMI can still
   claim one job (the miner says so once at startup). A job whose collateral at its maximum price is
   over the cap is set aside, not claimed; one that would take the jobs of its program, or of its
@@ -1336,6 +2091,13 @@ Worth knowing:
   locked figure (while that read is fresh) plus the claims that figure does not show yet, so locks
   not yet found again after a restart count too. A job that would take them over the cap waits. `zkminer status` and the startup log show
   the cap in HEMI.
+- **Anyone can assign a job to this miner.** A requester may name one prover for a job with no
+  journal binding, and only that prover can ever lock it, again after every release. With the
+  default settings such a job is claimed on its merits like any other. With `[chain]
+  claim_predicate_jobs = false` (journal-bound jobs, which is every open-market job, turned off)
+  the miner claims a job assigned to it only when the job's submitter is listed in `[chain]
+  assigned_job_callers = ["0x…"]`. The list is empty by default, so a miner that turned the open
+  market off does not work for whoever names it: list the addresses you submit your own jobs from.
 - **A miner cut off from the chain is slashed for every lock it holds.** A lock that is neither
   fulfilled nor released by its deadline (plus grace) is slashed in full, and the miner reaches the
   chain through one `[chain] rpc_url`. A submitter can single a miner out (a job assigned to it, or
@@ -1348,6 +2110,42 @@ Worth knowing:
   not clear it while the cause is still there. Neither stops the slash itself. Stake only what you
   accept losing, lower `max_locked_stake_fraction` on a link a booter can saturate, and prefer a
   DDoS-protected host with an RPC endpoint you trust.
+- **The chain endpoint is trusted.** Job terms, receipts, the stake and what the slash latch
+  watches are all read from `[chain] rpc_url`, and a claim names only the job and two price
+  floors. An endpoint that lies, or anyone on the path of a plain `http://` one, can therefore
+  cost the whole stake and the key's ETH, not the capped share of one round. Use an endpoint you
+  run or a provider you trust, over `https://` (SECURITY.md, "Known limits").
+- **The miner checks a proof before it uses it.** A RISC Zero Groth16 proof is verified in the
+  miner's own process, for the job's program and the journal it came with. One that fails is a
+  failed attempt of its card ("refused by the miner's own check" in the log): that card's worker
+  is restarted, the job is proven again on another card, and nothing is sent for it. An SP1 seal
+  is held to its size and prefix only (SECURITY.md, "Known limits").
+- **A fulfil does not carry the job's input.** Every fulfil is sent as `fulfillJobHashed`: the
+  requester's `inputData` (up to 64 KiB) stays out of the transaction and only its hash travels.
+  While Hemi's batcher is throttled the sequencer leaves a transaction above its per-transaction
+  DA cap out of its blocks, and every later transaction of the same key with it. So a fulfil of
+  the ordinary size (about 600 estimated DA bytes) is sent as before; a larger one (a long
+  journal, long callback or verifier data) goes out only as the key's highest pending nonce, is
+  held while the throttle would leave it out, and is replaced at its nonce if it stays unmined
+  (docs/witness-construction-jobs.md §5.5). What these rules read never holds a first send back
+  for long: the size estimate and the batcher backlog reading together wait at most 5 seconds
+  (never into the time the fulfil's last attempt needs), and what is not read by then counts as
+  unknown, which sends; the rest of the backlog is read in the background, at the lowest
+  priority. A reading cut off that way is no reason to replace a fulfil already sent either: it
+  is read again at the next attempt. A replaced fulfil is sent again once a complete reading
+  shows the throttle would take it (a witness job's fulfil also needs the safe-head lag back under
+  ten minutes), or after 50 blocks. The estimate carries no byte of the proof
+  (the seal is sized with its proof replaced by filler of its length), and when the endpoint
+  cannot give one, a fulfil no longer than an ordinary one is still treated as ordinary. A high
+  safe-head lag (a batcher that has not posted for ten minutes) replaces a large inline fulfil
+  only when the backlog reading does not show the throttle would take it, and does not hold back
+  its re-send once a reading shows that. The size of an ordinary job's fulfil does not keep it
+  from being claimed (the router's own limits apply: a journal of at most 32,768 bytes): if the
+  batcher stays throttled for the whole of such a job's window, its large fulfil is not mined
+  and the lock is released at the penalty, without holding up the key's other transactions.
+  Witness jobs are held to `[witness] fulfil_da_cap_bytes` when they are claimed. With
+  `ZKMINER_SKIP_CODE_PINS=1`, or for a lock driven before the deployment has passed its check,
+  the full `fulfillJob` is sent, as it was.
 - **SP1 jobs are sized by gas** (protocol 15): SP1's measured cost weights precompiles (keccak,
   sha, bigint) by what they cost to prove, where the instruction count counted each as one.
   Benchmarks saved by an older miner count SP1 instructions per second, which is close for code
@@ -1357,15 +2155,29 @@ Worth knowing:
   stages gigabytes there, which on a tmpfs would be RAM the miner does not count. Each worker has
   a directory of its own (mode 0700): `<segment_dir>/inline/<pid>-<start>` when `[retention]` is
   configured, beside the witness proofs', else `~/.zkminer/risc0-segments/<pid>-<start>`
-  (`~/.zkminer` may be a link of yours to a directory of yours, on another disk). Keep room there:
+  (`~/.zkminer` may be a link of yours to a directory of yours, on another disk; at every start
+  the miner makes that directory yours alone, as Linux makes it 0700: on Windows owner and
+  protected ACL of your account, SYSTEM and Administrators, since a folder made below a disk's
+  root lets every account of the PC change it, and it refuses to start when that cannot be done,
+  saying why). Keep room there:
   an inline risc0 job is claimed only while its segments (estimated at 4 bytes per sized cycle)
   fit beside those of every proof planned or running, witness ones included, with 1 GiB to spare,
-  and a worker does not start a proof with under 1 GiB free. A proof that fails while the disk
-  has no room for its segments (a full disk or quota) is this host's failure: it is not held
-  against the job's program or submitter. Each proof empties its directory, and a worker that was
-  killed has its directory removed when the next one starts. That sweep tells a live worker by
-  its pid and start time in `/proc`. On another OS it cannot, and keeps every directory: remove a
-  killed worker's by hand. Workers that share one home from different pid namespaces (containers)
+  and a worker does not start a proof with under 1 GiB free (Windows included). A proof that fails
+  while the disk has no room for its segments (a full disk or quota) is this host's failure: it is
+  not held against the job's program or submitter, and the job waits for room, not counted as an
+  attempt, for up to 5 minutes in all (past that its attempts count again; a job released for it
+  is paged as the host's). The same goes for
+  an SP1 proof on Windows when the volume of the workers' temporary directory has under 1 GiB free,
+  judged the same way (below): only a volume already that short as the attempt began.
+  Whose a disk-full failure is goes by when the disk ran short: short already as the attempt began,
+  it is this host's; with room then (for its segments beside every other proof's and 1 GiB) and
+  short by its end, it is the job's, as a guest that broke out of its worker and filled the disk
+  would make it (what the page file grew by meanwhile counts as this host's). So keep other
+  programs from filling the segment disk while proofs run: that too reads as the job's. Each proof
+  empties its directory, and a worker that was killed has its directory removed when the next one
+  starts. That sweep tells a live worker by its pid and start time (`/proc` on Linux, the
+  process's creation time on Windows). On another OS it cannot, and keeps every directory: remove
+  a killed worker's by hand. Workers that share one home from different pid namespaces (containers)
   cannot see each other and would remove each other's: give each its own home, or its own
   `[retention] segment_dir`.
 - **A card that proves nothing says why.** At startup the log lists, card by card, whether
@@ -1373,7 +2185,21 @@ Worth knowing:
   found (with the directories searched) or isn't executable, a card the build has no GPU code
   for, too little VRAM. The ones that need attention also go to the dashboard's activity log.
   `zkminer doctor` prints the same table on demand, with the config, chain, gas and stake
-  checks, and starts nothing.
+  checks, and starts nothing. A zkVM with no prove worker up here (every card refused, its
+  worker declined, or each of its workers set aside for 5 minutes after 3 failures in a row) gets
+  none of its jobs claimed, though its measure workers may still be up ("no worker here proves
+  it" on the job's row). A failure here is a worker that does not start, or one that dies, or
+  stops answering and is killed by its watchdog, in a proof before it completes one (a card
+  whose driver hangs: from the second such proof in a row it pages `CARD-HUNG`; restart the
+  display driver, Win+Ctrl+Shift+B on Windows, or the PC, and keep Windows' GPU hang recovery,
+  TDR, on). Each time in a row a card is set aside again with no proof completed between, it
+  stays out twice as long, up to 2 hours. After that time the miner starts a fresh worker on the
+  card by itself, within about 30 seconds, and the card takes new jobs again only once that worker has started; a
+  benchmark run does not bring a card set aside back early. A lock already held whose only cards
+  are set aside waits for one to come back (no attempt spent, its submitter not marked), and is
+  released before its deadline if none does. When that is true of every zkVM the miner serves it claims nothing and
+  pages `nothing on this host can prove a job this miner claims`, at start and again each time
+  it happens while it runs; locks it already holds are still driven to a fulfil or a release.
 - **11 GB NVIDIA cards prove SP1 too** (measured on an RTX 2080 Ti): at the smaller shard size,
   from about 9.3 GiB free, at 3.3M cycles/s. SP1's server now carries code for RTX 20 series
   (Turing) cards as well.
@@ -1387,9 +2213,11 @@ Worth knowing:
   part-way and lose its lock. A 12–16 GB NVIDIA card
   gets none either while `SP1_GPU_DROP_LDES` or `SP1_GPU_RECOMPUTE_FIRST_LAYER` is set to `0`:
   that switches off the server memory savers the figures above were measured with. An SP1 proof
-  that runs out of GPU memory is retried on the same card one shard size smaller, and when it
-  proves there the card keeps that size in later runs too (`~/.zkminer/sp1_shard_caps.json`;
-  `zkminer doctor` lists it; stop the miner and remove the card's entry to lift it). Until it is
+  that runs out of GPU memory is retried on the same card one shard size smaller, which the card
+  keeps for the rest of the run. Only a benchmark that runs out keeps it in later runs too (a
+  job's program is its requester's, who could run the card out on purpose;
+  `~/.zkminer/sp1_shard_caps.json`; `zkminer doctor` lists it; stop the miner and remove the
+  card's entry to lift it). Until it is
   re-benchmarked, such a card's SP1 jobs are planned about 20% slower per size step. Under
   Windows too, whatever the driver's settings (below). RISC Zero
   proves at po2 19 on a 12 GB card, 20 from 14 GiB, and benchmarks at that size. A 12 GB card
@@ -1430,18 +2258,41 @@ Worth knowing:
   at po2 20 uses 2–6 GB of RAM and commits 28 GB. A proof starts when its card's RAM figure fits in
   free RAM and its commit figure fits in what can still be committed, beside what the proofs
   already running have still to take. Until a card has proved, those figures are 8 / 30 GiB for
-  RISC Zero and 40 / 64 GiB for SP1; after that, they are that card's own peaks plus an eighth.
+  RISC Zero and 40 / 64 GiB for SP1; after that, they are that card's own peaks plus an eighth,
+  learned from proofs that settled on chain (never below the defaults from the first one; one proof
+  raises them by an eighth at most, less what its own guest held, and ordinary proofs bring them
+  back), and kept in `~/.zkminer/host_peaks.json` (stop the miner and remove a card's entry to start
+  it from the defaults again). A measurement is charged commit too: up to 44 GiB for SP1 and
+  16 GiB for RISC Zero, what its worker's limit lets it take.
   Windows' default page file (system-managed) grows by itself when commit runs short, so it needs
-  no setting: the miner counts how far it can still grow. A fixed page file can't grow, so with
-  one, keep it at least as large as the commit the proofs you run at once need beyond RAM, or make
-  it system-managed again (System Properties → Advanced → Performance → Virtual memory). Only the
+  no setting: the miner counts how far it can still grow (Windows caps it at three times RAM and an
+  eighth of its disk, so on a small or full system disk it may not grow far). It grows into the
+  free space of its drive (C:), which by default also holds `~/.zkminer` and the risc0 segments:
+  a claim counts
+  each free byte once, as room for the page file to grow, for a proof's segments or for the ELF
+  cache to grow to its budget (`~/.zkminer/elfs`, 4 GiB), and keeps 4 GiB of it free. A held
+  lock whose proof would grow the page file into that space waits up to 5 minutes for room (not
+  counted as an attempt), then starts as before. Keep that drive's free space above the commit your proofs need beyond RAM,
+  plus their segments and 2 GiB. A fixed page file can't grow, so with one, keep it at least as
+  large as the commit the proofs you run at once need
+  beyond RAM and what the PC commits without the miner, or make it system-managed again (System
+  Properties → Advanced → Performance → Virtual memory); never switch it off. A zkVM whose proofs
+  commit more than the PC can ever commit (its card's figure plus 3 GiB past RAM plus the page file
+  at its largest) is not claimed, and a job of it already held waits, its attempts not counted,
+  until its release point: `PAGE: HOST-COMMIT-TOO-SMALL` names the page-file size that would let
+  it run, and the same page names a measurement that can never fit (no job of that zkVM is then
+  measured, so none is claimed). One whose proofs take more RAM than the PC can give one proof (its
+  figure past three quarters of RAM less 3 GiB) is treated the same way (`PAGE:
+  HOST-RAM-TOO-SMALL`): Windows would page the whole PC rather than fail the proof. `zkminer
+  doctor` says both before you start. Only the
   VRAM part of a proof's commit counts on the page file growing: the miner waits to start a proof
   until the commit free now holds the RAM it and the running proofs have still to take, plus
   4 GiB, since pinned memory fails at the limit instead of waiting for the page file to grow
   (measured). An idle worker of the other zkVM is stopped
   when a proof needs what it holds (an idle SP1 server keeps 11 GB of RAM and 22 GB of VRAM on an
   RTX 5090). If a proof fails while the host is out of commit, the failure isn't held against the
-  card.
+  card, but it costs the job an attempt; when the miner's own reading puts what was taken outside
+  its processes, it pages `HOST-COMMIT-SHORT`.
 
 Each card proves risc0 jobs at its own segment size (po2), between 16 and 22:
 - the size set for it, keyed by its benchmark device id in lower case (`gpu0`, `gpu1`, … for
@@ -1481,6 +2332,25 @@ a size, the job waits for one (switch a card back on, or give one a po2 under Se
 Advanced; a config size or a calibration applies only after a restart, which releases it) and
 is released before its deadline.
 
+A backend measures a couple of jobs at a time, and the measure workers are shared between
+submitters: while jobs of several submitters wait, one submitter's jobs take at most half of a
+backend's workers and the next free one goes to the submitter that holds the fewest, so a
+submitter's later jobs wait behind other submitters' first ones. A measurement that runs out of
+its time limit costs a worker two minutes: a submitter whose jobs did that three times in an hour
+gets no new measurement for 30 minutes, doubling each time up to a day, and so does a program on
+which the jobs of several submitters did. The Jobs page says so on such a job's row. Jobs already
+measured are claimed as before.
+
+An ELF is checked before any worker reads it, for what its decoder would spend on parts of the
+file that its program id does not cover: an SP1 ELF whose symbol lookup would read more than
+256 MiB (a padded symbol table, which SP1's decoder would spend minutes on at every decode), or an
+ELF with loadable segments that overlap (which risc0 maps over and over), is refused, and the
+program's jobs are not measured or claimed. The log says `the program's ELF is refused before any
+worker reads it` and why. An ordinary guest reads its string table once, tens of KB. An SP1 job's
+proof is also allowed three times its measured execute, as a risc0 job's is (a proof decodes the
+ELF at least twice where the measurement did once), so its window has to hold that too: seconds for
+an ordinary guest.
+
 ### Choosing devices and backends
 
 By default the miner starts a worker on every card it finds, for every backend installed. To
@@ -1502,11 +2372,153 @@ case, before that (`ZKMINER_GPU_NAME_FILTER=4090`). The miner pins each worker t
 so a `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` or `ZE_AFFINITY_MASK` of your own chooses
 nothing; the miner warns once when one is set and points here.
 
+On Windows the miner takes an Intel card's memory size from its driver's registry key (else from
+the kernel's list of display adapters) once, when it lists the cards. SP1 is not started on an
+Intel card whose size Windows does not report, since nothing before a proof would then keep it off
+a card too small for it; the log says so, and `ZKMINER_MIN_AVAILABLE_VRAM_MB=0` lifts it, at the
+risk of proofs that run out of memory part-way.
+
+Intel cards' workers are pinned by the index Level Zero gives each card, which the risc0 Intel
+worker (`zkminer-prove-risc0-intel --list-ze-devices`) lists at start. A card Level Zero does not
+list gets no worker; and if the listing cannot be had at all on a PC with another Intel GPU (an
+integrated one, which Level Zero counts first), no Intel worker is started, since one pinned by
+the miner's own numbering would run on the other GPU. `PAGE: INTEL-GPU-UNPINNED` says which cards
+and why; where no Intel worker is installed (an Arc card kept for the display), an info line does
+instead, as no worker was going to run there.
+
+Do not take a card away while the miner runs (disabled in Device Manager, an eGPU unplugged, a
+laptop's GPU mode switched): the vendor renumbers the cards left, and each worker is pinned by its
+card's number. Every worker started says which card its GPU runtime shows it, and one that is not
+on its slot's card is not used, with `PAGE: GPU-GONE` naming the card. To take a card out of
+mining, set `[prover] exclude_devices` and restart the miner.
+
 The dashboard's Settings screen turns devices, backends and device x backend pairs off and on while
 the miner runs; it saves them to `~/.zkminer/devices.toml`, which every start applies (headless
 too) among the workers the config started. So the config decides what starts, and the file what
 of that is off; a device the config leaves out cannot be turned on there. Delete the file to turn
-everything back on.
+everything back on. The file records each card it turns off by its PCI bus id as well as its place
+(`gpu1`), so a toggle stays with its card when a card is added, removed or moved to another slot;
+a card not found at a start keeps its toggle for when it is back. A file written by an earlier
+build, which names cards by place only, is bound to cards by the benchmark's record of which card
+had each place (logged as a warning, card by card) and written again with them; a place the
+benchmark of this hardware does not record is kept in the file but not applied, with a warning to
+switch that card off again in Settings.
+
+### Page event ids (Windows)
+
+The event id each page code is reported under in the Application event log (source `zkminer`);
+a code not listed is 199. 100-109 locks and funds, 110-123 the account, its secrets, the workers
+and their directories, 130-136 the journal, 140-143 the stake and the slash latch, 144-146 the
+daily penalty budget and a second miner on the key, 150-159 the chain watch, workers, host and the
+miner's own log files, 160-168 copies of the key and of other secrets, 170-177 and 180 claims
+stopped, 181-184 a held lock that needs you before its deadline, 185-186 which card a worker is
+on, 187-189 a worker not started for something on the host it does not trust, 190 a hung card,
+191-197 the workers' start and end and the outage recycle's port probe, 198 and 203-205 the
+service account, battery and configuration, 200-202 and 210 host memory (RAM and commit),
+206-209 the Keccak STARK route, 218-219 the RPC endpoint's listener. (A test keeps this table
+equal to `event_id` in `crates/zkminer-cli/src/logging.rs`.)
+
+<!-- event-ids: start -->
+| Code | Event id |
+|---|---|
+| `SLASHED` | 100 |
+| `LOCK-LATE` | 101 |
+| `CHAIN-UNREACHABLE` | 102 |
+| `PENDING-UNMINED` | 103 |
+| `FUNDS-SHORT` | 104 |
+| `CLOCK-SKEW` | 105 |
+| `JOB-CRASH-LOOP` | 106 |
+| `ESTIMATE-OVERRUN` | 107 |
+| `ESTIMATE-REFUSAL` | 108 |
+| `RATE-EXPIRED` | 109 |
+| `SECRETS-UNLABELLED` | 110 |
+| `PRIVILEGED-ACCOUNT` | 111 |
+| `ELEVATED` | 112 |
+| `MEDIUM-WORKERS` | 113 |
+| `WORKER-PRIVILEGES` | 114 |
+| `PRIVILEGES` | 115 |
+| `KEY-IN-MACHINE-ENVIRONMENT` | 116 |
+| `PASSWORD-EXPIRES` | 117 |
+| `LOW-IL-WORKER-FAILED` | 118 |
+| `LOW-IL-WARMUP-FAILED` | 119 |
+| `RUNNING-AS-ROOT` | 120 |
+| `WORKERS-UNCAPPED` | 121 |
+| `LOW-DIR-REPAIRED` | 122 |
+| `LOW-DIR-REPLACED` | 123 |
+| `JOURNAL-CORRUPT` | 130 |
+| `JOURNAL-UNUSABLE` | 131 |
+| `JOURNAL-DIVERGED` | 132 |
+| `JOURNAL-ENTRY-UNREADABLE` | 133 |
+| `KEY-CHANGED` | 134 |
+| `JOURNAL-UNWRITABLE` | 135 |
+| `JOURNAL-OTHER-DEPLOYMENT` | 136 |
+| `STAKE-DROP` | 140 |
+| `SLEPT-WHILE-HOLDING` | 141 |
+| `STAKE-REQUEST` | 142 |
+| `LATCH-MARK-MOVED` | 143 |
+| `PENALTY-BUDGET` | 144 |
+| `RELEASE-PENALTY` | 145 |
+| `SECOND-SENDER` | 146 |
+| `LOCK-AT-RISK` | 150 |
+| `WORKERS-RECYCLED` | 151 |
+| `DISK-LOW` | 152 |
+| `MINER-CRASHED` | 153 |
+| `HOST-RELEASE` | 154 |
+| `BACKEND-UNAVAILABLE` | 155 |
+| `SETUP-FAILING` | 156 |
+| `SEGMENT-DISK-UNREADABLE` | 157 |
+| `PAGES-UNWRITABLE` | 158 |
+| `LOG-FILE-UNWRITABLE` | 159 |
+| `KEY-FILE-READABLE` | 160 |
+| `SECRETS-IN-SNAPSHOT` | 161 |
+| `SNAPSHOT-UNCHECKED` | 162 |
+| `SECRET-WAS-OPEN` | 163 |
+| `CONFIG-READABLE` | 164 |
+| `PROVIDER-KEYS-IN-SNAPSHOT` | 165 |
+| `KEY-IN-CLOUD-FOLDER` | 166 |
+| `CONFIG-UNLABELLED` | 167 |
+| `KEY-IN-POWERSHELL-LOG` | 168 |
+| `DEPLOYMENT-UNVERIFIED` | 170 |
+| `RISC0-UNVERIFIED` | 171 |
+| `SP1-UNVERIFIED` | 172 |
+| `PQ-UNIT-NOT-READY` | 173 |
+| `NOTHING-PROVES` | 174 |
+| `POST-CLAIM-FAILURES` | 175 |
+| `PROTOCOL-PAUSED` | 176 |
+| `CONNECTOR-SELF-TEST` | 177 |
+| `FUNDS-LOW-IDLE` | 180 |
+| `NONCE-JAMMED` | 181 |
+| `LOCKS-KEPT` | 182 |
+| `SYS-RAND-RULE` | 183 |
+| `FULFIL-DESCRIPTOR` | 184 |
+| `GPU-GONE` | 185 |
+| `INTEL-GPU-UNPINNED` | 186 |
+| `WORKER-REPLACEABLE` | 187 |
+| `AMD-DEVDRIVER-PIPE` | 188 |
+| `KFD-TREE-PLANTED` | 189 |
+| `CARD-HUNG` | 190 |
+| `PORTS-EXHAUSTED` | 191 |
+| `APP-CONTROL-BLOCKED` | 192 |
+| `WORKER-JOB-REFUSED` | 193 |
+| `WORKER-UNKILLABLE` | 194 |
+| `THREAD-REFUSED` | 195 |
+| `CPU-CAP-UNAVAILABLE` | 196 |
+| `WORKER-UI-LIMITS-OFF` | 197 |
+| `SERVICE-LOGON-RIGHT` | 198 |
+| `MEASURE-MEMORY-LIMIT` | 200 |
+| `HOST-COMMIT-TOO-SMALL` | 201 |
+| `HOST-RAM-TOO-SMALL` | 202 |
+| `ON-BATTERY` | 203 |
+| `CONFIG-KEYS-IGNORED` | 204 |
+| `CONFIG-READ` | 205 |
+| `PQ-RECORD-UNWRITABLE` | 206 |
+| `PQ-UNIT-FAILED` | 207 |
+| `PQ-TIP-ABOVE-CEILING` | 208 |
+| `RATE-INVALID` | 209 |
+| `HOST-COMMIT-SHORT` | 210 |
+| `RPC-LISTENER-UNTRUSTED` | 218 |
+| `RPC-LISTENER-UNSEEN` | 219 |
+<!-- event-ids: end -->
 
 ### Dangerous overrides
 
@@ -1525,6 +2537,18 @@ Set one only after checking by hand what it skips, and unset it after.
 | `ZKMINER_RISC0_SKIP_PROGRAM_ID_CHECK` | the risc0 worker's check that an ELF's image id is the job's program id |
 | `ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK` | the SP1 worker's check that an ELF's verifying key hash is the job's program id |
 
+These lift a limit at the value shown; the miner WARNs for each one at every start too and
+`zkminer doctor` lists it (a value that keeps or lowers the limit is not warned about):
+
+| Variable = value | Lifts |
+|---|---|
+| `ZKMINER_MIN_AVAILABLE_VRAM_MB=0` | every free-VRAM check: the free memory a card must have, risc0's per-size need and, on Windows, the margin that keeps a proof from spilling into system memory and running past its deadline |
+| `ZKMINER_ELF_CACHE_MAX_BYTES=0` | the 4 GiB cap of the downloaded-program cache, which then grows until the disk is under 2 GiB free and claims stop |
+| `ZKMINER_ELF_FETCH_TIMEOUT_SECS` above `60` | the 60 s limit of one program download (at most 24 h): a slow requester endpoint holds a download, and the measurement waiting on it, that long |
+| `ZKMINER_RISC0_EXECUTE_MAX_CYCLES=0`, `ZKMINER_SP1_EXECUTE_MAX_CYCLES=0` | the cycle cap of a measurement (read by the workers): a guest that loops holds a measure worker until its time limit, at every job it is posted with |
+| `ZKMINER_MAX_JOB_COLLATERAL_FRACTION=0` | the cap on the share of the stake one job, program or submitter may lock. A value above `1` (`5` meant as 5%) is not taken: the miner warns at start, `zkminer doctor` fails, and the cap is the strict 5% until it is fixed; write `0.05` for 5% |
+| `ZKMINER_CRASH_DUMP=1` | dump-free crash handling (Windows): a crash of the miner writes its threads' stacks to `~/.zkminer\crashes`, and the signing key may be in them. The dumps stay after the run, readable by every program of the account: delete them once read, and never send one to anybody |
+
 These and the other yes/no `ZKMINER_*` flags read `1`, `true`, `yes`, `on` as on and `0`,
 `false`, `no`, `off` as off (any case). Any other value is warned about and ignored, so
 `ZKMINER_ALLOW_BROKEN_GPU=0` is off. (`ZKMINER_REFUSE_NONACTIVE_PROGRAMS`, which declines jobs of a
@@ -1535,6 +2559,14 @@ also `[prover] refuse_nonactive_programs = true`, and the variable, when set, wi
 
 Check these before restarting a miner (or a script) on this version:
 
+- Windows, an `rpc_url` on this machine whose node runs as another account than the miner (a
+  service with an account of its own such as `NT SERVICE\geth`, a second user, or your own account
+  while the miner is the `zkminer` service): this version sends that node nothing until the account
+  is named in `[chain] rpc_listener_accounts` ("A node on this machine"; a node run as a
+  LocalSystem, LocalService or NetworkService service needs nothing). Add it BEFORE you stop the
+  old miner keeping its locks, and run this version's `zkminer doctor` first, as the miner's
+  account and with its `--config`: its `RPC listener` line must pass. A start whose node is refused
+  proves, fulfils and releases nothing, and its kept locks are slashed in full at their cutoffs.
 - The commands that touch the chain (`run`, `stake`, `unstake`, `withdraw`, `status`, `sp1-demo`,
   `artifact publish`) need a config file: with no `--config` and no `~/.zkminer/config.toml` they
   stop with an error instead of running on mainnet defaults. Run `zkminer init` to write one (or
@@ -1545,11 +2577,64 @@ Check these before restarting a miner (or a script) on this version:
 - Yes/no `ZKMINER_*` flags read `0`, `false`, `no`, `off` as off: `ZKMINER_ALLOW_BROKEN_GPU=0` (and
   the like) used to turn the override on, and now leaves it off. Any other value is warned about
   and ignored.
+- `[prover] min_profit_threshold`, `electricity_cost_kwh`, `system_power_watts` and `gas_cost_usd`
+  must be finite numbers, and the three costs zero or more. A config with `nan`, `inf` or a negative
+  cost there is refused, naming the key (TOML reads `nan` as a number, and with one the miner
+  claimed every job whatever it cost to prove). Write a number, or delete the key for its default.
 - `max_concurrent_proofs` above the number of GPUs, with look-ahead off and every prove worker
   pinned to a GPU, is clamped to the GPUs (the start-up INFO line says so). Otherwise it is kept,
   with a warning when look-ahead is off.
 - `zkminer simulate` refuses while a miner holds this home's `miner.lock`; add `--beside-miner` to
   run it beside the miner anyway.
+- Refused now, accepted before: `chain.fulfill_gas_limit` above 30,000,000, `chain.fee_ceiling_gwei`
+  under 0.02, and on Windows a `[retention] segment_dir` or `SP1_GROTH16_QUEUE_DIR` that is, holds or
+  lies in `~/.zkminer`, `~/.sp1`, `~/.risc0`, the miner's own folder or a `PATH` entry (a
+  Low-integrity worker must not be able to write there). A start whose config is refused while the
+  journal holds locks does not exit: it drives the locks it holds and claims nothing, with this
+  release's new refusals set to what is accepted, or else on the last config that started (each
+  accepted start keeps it as `~/.zkminer/last-good-config.toml`), and pages `CONFIG-REFUSED` with
+  what it uses; the refused Windows directory is paged, and that run proves nothing, releasing each
+  lock near its cutoff unless you fix it and restart first. Fix the file and start again to claim.
+  With locks on record, keys this build does not read (a newer release's, after going back to this
+  one, or a misspelt key) are left out with their defaults and paged (`CONFIG-KEYS-IGNORED`)
+  instead of refusing the start; before going back to an older release, remove the keys only the
+  newer one reads. A config that cannot be read at that moment (a `--config` drive or share not
+  there yet at boot)
+  is read again every two minutes, and the run claims again once it reads as the copy it runs on.
+  `zkminer stop --keep-locks` checks the config first (the one the running miner was started
+  with, unless `-c` names another), with who can replace the config and key files and, on
+  Windows, the folders the workers write, and refuses to stop a miner whose next start would not
+  prove the locks it keeps.
+- **Windows: a key used with Low-integrity workers on a build before this one may have been
+  readable to them.** Those builds labelled the key file, `.env`, the job journal and the config
+  no-read-up without no-execute-up, and a Low process reads such a file through an execute
+  mapping (measured). If that host ran requesters' jobs, a guest that broke out of a worker could
+  have read the key: treat it as exposed and move to a new one. `zkminer stop`, `zkminer unstake
+  --all`, `zkminer withdraw` 7 days later; make the new key in a config of its own (`zkminer -c
+  <new folder>\config.toml init --generate-key`: an existing key file is never overwritten); move
+  the HEMI and the ETH to its address with a wallet that holds the old key; `zkminer -c
+  <new folder>\config.toml stake <amount>`; keep the old key until nothing is left on its address,
+  then move it off the PC or delete it. This build labels `~/.zkminer\key` and every other file
+  directly in `~/.zkminer` anew at each start, whatever the config says; a copy of the key
+  elsewhere keeps the old label. Restore points taken on those builds keep the old label too: this
+  build starts no Low worker while one holds a copy of the key (`PAGE: SECRETS-IN-SNAPSHOT`, with
+  the `vssadmin` lines that delete it).
+- **Windows: run this build's `zkminer doctor` before stopping the old miner with `zkminer stop
+  --keep-locks`.** This build starts no Low-integrity worker while a copy of the key they could
+  read exists: a restore point that kept a key file under an older label, a `setx` copy of the
+  key's variable (also one left from before the key moved to a key file), a copy in the machine's
+  or a service's environment. The page says so, names the fix, and says what happens to the locks
+  held meanwhile: each waits for a worker until it must be released, then is released before its
+  deadline at the job's release penalty. So fix what doctor names first, or let the old miner
+  drain (`zkminer stop`) instead of keeping its locks.
+- A config written by this build's `zkminer init --import-env-key` has an `imported_key_env_var`
+  line in its `[wallet]` table, which an older build refuses as a key it does not know: to go back
+  to one, delete that line.
+- To go back to an older build, stop this one with its own `zkminer stop --keep-locks --wait`
+  (under systemd, then `sudo systemctl stop zkminer`) before the older binaries go back, then
+  start the old one. This build obeys only a stop request this account wrote (owned by it; on
+  Windows with no entry for another account) and answers one it ignores, so an older `zkminer
+  stop` is told it was refused rather than waiting.
 
 ## Upgrading from a version without `zkminer stop`
 

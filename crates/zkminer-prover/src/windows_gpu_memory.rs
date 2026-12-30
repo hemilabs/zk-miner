@@ -26,33 +26,65 @@ pub(crate) struct AdapterLuid {
 }
 
 /// Fills in the memory `nvidia-smi` left unreported, from the counters, for the card at PCI address
-/// `pci_bus_id` (normalized, `0000:03:00.0`) whose `nvidia-smi` `memory.used` is `used_mib`. A
-/// process the counters list nothing for ON THIS CARD holds no device memory here.
+/// `pci_bus_id` (normalized, `0000:03:00.0`) whose `nvidia-smi` `memory.used` is `used_mib`, and
+/// adds every process the counters see holding memory there that `nvidia-smi` did not list at all
+/// ([`fill_from_counters`]). A process the counters list nothing for ON THIS CARD holds no device
+/// memory here.
+///
+/// Read even when `nvidia-smi` lists no process: it does not list a worker at Low integrity in a
+/// job at all (an RTX 5090 under WDDM listed neither our idle risc0 worker, holding 9,380 MiB, nor
+/// our idle `sp1-gpu-server`, 7,017 MiB), so the card's whole `memory.used` read as another
+/// program's and every SP1 claim was held for VRAM "another program" held, for as long as the two
+/// stayed warm. Not read when every listed process has a figure: only a card outside WDDM (TCC)
+/// reports them, and Windows' counters do not see such a card.
 ///
 /// When the card cannot be matched to an adapter (no PCI address, no single adapter at it, its
 /// adapter's own figure far from `used_mib` even after resolving again) or the counters cannot be
 /// read, the rows are returned as they were: one of ours left unreported makes the reading "no
 /// opinion" (`apps_we_can_attribute`), the safe answer, where crediting a process with what it
-/// holds on every card would not be.
+/// holds on every card would not be. (One of ours left unlisted then reads as foreign, as before.)
 pub(crate) fn fill_unreported(
     apps: Vec<(u32, Option<u64>)>,
     pci_bus_id: Option<&str>,
     used_mib: u64,
 ) -> Vec<(u32, Option<u64>)> {
-    if apps.iter().all(|(_, mib)| mib.is_some()) {
+    if !apps.is_empty() && apps.iter().all(|(_, mib)| mib.is_some()) {
         return apps;
     }
     let Some(held) = pci_bus_id.and_then(|pci| dedicated_mib_on_card(pci, used_mib)) else {
         return apps;
     };
-    apps.into_iter()
+    fill_from_counters(apps, &held)
+}
+
+/// `nvidia-smi`'s rows (`apps`) with the counters' figures for this card (`held`, MiB by pid): each
+/// listed process's missing figure filled in (0 when the counters show it nothing here), then, in
+/// pid order, every process the counters show holding memory here that `nvidia-smi` did not list.
+///
+/// Adding the unlisted ones hides nothing of another program's: `read_card_occupancy` credits only
+/// the processes that are ours (`owner_of`), and the card's `memory.used` less those is what reads
+/// as foreign, so another program's memory, listed or not, still counts against a proof.
+pub(crate) fn fill_from_counters(
+    apps: Vec<(u32, Option<u64>)>,
+    held: &HashMap<u32, u64>,
+) -> Vec<(u32, Option<u64>)> {
+    let mut rows: Vec<(u32, Option<u64>)> = apps
+        .into_iter()
         .map(|(pid, mib)| {
             (
                 pid,
                 mib.or_else(|| Some(held.get(&pid).copied().unwrap_or(0))),
             )
         })
-        .collect()
+        .collect();
+    let mut unlisted: Vec<(u32, Option<u64>)> = held
+        .iter()
+        .filter(|&(pid, mib)| *mib > 0 && !rows.iter().any(|(listed, _)| listed == pid))
+        .map(|(&pid, &mib)| (pid, Some(mib)))
+        .collect();
+    unlisted.sort_unstable();
+    rows.extend(unlisted);
+    rows
 }
 
 /// Device memory each process holds on the card at `pci_bus_id`, in MiB: `None` when the card
@@ -175,6 +207,14 @@ pub(crate) fn card_memory(pci_bus_id: &str) -> Option<CardMemory> {
             .map(|(pid, mib)| (pid, mib.saturating_mul(MIB)))
             .collect(),
     })
+}
+
+/// The dedicated video memory of the one display adapter at `pci_bus_id` (normalized,
+/// `0000:03:00.0`), as its driver reports it to the kernel: `None` when no single adapter is at that
+/// address (a service session lists none) or its size cannot be read.
+pub(crate) fn dedicated_bytes_at(pci_bus_id: &str) -> Option<u64> {
+    let luid = d3dkmt::adapters().and_then(|a| luid_for_pci(&a, pci_bus_id))?;
+    dedicated_bytes_cached(luid)
 }
 
 /// The dedicated video memory of adapter `luid` (`d3dkmt::dedicated_bytes`), asked of the driver
@@ -877,6 +917,40 @@ mod tests {
         assert_eq!(
             fill_unreported(vec![(7, Some(512))], None, 0),
             vec![(7, Some(512))]
+        );
+    }
+
+    /// A process `nvidia-smi` did not list (a worker at Low integrity in a job) is added with what the
+    /// counters see it hold on the card; one they see nothing for is not, and a listed one keeps its
+    /// row, filled in where it had no figure.
+    #[test]
+    fn processes_nvidia_smi_does_not_list_are_added_from_the_counters() {
+        let held: HashMap<u32, u64> = [
+            (41_460, 7_017),
+            (18_592, 9_380),
+            (300, 0),
+            (7, 600),
+            (8, 40),
+        ]
+        .into();
+        assert_eq!(
+            fill_from_counters(Vec::new(), &held),
+            vec![
+                (7, Some(600)),
+                (8, Some(40)),
+                (18_592, Some(9_380)),
+                (41_460, Some(7_017))
+            ]
+        );
+        assert_eq!(
+            fill_from_counters(vec![(8, None), (9, None), (7, Some(512))], &held),
+            vec![
+                (8, Some(40)),
+                (9, Some(0)),
+                (7, Some(512)),
+                (18_592, Some(9_380)),
+                (41_460, Some(7_017))
+            ]
         );
     }
 

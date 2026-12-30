@@ -77,7 +77,9 @@ impl Splash {
         let painter = {
             let stop = stop.clone();
             let status = status.clone();
-            thread::spawn(move || {
+            // Not a thread the OS refuses (the Windows commit limit): no splash then, rather
+            // than a start that ends before the journal's locks are driven.
+            thread::Builder::new().spawn(move || {
                 // Blank line, art, blank line, then the status line the cursor rests on.
                 let lines_above = if art.is_empty() {
                     0
@@ -98,7 +100,7 @@ impl Splash {
         Self {
             stop,
             status,
-            painter: Some(painter),
+            painter: painter.ok(),
         }
     }
 
@@ -142,7 +144,24 @@ pub fn run_setup(status: &StatusLine, backends: &[&str]) -> Vec<String> {
             .map(|&backend| {
                 (
                     backend,
-                    scope.spawn(move || pool.warm_up(backend, WARMUP_TIMEOUT)),
+                    // A thread the OS refuses: that set-up is retried in the background.
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || pool.warm_up(backend, WARMUP_TIMEOUT)),
+                )
+            })
+            .collect();
+        let (running, refused): (Vec<_>, Vec<_>) =
+            running.into_iter().partition(|(_, setup)| setup.is_ok());
+        let running: Vec<_> = running
+            .into_iter()
+            .filter_map(|(backend, setup)| setup.ok().map(|s| (backend, s)))
+            .collect();
+        let refused: Vec<String> = refused
+            .into_iter()
+            .map(|(backend, _)| {
+                format!(
+                    "{} setup could not start (no thread), retrying in the background",
+                    crate::state::zkvm_label(backend)
                 )
             })
             .collect();
@@ -172,6 +191,7 @@ pub fn run_setup(status: &StatusLine, backends: &[&str]) -> Vec<String> {
                     Err(_) => Some(format!("{zkvm} setup panicked")),
                 }
             })
+            .chain(refused)
             .collect()
     })
 }
@@ -235,11 +255,13 @@ pub fn found_summary(provers: &[(String, Option<String>)]) -> String {
         .join("; ")
 }
 
-/// The status line's text, cut to `max` characters: a wrapped line would break the erase.
+/// The status line's text, cut to `max` characters: a wrapped line would break the erase. Without
+/// what a terminal would act on ([`crate::app::drawable`]): a worker's setup step is part of it.
 fn status_text(status: &str, elapsed: Duration, max: usize) -> String {
     let spinner = SPINNER[(elapsed.as_millis() / FRAME.as_millis()) as usize % SPINNER.len()];
     format!("{spinner} {status}... {}s", elapsed.as_secs())
         .chars()
+        .filter(|c| crate::app::drawable(*c))
         .take(max)
         .collect()
 }
@@ -273,7 +295,13 @@ fn status_lines(status: &str, elapsed: Duration, max: usize) -> Vec<String> {
     let mut parts = status.split('\n');
     let first = status_text(parts.next().unwrap_or_default(), elapsed, max);
     std::iter::once(first)
-        .chain(parts.map(|part| format!("  {part}").chars().take(max).collect()))
+        .chain(parts.map(|part| {
+            format!("  {part}")
+                .chars()
+                .filter(|c| crate::app::drawable(*c))
+                .take(max)
+                .collect()
+        }))
         .collect()
 }
 
@@ -382,6 +410,28 @@ mod tests {
         assert!(status_lines(&"x\n".repeat(3), Duration::ZERO, 5)
             .iter()
             .all(|l| l.chars().count() <= 5));
+    }
+
+    /// A setup step's text is a worker's: nothing a terminal would act on is painted.
+    #[test]
+    fn the_status_paints_no_control_character() {
+        let step = zkminer_prover_protocol::SetupStep {
+            status: "Downloading\u{1b}]52;c;QUJD\u{7}\u{1b}[2K\r the circuit\u{202e}".to_string(),
+            done_bytes: None,
+            total_bytes: None,
+        };
+        let status = format!(
+            "Setting up the provers\n{}",
+            setup_line("SP1", Some(&step), false)
+        );
+        let lines = status_lines(&status, Duration::ZERO, 200);
+        assert_eq!(
+            lines,
+            [
+                "| Setting up the provers... 0s",
+                "  SP1        Downloading]52;c;QUJD[2K the circuit"
+            ]
+        );
     }
 
     #[test]

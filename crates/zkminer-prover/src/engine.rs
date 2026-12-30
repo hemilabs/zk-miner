@@ -5,6 +5,7 @@
 //! subprocess workers discovered at runtime.
 
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -12,6 +13,22 @@ use crate::dispatcher::WorkerPool;
 
 /// Global worker pool. Initialized explicitly via `init_worker_pool()`.
 static WORKER_POOL: OnceLock<WorkerPool> = OnceLock::new();
+
+/// Whether this process runs a simulated market: see [`set_simulated_market`].
+static SIMULATED_MARKET: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as one that runs a simulated market (`zkminer run --mock`: its jobs are made
+/// up, and nothing is signed or sent), where a backend with no worker here is shown as
+/// [`BackendSource::Simulated`]. That mode calls it, before its worker pool, and nothing else may:
+/// in every other run a backend that no healthy worker serves is unavailable.
+pub fn set_simulated_market() {
+    SIMULATED_MARKET.store(true, Ordering::SeqCst);
+}
+
+/// Whether this process runs a simulated market ([`set_simulated_market`]).
+pub fn simulated_market() -> bool {
+    SIMULATED_MARKET.load(Ordering::SeqCst)
+}
 
 /// Initialize the global worker pool. Must be called after config is loaded,
 /// before TUI starts rendering. Subsequent calls are ignored. Starts the thread that tries a
@@ -44,6 +61,10 @@ pub struct ProofOutput {
     /// succinct receipt the Keccak STARK stage re-proves. `seal` is then empty for a Keccak-only
     /// output. `None` for every other proof.
     pub succinct: Option<Vec<u8>>,
+    /// Windows: what the proof's worker held at most while it ran, for its card's figures once the
+    /// proof has settled on chain (`WorkerPool::learn_from_settled_proof`). `None` elsewhere, and
+    /// when the worker could not be read whole.
+    pub host_peaks: Option<crate::dispatcher::ProofHostPeaks>,
 }
 
 /// Trait for the proving engine, allowing mock implementations for testing.
@@ -115,23 +136,22 @@ pub fn enabled_backends() -> Vec<&'static str> {
 }
 
 /// Returns all available backends with their source (in-process, subprocess, or simulated).
-/// True if any backend's worker spoke the protocol and said it cannot prove here.
 ///
-/// `backend_sources` reports NOTHING for such a backend, which is right — but it means the
-/// remaining entries can be all-`Simulated`, and the pre-claim gate reads an all-`Simulated` list
-/// as "demo mode, claim freely". On a host whose only discovered worker is a declining SP1 (the
-/// fresh-install-of-the-release-artifacts case), the gate would then claim every job, including
-/// the SP1 jobs that worker has just proved it cannot serve — a guaranteed loss, and a stranded
-/// collateral if the deadline passes before the release.
-pub fn any_backend_declined() -> bool {
-    worker_pool().is_some_and(|pool| {
-        ["risc0", "sp1", "openvm"]
-            .iter()
-            .any(|b| pool.backend_declined(b).is_some())
-    })
+/// A backend that no healthy worker serves (every card refused at spawn, every prove slot retired
+/// for the moment, or its worker declined) is left out: it is unavailable here, and the pre-claim
+/// gate declines its jobs. It is [`BackendSource::Simulated`] only in a simulated market
+/// ([`simulated_market`]), never by inference from the pool: read that way, a miner whose cards
+/// were all refused took itself for a demo and claimed the SP1 jobs its CPU measure workers had
+/// sized, with no worker to prove them.
+pub fn backend_sources() -> Vec<(&'static str, BackendSource)> {
+    backend_sources_for(worker_pool(), simulated_market())
 }
 
-pub fn backend_sources() -> Vec<(&'static str, BackendSource)> {
+/// [`backend_sources`] for `pool`, in a simulated market or not.
+pub fn backend_sources_for(
+    pool: Option<&WorkerPool>,
+    simulated_market: bool,
+) -> Vec<(&'static str, BackendSource)> {
     let mut sources = Vec::new();
 
     // Check compile-time features first
@@ -144,19 +164,17 @@ pub fn backend_sources() -> Vec<(&'static str, BackendSource)> {
     for (i, &backend) in all_backends.iter().enumerate() {
         if features[i] {
             sources.push((backend, BackendSource::InProcess));
-        } else if let Some(pool) = worker_pool() {
+        } else if let Some(pool) = pool {
             if pool.is_backend_healthy(backend) {
                 sources.push((backend, BackendSource::Subprocess));
             } else if let Some(reason) = pool.backend_declined(backend) {
                 // Report NOTHING for a backend whose worker spoke the protocol and said
-                // it cannot prove here. Reporting `Simulated` would be worse than
-                // reporting nothing: that is the demo-mode marker, and the pre-claim gate
-                // in run.rs treats an all-Simulated list as "demo, claim freely".
+                // it cannot prove here, in a simulated market too.
                 tracing::debug!("backend {backend} declined, not advertising it: {reason}");
-            } else if !any_feature {
+            } else if !any_feature && simulated_market {
                 sources.push((backend, BackendSource::Simulated));
             }
-        } else if !any_feature {
+        } else if !any_feature && simulated_market {
             sources.push((backend, BackendSource::Simulated));
         }
     }

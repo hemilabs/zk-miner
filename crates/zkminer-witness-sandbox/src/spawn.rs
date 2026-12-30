@@ -226,6 +226,14 @@ fn child_setup(
         if libc::setrlimit(libc::RLIMIT_CORE, &core) != 0 {
             return Err(io::Error::last_os_error());
         }
+        // No real-time scheduling and no priority above the miner's, whatever hard limit the miner
+        //    was started with (a desktop session's `rtprio` for the audio group): a guest could
+        //    otherwise take SCHED_FIFO, which no cgroup weight governs (w7-q-procs L1).
+        for limit in [libc::RLIMIT_RTPRIO, libc::RLIMIT_NICE] {
+            if libc::setrlimit(limit, &core) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             return Err(io::Error::last_os_error());
         }

@@ -31,6 +31,9 @@ pub enum AbortReason {
     /// A claimed proof needed the host RAM the simulation was charged (its execute's cap): the
     /// simulation gives it up and is tried again later.
     Preempted,
+    /// (Windows) a time budget of the simulation ran out on a clock that counts a sleep of the
+    /// machine, which slept through it: the host's, tried again later, nothing recorded.
+    Slept,
 }
 
 /// A shared, fire-once abort signal. Cloning shares it.

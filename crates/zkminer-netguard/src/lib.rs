@@ -61,11 +61,12 @@ pub use crate::url::{check_url, MAX_URL_LEN};
 pub use ::url::Url;
 pub use content::{arweave_gateway_url, ipfs_gateway_url, ContentIdDenied};
 pub use doh::DohServer;
+#[cfg(not(windows))]
+pub use facts::RESOLV_CONF_PATHS;
 pub use facts::{
     ipv4_site_prefixes, parse_nameservers, site_prefixes, system_resolvers, EgressPath,
     FactsOptions, HostFacts, RawFacts, DEFAULT_IPV4_SITE_PREFIX_LEN, DEFAULT_IPV6_SITE_PREFIX_LEN,
     DEFAULT_NEAR_HOP_LIMIT, IPV4_SITE_PREFIX_LENS, IPV6_SITE_PREFIX_LENS, NEAR_HOP_LIMITS,
-    RESOLV_CONF_PATHS,
 };
 pub use host::{check_host_name, HostDenied, INTERNAL_SUFFIXES};
 pub use ip::{canonical_ip, is_global, prefix_is_global, Prefix, PrefixParseError};

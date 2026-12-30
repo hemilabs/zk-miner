@@ -185,7 +185,9 @@ pub fn compute_price(
         return max_price;
     }
 
-    let range = max_price - min_price;
+    // The arguments can be an endpoint's answer: a minimum above the maximum (which the contract
+    // refuses) is a range of nothing, not a subtraction that overflows.
+    let range = max_price.saturating_sub(min_price);
     let elapsed = elapsed as u128;
     let period = ramp_up_period as u128;
 
@@ -211,7 +213,10 @@ pub fn compute_price(
 }
 
 /// Computes the speed premium bonus.
-/// Exact mirror of `AuctionMath.computeSpeedBonus`.
+/// Mirror of `AuctionMath.computeSpeedBonus` for the values the contract holds (a time remaining
+/// within the timeout, so a bonus within the premium). The arguments can be an endpoint's answer:
+/// a time remaining far past the timeout saturates at `u128::MAX` instead of panicking in the
+/// conversion.
 pub fn compute_speed_bonus(
     speed_premium: u128,
     effective_time_remaining: u64,
@@ -222,7 +227,7 @@ pub fn compute_speed_bonus(
     }
     // Use U256 to avoid u128 overflow for large speed_premium * time
     let product = U256::from(speed_premium) * U256::from(effective_time_remaining as u128);
-    (product / U256::from(fulfillment_timeout as u128)).to::<u128>()
+    (product / U256::from(fulfillment_timeout as u128)).saturating_to::<u128>()
 }
 
 /// Computes collateral using ceiling division.
@@ -347,7 +352,9 @@ pub fn compute_release_penalty(
     std::cmp::min(penalty, total)
 }
 
-/// Estimate the total prover reward for a job.
+/// Estimate the total prover reward for a job: `(net_payout, protocol_fee, speed_bonus)`. The
+/// amounts can be an endpoint's answer, so the sums and the fee saturate at `u128::MAX` rather
+/// than overflow (a panic in a debug build, a wrapped, small-looking reward in a release one).
 pub fn estimate_prover_reward(
     settled_price: u128,
     bonus_amount: u128,
@@ -358,11 +365,13 @@ pub fn estimate_prover_reward(
 ) -> (u128, u128, u128) {
     let speed_bonus = compute_speed_bonus(speed_premium, time_remaining, fulfillment_timeout);
 
-    let gross = settled_price + bonus_amount + speed_bonus;
+    let gross = settled_price
+        .saturating_add(bonus_amount)
+        .saturating_add(speed_bonus);
     // Protocol fee is on settled_price only (matching Solidity contract)
     let protocol_fee = (U256::from(settled_price) * U256::from(fee_rate_bps as u128)
         / U256::from(10000u128))
-    .to::<u128>();
+    .saturating_to::<u128>();
     let net_payout = gross.saturating_sub(protocol_fee);
 
     (net_payout, protocol_fee, speed_bonus)
@@ -387,6 +396,47 @@ mod tests {
         // Sanity: a normal case still computes a finite, affordable value.
         let normal = compute_collateral(1_000_000_000_000_000_000u128, 15000, 0);
         assert!(normal > 0 && normal < u128::MAX);
+    }
+
+    /// Amounts and times an endpoint could answer with never panic or wrap the reward
+    /// arithmetic: they saturate.
+    #[test]
+    fn reward_arithmetic_saturates_on_extreme_values() {
+        // A time remaining far past the timeout: the quotient does not fit a u128.
+        assert_eq!(compute_speed_bonus(u128::MAX, u64::MAX, 1), u128::MAX);
+        assert_eq!(compute_speed_bonus(u128::MAX, 2, 1), u128::MAX);
+        // The contract's range: the whole premium at the start, a share of it later, none without
+        // a premium or a timeout.
+        assert_eq!(compute_speed_bonus(1_000, 3_600, 3_600), 1_000);
+        assert_eq!(compute_speed_bonus(1_000, 900, 3_600), 250);
+        assert_eq!(compute_speed_bonus(0, 900, 3_600), 0);
+        assert_eq!(compute_speed_bonus(1_000, 900, 0), 0);
+        assert_eq!(compute_speed_bonus(u128::MAX, 3_600, 3_600), u128::MAX);
+
+        // Sums past u128 saturate instead of wrapping to a small reward.
+        let (net, fee, bonus) = estimate_prover_reward(u128::MAX, u128::MAX, u128::MAX, 10, 10, 0);
+        assert_eq!((net, fee, bonus), (u128::MAX, 0, u128::MAX));
+        // A fee rate over 100% of a huge price does not fit either: the fee saturates, and the
+        // payout is what is left of the (saturated) gross.
+        let (net, fee, _) = estimate_prover_reward(u128::MAX, 0, 0, 0, 10, u16::MAX);
+        assert_eq!((net, fee), (0, u128::MAX));
+        // An ordinary job: 5% of the price, and the bonus on top.
+        let (net, fee, bonus) = estimate_prover_reward(1_000_000, 500, 1_000, 900, 3_600, 500);
+        assert_eq!(
+            (net, fee, bonus),
+            (1_000_000 + 500 + 250 - 50_000, 50_000, 250)
+        );
+
+        // A minimum above the maximum (a config the contract refuses) is a range of nothing.
+        for curve in [CurveType::Linear, CurveType::Quadratic] {
+            assert_eq!(compute_price(10, 5, 3_600, curve, 100), 10);
+            assert_eq!(compute_price(u128::MAX, 0, u64::MAX, curve, 1), u128::MAX);
+        }
+        // The widest honest range does not overflow on the way.
+        assert_eq!(
+            compute_price(0, u128::MAX, u64::MAX, CurveType::Linear, u64::MAX - 1),
+            u128::MAX - (u128::MAX / u64::MAX as u128)
+        );
     }
 
     #[test]

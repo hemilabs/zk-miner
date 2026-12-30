@@ -16,19 +16,39 @@
 //!   `MOCK_PROVE_DELAY_SECS`) with an `Internal` error, as the SP1 worker refuses a proof when its
 //!   server cannot start (SP1 Metal port ZS11). With `MOCK_REFUSED_FILE` set, it first writes the
 //!   refused marker for that request there, as the SP1 worker does for a refusal while paused.
+//! - `MOCK_DEAF_AFTER_COMMANDS`: after answering this many commands (the handshake is the first)
+//!   the worker stays alive and never reads its input again, as a worker that a guest took over
+//!   may.
+//! - `MOCK_PIPE_HOLDER`: on a Prove, first start a child that inherits this worker's output pipe
+//!   and outlives it (ten minutes), then `"exit"` (exit 1 at once: the pipe stays open in the
+//!   child) or `"hang"`. `MOCK_PIPE_HOLDER_PID_FILE`: a file the child's pid is written to.
+//! - `MOCK_LOCK_SELF`: on a Prove (before `MOCK_HANG_ON` applies), give this process an access
+//!   list that grants nobody anything, so that it can no longer be opened by its pid (Windows; a
+//!   no-op elsewhere).
 //! - `MOCK_HOLD_MIB`: at start, allocate and touch this many MiB and hold them for the worker's
 //!   life, as SP1's measure worker holds its CPU prover on a Mac (SP1 Metal port ZS11).
 //! - `MOCK_BENCH_ROWS`: `"all"` answers each `Benchmark` request with one made-up row per requested
 //!   program (1M cycles in 1 s), as a worker on which everything proved; unset = no rows (W10-BENCH).
 //!   `MOCK_BENCH_DROP`: comma-separated program names left out of those rows, as a real worker leaves
 //!   out a program that failed to prove and verify (`zkop-mix` drops the score).
-//! - `MOCK_CRASH_CODE`: the exit code for `MOCK_CRASH_ON` on `"prove"` and `"benchmark"`. Default: 1.
+//! - `MOCK_BENCH_LIE`: what the rows of `MOCK_BENCH_ROWS` say that is not so, as a worker that a
+//!   guest took over may: `rate` (a throughput of 1e30 beside honest cycles and seconds), `wrap` (a
+//!   wrap of 8.5e18 s), `backend` (rows filed under `sp1`), `twice` (the first program's row a
+//!   second time) or `extra` (a row for a program nobody asked for).
+//! - `MOCK_BENCH_DRIP`: `<count>:<ms>`: answer a Benchmark of more than one program (the suite,
+//!   whose progress the miner follows) with this many `BenchmarkProgress` frames for its first
+//!   program, one every so many milliseconds, and then nothing.
+//! - `MOCK_CRASH_CODE`: the exit code for `MOCK_CRASH_ON`. Default: 1.
+//! - `MOCK_CRASH_AFTER`: how many commands of the `MOCK_CRASH_ON` kind are answered before the
+//!   crash. Default: 0 (the first one crashes).
 //! - `MOCK_SERVER_OOM`: set to anything to have a child, standing in for a prover's server, allocate
 //!   until the kernel kills it, before `MOCK_CRASH_ON` applies on `"prove"`: a host OOM killing a
 //!   server and not the worker. First lowers this worker's own cgroup limit to 256 MiB, and exits 99
 //!   if it cannot, so the child can never eat the host.
 //! - `MOCK_HOLD_SHM`: a `/dev/shm` name to create and map before hanging on an Execute, as SP1's native
 //!   executor stages a guest there, and leaves it behind if killed.
+//! - `MOCK_DEVICES`: the PCI addresses a `Devices` is answered with, comma-separated (empty:
+//!   none). Unset, the answer is that it cannot say (`Err`), which the miner lets through.
 //! - `MOCK_BACKEND`: backend name for the HelloAck response. Default: `"mock"`.
 //! - `MOCK_SDK_VERSION` / `MOCK_PROTOCOL_VERSION`: the HelloAck's `sdk_version` (default
 //!   `"mock 0.1.0"`) and `protocol_version` (default this build's), to stand in for a worker built on
@@ -47,8 +67,14 @@
 //!   `unknown` for `None`. Default: 0.
 //! - `MOCK_PROTOCOL_VERSION`: the protocol version HelloAck reports. Default: this build's.
 //! - `MOCK_PROVE_ERROR_KIND`: answer every Prove with a `WorkerResponse::Error` of this kind
-//!   (`resource_exhausted`, `proof_failed` or `invalid_input`), and `MOCK_PROVE_ERROR_MESSAGE` as
-//!   its message.
+//!   (`resource_exhausted`, `proof_failed`, `invalid_input` or `program_mismatch`), and
+//!   `MOCK_PROVE_ERROR_MESSAGE` as its message. `MOCK_PROVE_ERROR_AFTER`: how many Proves this
+//!   process answers with a proof first (default 0), as a worker that a proof's guest took over
+//!   may fail every later job.
+//! - `MOCK_PROVE_FLOOD`: `<kind>:<count>`: before it answers a Prove, send this many frames nobody
+//!   asked for, as a worker that a guest took over may: `unexpected` (a `WarmupDone` with a
+//!   megabyte of text each), `stage` (stage reports whose count moves within one stage) or
+//!   `changes` (stage reports that change stage every time).
 //! - `MOCK_OOM_UNLESS_CAP_AT_MOST`: answer a Prove, and a Benchmark, with a `ResourceExhausted`
 //!   error unless `ZKMINER_SP1_ELEMENT_THRESHOLD_CAP` (the SP1 shard-size cap the dispatcher spawns
 //!   a worker with) is set to at most this: a program, or a card, that fits only at the smaller size.
@@ -66,10 +92,20 @@
 //! - `MOCK_SETUP_SECS`: a one-time setup of this many seconds (default 0), paid by the first
 //!   Warmup, Execute or ProgramId, as SP1's measure worker builds its CPU prover on first use.
 //! - `MOCK_WARMUP_LOG`: a file each Warmup appends a line to, so a test can count them.
+//! - `MOCK_EXECUTE_LIE_AFTER`: after this many Executes answered by this process, an Execute
+//!   reports 1 cycle, as a worker that an earlier guest took over may lie about every later job.
 //! - `MOCK_BENCHMARK_SECS`: how long each Benchmark request takes (default 0): a benchmark is several
 //!   (the warm-up, the suite), so a test can make the whole run outlast a per-step deadline.
 //! - `MOCK_PROTOCOL_VERSION`: the protocol version the HelloAck reports, as a worker built for
 //!   another version would. Default: this build's.
+//! - `MOCK_PQ_UNIT`: act as the Keccak STARK CPU unit: `PqParams` is answered with
+//!   [`MOCK_PQ_PARAMS`], and each `Rewrap` (after `MOCK_REWRAP_MS`, default 0) with a made-up
+//!   receipt (`ok`), with the `InvalidInput` refusal a unit gives a receipt that does not verify
+//!   (`refuse`), with nothing (`hang`), or, first, with a `GrindNeeded` whose `GrindNonce` it waits
+//!   for (`grind`). Each `Rewrap` appends `rewrap pid=<pid>` to `MOCK_RECORD_TO`, and `grind`
+//!   appends the nonce it was sent. Unset: `PqParams` and `Rewrap` are refused, as a GPU worker
+//!   refuses them.
+//! - `MOCK_HANG_ON=grind`: a card's `Grind` is never answered, as a wedged kernel's.
 
 use std::io::{self, BufReader, BufWriter};
 use std::time::Duration;
@@ -78,6 +114,9 @@ use zkminer_prover_protocol::types::ErrorKind;
 use zkminer_prover_protocol::{
     read_message, write_message, FrameError, WorkerCommand, WorkerResponse, PROTOCOL_VERSION,
 };
+
+/// The Keccak stage parameters `MOCK_PQ_UNIT` reports (a test passes them as the host's own).
+const MOCK_PQ_PARAMS: [u8; 32] = [0x5a; 32];
 
 #[cfg(unix)]
 fn start_lurker() {
@@ -106,7 +145,83 @@ fn start_lurker() {
 #[cfg(not(unix))]
 fn start_lurker() {}
 
+/// `MOCK_LOCK_SELF`: an empty access list on this process, which refuses every later open of it by
+/// pid (a handle from before, such as the one it was created with, keeps its rights).
+#[cfg(windows)]
+fn lock_self() {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Acl {
+        revision: u8,
+        sbz1: u8,
+        size: u16,
+        ace_count: u16,
+        sbz2: u16,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: i32,
+            info: u32,
+            owner: *const c_void,
+            group: *const c_void,
+            dacl: *const Acl,
+            sacl: *const c_void,
+        ) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    const SE_KERNEL_OBJECT: i32 = 6;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    let nobody = Acl {
+        revision: 2,
+        sbz1: 0,
+        size: std::mem::size_of::<Acl>() as u16,
+        ace_count: 0,
+        sbz2: 0,
+    };
+    // SAFETY: this process's own pseudo-handle, and a valid empty ACL that outlives the call.
+    let rc = unsafe {
+        SetSecurityInfo(
+            GetCurrentProcess(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null(),
+            std::ptr::null(),
+            &nobody,
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "MOCK_LOCK_SELF: SetSecurityInfo failed");
+}
+
+#[cfg(not(windows))]
+fn lock_self() {}
+
+/// `MOCK_PIPE_HOLDER`: a child of this worker that holds its output pipe open and outlives it.
+fn start_pipe_holder() {
+    let holder = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("MOCK_BE_PIPE_HOLDER", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("MOCK_PIPE_HOLDER: spawn");
+    if let Some(file) = std::env::var_os("MOCK_PIPE_HOLDER_PID_FILE") {
+        std::fs::write(file, holder.id().to_string()).expect("MOCK_PIPE_HOLDER_PID_FILE");
+    }
+    std::mem::forget(holder);
+}
+
 fn main() {
+    // A `MOCK_PIPE_HOLDER` child: it only holds the pipe it inherited.
+    if std::env::var_os("MOCK_BE_PIPE_HOLDER").is_some() {
+        std::thread::sleep(Duration::from_secs(600));
+        return;
+    }
     // The Windows miner's Medium-integrity install step before a Low worker's warm-up: nothing to
     // install, answered as a real worker answers it.
     if std::env::args().any(|a| a == zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG) {
@@ -137,6 +252,16 @@ fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
+    let mut crash_after: u32 = std::env::var("MOCK_CRASH_AFTER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    // Whether the crash is due at a command of the `MOCK_CRASH_ON` kind, counting it otherwise.
+    let mut crash_due = move || {
+        let due = crash_after == 0;
+        crash_after = crash_after.saturating_sub(1);
+        due
+    };
     let fail_on = std::env::var("MOCK_FAIL_ON").unwrap_or_default();
     let fail_message =
         std::env::var("MOCK_FAIL_MESSAGE").unwrap_or_else(|_| "mock: forced failure".to_string());
@@ -192,12 +317,39 @@ fn main() {
             std::thread::sleep(d);
         }
     };
+    let pq_unit = std::env::var("MOCK_PQ_UNIT").unwrap_or_default();
+    let rewrap_delay = Duration::from_millis(
+        std::env::var("MOCK_REWRAP_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+    );
 
     let mut stdin = BufReader::new(io::stdin().lock());
     let mut stdout = BufWriter::new(io::stdout().lock());
 
+    let deaf_after: Option<u32> = std::env::var("MOCK_DEAF_AFTER_COMMANDS")
+        .ok()
+        .map(|v| v.trim().parse().expect("MOCK_DEAF_AFTER_COMMANDS"));
+    let mut commands = 0u32;
     let mut first = true;
+    let prove_error_after: u32 = std::env::var("MOCK_PROVE_ERROR_AFTER")
+        .ok()
+        .map(|v| v.trim().parse().expect("MOCK_PROVE_ERROR_AFTER"))
+        .unwrap_or(0);
+    let mut proves = 0u32;
+    let lie_after: Option<u32> = std::env::var("MOCK_EXECUTE_LIE_AFTER")
+        .ok()
+        .map(|v| v.trim().parse().expect("MOCK_EXECUTE_LIE_AFTER"));
+    let mut executes = 0u32;
     loop {
+        if deaf_after.is_some_and(|n| commands >= n) {
+            // Alive, and reading nothing more.
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        commands += 1;
         let cmd: WorkerCommand = match read_message(&mut stdin) {
             Ok(cmd) => cmd,
             Err(FrameError::UnexpectedEof) => break,
@@ -224,6 +376,20 @@ fn main() {
                 write_message(&mut stdout, &resp).unwrap();
             }
 
+            // `MOCK_DEVICES`: the PCI addresses it answers, comma-separated (empty: none); unset,
+            // it cannot say.
+            WorkerCommand::Devices => {
+                let seen = match std::env::var("MOCK_DEVICES") {
+                    Ok(list) => Ok(list
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()),
+                    Err(_) => Err("mock: not read".to_string()),
+                };
+                write_message(&mut stdout, &WorkerResponse::Devices { seen }).unwrap();
+            }
+
             WorkerCommand::Capabilities => {
                 let resp = WorkerResponse::CapabilitiesReport {
                     backend: backend.clone(),
@@ -237,7 +403,7 @@ fn main() {
 
             WorkerCommand::Benchmark { programs, po2 } => {
                 record(format!("benchmark po2={po2:?}"));
-                if crash_on == "benchmark" || crash_on == "both" {
+                if (crash_on == "benchmark" || crash_on == "both") && crash_due() {
                     std::process::exit(crash_code);
                 }
                 if hang_on == "benchmark" || hang_on == "both" {
@@ -247,6 +413,30 @@ fn main() {
                     }
                 }
                 std::thread::sleep(benchmark_delay);
+                if let Some(drip) = std::env::var("MOCK_BENCH_DRIP")
+                    .ok()
+                    .filter(|_| programs.len() > 1)
+                {
+                    let (count, ms) = drip.split_once(':').expect("MOCK_BENCH_DRIP");
+                    let count: u32 = count.parse().expect("MOCK_BENCH_DRIP");
+                    let ms: u64 = ms.parse().expect("MOCK_BENCH_DRIP");
+                    let row = mock_benchmark_row(&backend, &programs[0], "");
+                    for _ in 0..count {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        let frame = WorkerResponse::BenchmarkProgress {
+                            entry: row.clone(),
+                            program_index: 1,
+                            total_programs: programs.len() as u32,
+                        };
+                        // The miner may stop reading and end this worker: no panic then.
+                        if write_message(&mut stdout, &frame).is_err() {
+                            std::process::exit(0);
+                        }
+                    }
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    }
+                }
                 let resp = if fail_on == "benchmark" {
                     WorkerResponse::Error {
                         request_id: 0,
@@ -287,8 +477,25 @@ fn main() {
                         .stdout(std::process::Stdio::null())
                         .status();
                 }
-                if crash_on == "prove" || crash_on == "both" {
+                if (crash_on == "prove" || crash_on == "both") && crash_due() {
                     std::process::exit(crash_code);
+                }
+                match std::env::var("MOCK_PIPE_HOLDER").as_deref() {
+                    Ok("exit") => {
+                        start_pipe_holder();
+                        std::process::exit(1);
+                    }
+                    Ok("hang") => {
+                        start_pipe_holder();
+                        loop {
+                            std::thread::sleep(Duration::from_secs(3600));
+                        }
+                    }
+                    Ok(other) => panic!("MOCK_PIPE_HOLDER={other}"),
+                    Err(_) => {}
+                }
+                if std::env::var_os("MOCK_LOCK_SELF").is_some() {
+                    lock_self();
                 }
                 if hang_on == "prove" || hang_on == "both" {
                     loop {
@@ -323,11 +530,47 @@ fn main() {
                     write_message(&mut stdout, &resp).unwrap();
                     continue;
                 }
+                if let Ok(flood) = std::env::var("MOCK_PROVE_FLOOD") {
+                    use zkminer_prover_protocol::{ProveStage, StageReport};
+                    let (kind, count) = flood.split_once(':').expect("MOCK_PROVE_FLOOD");
+                    let count: u32 = count.parse().expect("MOCK_PROVE_FLOOD");
+                    for i in 1..=count {
+                        let frame = match kind {
+                            "unexpected" => WorkerResponse::WarmupDone {
+                                request_id,
+                                summary: "x".repeat(1 << 20),
+                                groth16_helper: false,
+                            },
+                            "stage" | "changes" => WorkerResponse::ProveStage {
+                                request_id,
+                                report: StageReport {
+                                    stage: if kind == "changes" && i % 2 == 0 {
+                                        ProveStage::Finish
+                                    } else {
+                                        ProveStage::Prove
+                                    },
+                                    done: i,
+                                    total: count,
+                                    total_final: true,
+                                },
+                            },
+                            other => panic!("MOCK_PROVE_FLOOD={other}"),
+                        };
+                        // The miner may stop reading and end this worker: no panic then.
+                        if write_message(&mut stdout, &frame).is_err() {
+                            std::process::exit(0);
+                        }
+                    }
+                }
                 let oom = oom_at_cap;
+                let proved_before = proves;
+                proves += 1;
                 let error_kind = match std::env::var("MOCK_PROVE_ERROR_KIND").as_deref() {
+                    Ok(_) if proved_before < prove_error_after => None,
                     Ok("resource_exhausted") => Some(ErrorKind::ResourceExhausted),
                     Ok("proof_failed") => Some(ErrorKind::ProofFailed),
                     Ok("invalid_input") => Some(ErrorKind::InvalidInput),
+                    Ok("program_mismatch") => Some(ErrorKind::ProgramMismatch),
                     Ok(other) => panic!("MOCK_PROVE_ERROR_KIND={other}"),
                     Err(_) => oom.then_some(ErrorKind::ResourceExhausted),
                 };
@@ -402,8 +645,8 @@ fn main() {
             WorkerCommand::Execute {
                 request_id, po2, ..
             } => {
-                if crash_on == "execute" || crash_on == "both" {
-                    std::process::exit(1);
+                if (crash_on == "execute" || crash_on == "both") && crash_due() {
+                    std::process::exit(crash_code);
                 }
                 set_up();
                 #[cfg(unix)]
@@ -419,9 +662,15 @@ fn main() {
                         std::thread::sleep(Duration::from_secs(3600));
                     }
                 }
+                let lies = lie_after.is_some_and(|n| executes >= n);
+                executes += 1;
                 let resp = WorkerResponse::ExecuteResult {
                     request_id,
-                    cycles: 1000 + u64::from(po2.unwrap_or(0)),
+                    cycles: if lies {
+                        1
+                    } else {
+                        1000 + u64::from(po2.unwrap_or(0))
+                    },
                     duration_secs: 0.01,
                     journal_len: journal.len() as u64,
                     peak_host_bytes: 0,
@@ -485,7 +734,7 @@ fn main() {
                         "note: run with `RUST_BACKTRACE=1` environment variable to display a \
                          backtrace"
                     );
-                    std::process::exit(1);
+                    std::process::exit(crash_code);
                 }
                 if let Some(log) = std::env::var_os("MOCK_WARMUP_LOG") {
                     use std::io::Write;
@@ -548,7 +797,62 @@ fn main() {
                 write_message(&mut stdout, &resp).unwrap();
             }
 
-            // The mock is not a Keccak STARK CPU unit.
+            // `MOCK_PQ_UNIT`: a Keccak STARK CPU unit (see the module docs).
+            WorkerCommand::PqParams { request_id } if !pq_unit.is_empty() => {
+                let resp = WorkerResponse::PqParamsResult {
+                    request_id,
+                    pq_params: MOCK_PQ_PARAMS,
+                };
+                write_message(&mut stdout, &resp).unwrap();
+            }
+            WorkerCommand::Rewrap { request_id, .. } if !pq_unit.is_empty() => {
+                record(format!("rewrap pid={}", std::process::id()));
+                std::thread::sleep(rewrap_delay);
+                let mut grind_on_gpu = false;
+                match pq_unit.as_str() {
+                    "hang" => loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    },
+                    "refuse" => {
+                        let resp = WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: "mock: the receipt does not verify".to_string(),
+                        };
+                        write_message(&mut stdout, &resp).unwrap();
+                        continue;
+                    }
+                    "grind" => {
+                        let ask = WorkerResponse::GrindNeeded {
+                            request_id,
+                            state: [7; 32],
+                            bits: 8,
+                            start: 0,
+                        };
+                        write_message(&mut stdout, &ask).unwrap();
+                        match read_message::<_, WorkerCommand>(&mut stdin) {
+                            Ok(WorkerCommand::GrindNonce { nonce, .. }) => {
+                                record(format!("grind nonce={nonce:?}"));
+                                grind_on_gpu = nonce.is_some();
+                            }
+                            _ => break,
+                        }
+                    }
+                    _ => {}
+                }
+                let resp = WorkerResponse::RewrapResult {
+                    request_id,
+                    stark_receipt: b"mock keccak receipt".to_vec(),
+                    stage_secs: rewrap_delay.as_secs_f64(),
+                    grind_secs: 0.0,
+                    grind_on_gpu,
+                };
+                write_message(&mut stdout, &resp).unwrap();
+            }
+            WorkerCommand::Grind { .. } if hang_on == "grind" => loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            },
+            // Otherwise the mock is not a Keccak STARK CPU unit, nor a card that grinds.
             WorkerCommand::PqParams { request_id }
             | WorkerCommand::Rewrap { request_id, .. }
             | WorkerCommand::Grind { request_id, .. }
@@ -600,6 +904,7 @@ fn hold_shm(name: &str) {
 }
 
 /// Lower `memory.max` of the cgroup this process is in, and read it back.
+#[cfg(not(windows))]
 fn limit_own_cgroup_memory(bytes: u64) -> io::Result<()> {
     let own = std::fs::read_to_string("/proc/self/cgroup")?;
     let relative = own
@@ -612,6 +917,12 @@ fn limit_own_cgroup_memory(bytes: u64) -> io::Result<()> {
         return Err(io::ErrorKind::Other.into());
     }
     Ok(())
+}
+
+/// Windows has no cgroups (and a path rooted at `/` there is a file at the current drive's root).
+#[cfg(windows)]
+fn limit_own_cgroup_memory(_bytes: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// The bytes of a hex environment variable (an optional `0x` prefix allowed); empty when unset.
@@ -629,7 +940,29 @@ fn hex_env(name: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The rows `MOCK_BENCH_ROWS` / `MOCK_BENCH_DROP` ask for (see the module docs).
+/// One made-up row for `p`: 1M cycles in 1 s, but for what `lie` (`MOCK_BENCH_LIE`) says of it.
+fn mock_benchmark_row(
+    backend: &str,
+    p: &zkminer_prover_protocol::BenchmarkProgramSpec,
+    lie: &str,
+) -> zkminer_prover_protocol::BenchmarkEntry {
+    zkminer_prover_protocol::BenchmarkEntry {
+        program_name: p.name.clone(),
+        prover_backend: if lie == "backend" { "sp1" } else { backend }.to_string(),
+        cycles: 1_000_000,
+        duration_secs: 1.0,
+        throughput: if lie == "rate" { 1e30 } else { 1_000_000.0 },
+        weight: p.weight,
+        precompile: p.precompile,
+        wrap_secs: p
+            .measure_wrap
+            .then_some(if lie == "wrap" { 8.5e18 } else { 0.5 }),
+        power_state: None,
+    }
+}
+
+/// The rows `MOCK_BENCH_ROWS` / `MOCK_BENCH_DROP` ask for (see the module docs), as
+/// `MOCK_BENCH_LIE` has them.
 fn mock_benchmark_rows(
     backend: &str,
     programs: &[zkminer_prover_protocol::BenchmarkProgramSpec],
@@ -639,19 +972,21 @@ fn mock_benchmark_rows(
     }
     let drop = std::env::var("MOCK_BENCH_DROP").unwrap_or_default();
     let dropped: Vec<&str> = drop.split(',').map(str::trim).collect();
-    programs
+    let lie = std::env::var("MOCK_BENCH_LIE").unwrap_or_default();
+    let mut rows: Vec<_> = programs
         .iter()
         .filter(|p| !dropped.contains(&p.name.as_str()))
-        .map(|p| zkminer_prover_protocol::BenchmarkEntry {
-            program_name: p.name.clone(),
-            prover_backend: backend.to_string(),
-            cycles: 1_000_000,
-            duration_secs: 1.0,
-            throughput: 1_000_000.0,
-            weight: p.weight,
-            precompile: p.precompile,
-            wrap_secs: p.measure_wrap.then_some(0.5),
-            power_state: None,
-        })
-        .collect()
+        .map(|p| mock_benchmark_row(backend, p, &lie))
+        .collect();
+    if let Some(mut again) = rows.first().cloned() {
+        match lie.as_str() {
+            "twice" => rows.push(again),
+            "extra" => {
+                again.program_name = "not-asked-for".to_string();
+                rows.push(again);
+            }
+            _ => {}
+        }
+    }
+    rows
 }

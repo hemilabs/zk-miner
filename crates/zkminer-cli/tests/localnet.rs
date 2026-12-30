@@ -2081,10 +2081,17 @@ impl Miner {
             let _ = self.child.wait();
             return Some(ExitStatus::from_raw(0));
         }
-        // Windows: `zkminer stop` (drain) through its request file, which a headless miner polls.
+        // Windows: `zkminer stop` (drain) through its request file, which a headless miner polls,
+        // written as `zkminer stop` writes it: this account's alone (the miner obeys no other).
         #[cfg(windows)]
-        std::fs::write(self.dir.join(".zkminer").join("stop-request"), "drain")
-            .expect("write the stop request");
+        {
+            use std::io::Write;
+            let path = self.dir.join(".zkminer").join("stop-request");
+            let _ = std::fs::remove_file(&path);
+            zkminer_config::wallet::create_private(&path)
+                .and_then(|mut f| f.write_all(b"drain"))
+                .expect("write the stop request");
+        }
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if let Some(status) = self.exit_status() {
@@ -3289,7 +3296,7 @@ async fn holds_off_while_the_router_is_paused() {
     let mut failures = Vec::new();
     if !wait_for_line(
         &mut miner,
-        "PAUSED: the router or Registry is paused",
+        "PROTOCOL-PAUSED — the router or Registry is paused",
         Duration::from_secs(120),
     )
     .await
@@ -3470,7 +3477,7 @@ fn keccak_stark_config(config: &Path, keys: u32) {
     let mut c = ZkMinerConfig::load(Some(config)).expect("read the miner config back");
     c.prover.pq.pq_uploader_keys = Some(keys);
     c.dev.da_backlog_bytes = Some(0);
-    c.witness.hemi_per_eth = Some(1.0);
+    c.witness.hemi_per_eth = Some(zkminer_config::witness::HEMI_PER_ETH_MIN);
     c.witness.hemi_per_eth_expires =
         Some((chrono::Utc::now() + chrono::Duration::days(20)).to_rfc3339());
     c.save(Some(config)).expect("write the miner config");
@@ -4491,8 +4498,9 @@ async fn resumes_a_keccak_stark_session_after_a_crash() {
 /// for one miner holding every worker, until each is fulfilled on the fork; then every slot named in
 /// `ZKMINER_LOCALNET_EXPECT_SLOTS` must have proved at least one of them.
 ///
-/// Needs `ZKMINER_LOCALNET_MINE_ALL=1`, `ZKMINER_LOCALNET_WORKERS` (the risc0 workers, `:`-separated,
-/// the first exporting the risc0 guest) and `ZKMINER_LOCALNET_SP1_WORKER` (with its servers beside it).
+/// Needs `ZKMINER_LOCALNET_MINE_ALL=1`, `ZKMINER_LOCALNET_WORKERS` (the risc0 workers, separated as
+/// in `PATH`: `;` on Windows, whose paths hold a drive letter's `:`, and `:` elsewhere; the first
+/// exporting the risc0 guest) and `ZKMINER_LOCALNET_SP1_WORKER` (with its servers beside it).
 /// Optional: `ZKMINER_LOCALNET_COPIES` (default 3) and `ZKMINER_LOCALNET_SP1_COPIES` (default the
 /// same): how many jobs of each case the risc0 and the SP1 program get. `ZKMINER_LOCALNET_RISC0_PO2`
 /// (`gpu1=19,...`). `SP1_GROTH16_CIRCUIT_PATH`, `XDG_CACHE_HOME`, `ZKMINER_MIN_AVAILABLE_VRAM_MB` and
@@ -4787,13 +4795,19 @@ struct EveryGpu {
     copies: [usize; 2],
 }
 
+/// The workers `ZKMINER_LOCALNET_WORKERS` lists: separated as in `PATH` (`;` on Windows, `:`
+/// elsewhere), so that a Windows path keeps its drive letter (`C:\...`); empty entries skipped.
+fn worker_list(list: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(list)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
 async fn every_gpu(name: &str) -> EveryGpu {
-    let workers: Vec<PathBuf> = std::env::var("ZKMINER_LOCALNET_WORKERS")
-        .expect("ZKMINER_LOCALNET_WORKERS: the risc0 workers, `:`-separated")
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let workers = worker_list(&std::env::var_os("ZKMINER_LOCALNET_WORKERS").expect(
+        "ZKMINER_LOCALNET_WORKERS: the risc0 workers, separated as in PATH (`;` on Windows, `:` \
+         elsewhere)",
+    ));
     let sp1_worker = PathBuf::from(
         std::env::var("ZKMINER_LOCALNET_SP1_WORKER").expect("ZKMINER_LOCALNET_SP1_WORKER"),
     );
@@ -5283,6 +5297,35 @@ async fn finish_or_report(world: World, dir: RunDir, miner: Miner, failures: Vec
 
 /// The occupancy arithmetic on a hand-made log: two cards, the queue empty once the last proof starts.
 #[test]
+fn the_worker_list_keeps_a_windows_drive_letter() {
+    #[cfg(windows)]
+    {
+        let list =
+            r"C:\zk\provers\zkminer-prove-risc0-cuda.exe;;D:\w\zkminer-prove-risc0-intel.exe";
+        assert_eq!(
+            worker_list(list.as_ref()),
+            [
+                PathBuf::from(r"C:\zk\provers\zkminer-prove-risc0-cuda.exe"),
+                PathBuf::from(r"D:\w\zkminer-prove-risc0-intel.exe"),
+            ]
+        );
+        // One path, as the GPU runs give it.
+        assert_eq!(
+            worker_list(r"C:\zk\zkminer-prove-risc0-cuda.exe".as_ref()),
+            [PathBuf::from(r"C:\zk\zkminer-prove-risc0-cuda.exe")]
+        );
+    }
+    #[cfg(unix)]
+    assert_eq!(
+        worker_list("/p/zkminer-prove-risc0-cuda::/p/zkminer-prove-risc0-rocm".as_ref()),
+        [
+            PathBuf::from("/p/zkminer-prove-risc0-cuda"),
+            PathBuf::from("/p/zkminer-prove-risc0-rocm"),
+        ]
+    );
+}
+
+#[test]
 fn occupancy_is_measured_while_work_waits() {
     let line = |at: &str, slot: &str, secs: &str| {
         format!(
@@ -5766,7 +5809,7 @@ mod witness_support {
         }
         c.witness.callers = vec![world.submitter];
         c.witness.prover_address = Some(world.prover.address());
-        c.witness.hemi_per_eth = Some(1.0);
+        c.witness.hemi_per_eth = Some(zkminer_config::witness::HEMI_PER_ETH_MIN);
         c.witness.hemi_per_eth_expires =
             Some((chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339());
         c.witness.unit_prices = Some(UnitPrices {

@@ -71,9 +71,13 @@ fn unescape_mountinfo(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The mount point of the cgroup2 filesystem in `/proc/self/mountinfo` text.
-pub(crate) fn parse_cgroup2_mount(mountinfo: &str) -> Option<PathBuf> {
-    mountinfo.lines().find_map(|line| {
+/// The mount point of the cgroup2 filesystem in the bytes of `/proc/self/mountinfo`. Line by line:
+/// another mount's name is whatever bytes its maker chose (any local user, with FUSE), and one that
+/// is not text must not hide this line.
+pub(crate) fn parse_cgroup2_mount(mountinfo: impl AsRef<[u8]>) -> Option<PathBuf> {
+    let mut lines = mountinfo.as_ref().split(|b| *b == b'\n');
+    lines.find_map(|line| {
+        let line = String::from_utf8_lossy(line);
         let (pre, post) = line.split_once(" - ")?;
         if post.split_whitespace().next()? != "cgroup2" {
             return None;
@@ -147,8 +151,9 @@ fn validate_spec(spec: &CgroupSpec) -> Result<(), SandboxError> {
 
 /// The mount point of cgroup2 (normally `/sys/fs/cgroup`).
 pub(crate) fn cgroup2_mount() -> Result<PathBuf, SandboxError> {
-    let text = read_file(Path::new("/proc/self/mountinfo"))?;
-    parse_cgroup2_mount(&text)
+    let path = Path::new("/proc/self/mountinfo");
+    let table = std::fs::read(path).map_err(|e| io_ctx(path, e))?;
+    parse_cgroup2_mount(&table)
         .ok_or_else(|| cg_err("no cgroup2 filesystem is mounted (cgroup v1 host?)"))
 }
 
@@ -748,6 +753,11 @@ mod tests {
         );
         let v1 = "30 22 0:26 / /sys/fs/cgroup/pids rw - cgroup cgroup rw,pids\n";
         assert_eq!(parse_cgroup2_mount(v1), None);
+        // Another mount whose name is not text hides nothing.
+        let mut odd = b"60 25 0:51 / /home/eve/\xff\xfe rw - fuse.sshfs h:/ rw\n".to_vec();
+        odd.extend_from_slice(text.as_bytes());
+        assert_eq!(parse_cgroup2_mount(&odd), parse_cgroup2_mount(text));
+        assert!(parse_cgroup2_mount(&odd).is_some());
     }
 
     #[test]

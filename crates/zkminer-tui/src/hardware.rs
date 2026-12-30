@@ -125,7 +125,9 @@ pub type EngineCycles =
 pub fn probe_static() -> HardwareInfo {
     let mut info = HardwareInfo::default();
 
-    // CPU static info
+    // CPU static info. `/proc` is not read on Windows: there a path rooted at `/` is relative to
+    // the current drive, whose root any local account may create folders in.
+    #[cfg(not(windows))]
     if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
         for line in cpuinfo.lines() {
             if line.starts_with("model name") {
@@ -137,6 +139,7 @@ pub fn probe_static() -> HardwareInfo {
         }
     }
     // Count threads from /proc/cpuinfo "processor" entries, cores from unique "core id"
+    #[cfg(not(windows))]
     if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
         let mut thread_count: u32 = 0;
         let mut core_ids = std::collections::HashSet::new();
@@ -268,12 +271,17 @@ impl HwMonitor {
         // rather than blocking the monitor thread.
         let (tx, rx) = tokio::sync::mpsc::channel::<HwRefreshOutput>(2);
 
-        std::thread::Builder::new()
+        // A thread the OS refuses (at the Windows commit limit) costs the dashboard its live
+        // hardware readings, not the start: this runs before the journal's locks are driven. The
+        // receiver then reads as closed.
+        if let Err(e) = std::thread::Builder::new()
             .name("hw-monitor".into())
             .spawn(move || {
                 Self::run(initial, poll_interval, stop_rx, tx);
             })
-            .expect("failed to spawn hw-monitor thread");
+        {
+            tracing::warn!("the hardware monitor could not start ({e}): no live GPU readings");
+        }
 
         (Self { _stop: stop_tx }, rx)
     }
@@ -507,6 +515,7 @@ fn refresh_nvidia_gpu_cached(gpu: &mut GpuInfo, device: &nvml_wrapper::Device) {
 // CPU
 // ---------------------------------------------------------------------------
 
+#[cfg(not(windows))]
 fn refresh_cpu(cpu: &mut CpuInfo, prev: &mut CpuStatSnapshot) {
     // Load average
     if let Ok(la) = fs::read_to_string("/proc/loadavg") {
@@ -560,10 +569,16 @@ fn refresh_cpu(cpu: &mut CpuInfo, prev: &mut CpuStatSnapshot) {
     macos::refresh_cpu(cpu, prev);
 }
 
+/// Windows: no reading here, as before (it has no `/proc`; a path rooted at `/` there is relative
+/// to the current drive, whose root any local account may create folders in).
+#[cfg(windows)]
+fn refresh_cpu(_cpu: &mut CpuInfo, _prev: &mut CpuStatSnapshot) {}
+
 // ---------------------------------------------------------------------------
 // Memory
 // ---------------------------------------------------------------------------
 
+#[cfg(not(windows))]
 fn refresh_memory(mem: &mut MemoryInfo) {
     if let Ok(mi) = fs::read_to_string("/proc/meminfo") {
         let mut total_kb: u64 = 0;
@@ -604,6 +619,10 @@ fn refresh_memory(mem: &mut MemoryInfo) {
     #[cfg(target_os = "macos")]
     macos::refresh_memory(mem);
 }
+
+/// Windows: no reading here, as before (see `refresh_cpu`).
+#[cfg(windows)]
+fn refresh_memory(_mem: &mut MemoryInfo) {}
 
 /// macOS has no `/proc`: the load average from `getloadavg`, CPU use from Mach's host CPU ticks,
 /// memory as the dispatcher reads it (`zkminer_prover::memory`), swap from `vm.swapusage`.
@@ -727,6 +746,7 @@ mod macos {
 // ---------------------------------------------------------------------------
 
 /// Known AMD PCI device IDs → marketing names.
+#[cfg_attr(windows, allow(dead_code))]
 fn amd_gpu_name(device_id: &str) -> String {
     match device_id {
         "0x7550" => "RX 9070 XT".to_string(),
@@ -752,6 +772,7 @@ fn amd_gpu_name(device_id: &str) -> String {
 }
 
 /// Known Intel PCI device IDs → marketing names.
+#[cfg_attr(windows, allow(dead_code))]
 fn intel_gpu_name(device_id: &str) -> String {
     match device_id {
         // Arc Alchemist (DG2)
@@ -790,14 +811,17 @@ fn intel_gpu_name(device_id: &str) -> String {
 }
 
 fn detect_gpus() -> Vec<GpuInfo> {
-    let mut gpus = Vec::new();
+    let mut gpus: Vec<GpuInfo> = Vec::new();
     let mut idx = 0u32;
 
     // Pre-fetch NVIDIA GPU data keyed by PCI bus ID so we can merge it
     // into the DRM card scan below (preserving DRM card order).
     let nvml_data = query_nvml_gpus();
 
-    // Single pass over DRM cards — all vendors in card-number order.
+    // Single pass over DRM cards — all vendors in card-number order. sysfs: not on Windows, where a
+    // path rooted at `/` is relative to the current drive, whose root any local account may create
+    // folders in (its cards are listed below).
+    #[cfg(not(windows))]
     for card_num in 0..16 {
         let base = format!("/sys/class/drm/card{}/device", card_num);
         let base_path = Path::new(&base);
@@ -1111,6 +1135,7 @@ fn query_nvml_gpus() -> std::collections::HashMap<String, NvmlGpuData> {
 }
 
 /// Parse PCI_SLOT_NAME from a uevent file path string.
+#[cfg_attr(windows, allow(dead_code))]
 fn read_pci_slot_from_uevent_path(path: &str) -> Option<String> {
     let content = fs::read_to_string(path).ok()?;
     for line in content.lines() {
@@ -1130,8 +1155,9 @@ fn normalize_pci_bus_id(id: &str) -> String {
     if id.len() > 12 {
         if let Some(first_colon) = id.find(':') {
             let domain = &id[..first_colon];
-            if domain.len() == 8 {
-                return format!("{}{}", &domain[4..], &id[first_colon..]);
+            // `get`, not a slice: an offset inside a character (a malformed id) keeps the id.
+            if let Some(last4) = domain.get(4..).filter(|_| domain.len() == 8) {
+                return format!("{}{}", last4, &id[first_colon..]);
             }
         }
     }
@@ -1236,6 +1262,7 @@ pub(crate) fn find_amd_card(target_idx: u32) -> Option<(String, Option<PathBuf>)
 
 /// Find a DRM card's sysfs device path by global GPU index.
 /// Counts all discrete GPUs (AMD, Intel, NVIDIA) in DRM card order.
+#[cfg(not(windows))]
 fn find_drm_card_by_global_idx(target_idx: u32) -> Option<(String, String)> {
     let mut idx = 0u32;
     for card_num in 0..16 {
@@ -1257,6 +1284,14 @@ fn find_drm_card_by_global_idx(target_idx: u32) -> Option<(String, String)> {
             idx += 1;
         }
     }
+    None
+}
+
+/// Windows has no sysfs: no card has a sysfs path, and its readings come from NVML and the
+/// vendors' libraries. Not read: a path rooted at `/` there is relative to the current drive,
+/// whose root any local account may create folders in.
+#[cfg(windows)]
+fn find_drm_card_by_global_idx(_target_idx: u32) -> Option<(String, String)> {
     None
 }
 
@@ -1435,7 +1470,9 @@ fn refresh_intel_gpu(
     // which every worker of ours is: anyone else's use of the card does not show.
     if let Some(snap) = energy_snap.as_deref_mut() {
         if gpu_active && !gpu.pci_bus_id.is_empty() {
-            let (now, capacity) = drm_engine_cycles(Path::new("/proc"), &gpu.pci_bus_id);
+            let (now, capacity) = PROC
+                .map(|proc_root| drm_engine_cycles(Path::new(proc_root), &gpu.pci_bus_id))
+                .unwrap_or_default();
             gpu.gpu_usage_percent =
                 engine_busy_percent(&snap.engine_cycles, &now, &capacity).unwrap_or(0);
             snap.engine_cycles = now;
@@ -1571,6 +1608,14 @@ fn intel_throttle_reasons(throttle_dir: &Path) -> Vec<String> {
     reasons.sort();
     reasons
 }
+
+/// The process directory [`drm_engine_cycles`] reads. None on Windows, which has none: there a path
+/// rooted at `/` is relative to the current drive, whose root any local account may create
+/// folders in.
+#[cfg(not(windows))]
+const PROC: Option<&str> = Some("/proc");
+#[cfg(windows)]
+const PROC: Option<&str> = None;
 
 /// Engine-busy counters of every DRM client on the card at `pci_bus_id` that this process may read,
 /// from `<proc_root>/<pid>/fdinfo/<fd>` of open `/dev/dri` nodes (`drm-cycles-<class>` and
@@ -1712,6 +1757,7 @@ pub(crate) fn find_hwmon(device_base: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn read_u32_from_hwmon(hwmon: &Option<PathBuf>, file: &str) -> Option<u32> {
     let path = hwmon.as_ref()?.join(file);
     fs::read_to_string(&path)
@@ -1719,6 +1765,7 @@ fn read_u32_from_hwmon(hwmon: &Option<PathBuf>, file: &str) -> Option<u32> {
         .and_then(|s| s.trim().parse().ok())
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn read_u64_from_hwmon(hwmon: &Option<PathBuf>, file: &str) -> Option<u64> {
     let path = hwmon.as_ref()?.join(file);
     fs::read_to_string(&path)
@@ -2208,6 +2255,24 @@ pub(crate) mod gpu_identity_tests {
                 "normalization disagreed for {raw}",
             );
             assert_eq!(normalize_pci_bus_id(raw), "0000:06:1b.0");
+        }
+    }
+
+    /// A malformed bus id (a driver's or a file's) is kept as it is, never a panic on a byte offset
+    /// inside a character; both crates agree on it.
+    #[test]
+    fn a_malformed_bus_id_is_kept_not_a_panic() {
+        for raw in [
+            "ab€cde:01:00.0",
+            "a\u{e9}\u{e9}\u{e9}b:01:00.0",
+            "€€€€€€:01:00.0",
+        ] {
+            assert_eq!(normalize_pci_bus_id(raw), raw, "{raw:?}");
+            assert_eq!(
+                normalize_pci_bus_id(raw),
+                zkminer_prover::discovery::normalize_pci_bus_id(raw),
+                "{raw:?}"
+            );
         }
     }
 }

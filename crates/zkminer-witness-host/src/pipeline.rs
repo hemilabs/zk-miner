@@ -19,7 +19,7 @@
 //!    verifies `sha256 == builderId`; the cost is admitted through
 //!    [`PipelineHooks::admit_artifact_charge`] before any chunk is read; the bytes are re-hashed here.
 //! 3. **The builder** (§9, §10): the sandboxed runner, `W` streamed into a new bundle version of the
-//!    retention store ([`Store::begin_bundle_evicting`]). Any failure drops the writer, which
+//!    retention store ([`Store::begin_caller_bundle`]). Any failure drops the writer, which
 //!    discards the version.
 //! 4. **Execute** (§5.4, §10.1): `W` sealed (read-only, fsynced), `sha256(prefix ‖ W)` streamed from
 //!    the sealed file, the `sys_rand` seed derived by the public rule (`sys_rand::risc0_seed`), and
@@ -101,7 +101,9 @@ use zkminer_witness_broker::client::{
     ArtifactCharge, ArtifactRequest, BrokerClient, JobRegistration,
 };
 use zkminer_witness_broker::egress::sanitize_log;
-use zkminer_witness_store::{BundleMeta, BundleRef, BundleWriter, Reject, Store, StoreError};
+use zkminer_witness_store::{
+    BundleMeta, BundleRef, BundleWriter, Defect, Reject, Store, StoreError,
+};
 
 use crate::abort::{AbortReason, AbortToken};
 use crate::builder_run::{run_builder_abortable, BuilderRun, WitnessSink};
@@ -317,15 +319,17 @@ pub fn sp1_simulation_guest_limit(memory_max: u64, prove_limit: u64) -> u64 {
 /// execution, which every SP1 card proves (a bundle's results are keyed by po2).
 pub const SP1_PO2: u8 = 0;
 
-/// The host peak an SP1 execute is charged by: the launcher's figure, or the worker's if higher
-/// (`with_launcher_peak`), and the sandbox's cap when neither measured anything. Never 0, which the
-/// claim gate would read as 'unknown, do not gate' and so skip the check that the prove's execution
-/// fits beside the warm sp1-gpu-server.
+/// The host peak an SP1 execute is charged by: the launcher's figure (`with_launcher_peak`: never
+/// the worker's own, which a guest that took it over could set), at most the sandbox's cap, which
+/// the launcher enforces, and the cap when the launcher measured nothing. Never 0, which the claim
+/// gate would read as 'unknown, do not gate' and so skip the check that the prove's execution fits
+/// beside the warm sp1-gpu-server.
 pub fn sp1_execute_peak(measured: u64, memory_cap: u64) -> u64 {
-    if measured == 0 {
-        memory_cap
-    } else {
-        measured
+    match (measured, memory_cap) {
+        (0, cap) => cap,
+        // No cap configured: nothing to bound it by.
+        (measured, 0) => measured,
+        (measured, cap) => measured.min(cap),
     }
 }
 
@@ -684,10 +688,22 @@ async fn blocking<T: Send + 'static>(
 
 /// A store error as a verdict: a full store is `RetentionFull`; a witness past the writer's limit is
 /// the builder's; anything else is this host's.
+/// The most of a descriptor's payload (`inputData`, `callbackExtraData`, `extraVerifierData`) a job
+/// may carry: the inline path's cap (a fulfil re-encodes them under a fixed gas limit).
+pub const MAX_DESCRIPTOR_PAYLOAD_BYTES: usize = 96 * 1024;
+
+/// What [`MAX_DESCRIPTOR_PAYLOAD_BYTES`] bounds.
+fn descriptor_payload_bytes(d: &JobDescriptor) -> usize {
+    d.inputData.len() + d.callbackExtraData.len() + d.extraVerifierData.len()
+}
+
 fn store_reason(e: &StoreError) -> SkipReason {
     match e {
         StoreError::RetentionFull(_) => SkipReason::RetentionFull,
         StoreError::Rejected(Reject::WitnessTooLarge { .. }) => SkipReason::BuilderWitnessTooLarge,
+        // A record over the store's cap is the job's own descriptor (the static gates bound it, so
+        // this is defence in depth): the caller's, never a host fault retried eight times.
+        StoreError::Rejected(Reject::Record(Defect::TooLarge)) => SkipReason::EnvelopeOutOfRange,
         _ => SkipReason::HostInternal,
     }
 }
@@ -805,6 +821,19 @@ async fn static_gates(
         return Err(skip(
             SkipReason::HostInternal,
             "the keccak po2 is outside 14..=18",
+        ));
+    }
+    // The requester's own payload, re-encoded into the fulfil under a fixed gas limit and kept in
+    // the bundle record (8 MiB at most): over the inline path's cap it is the job's, for good. Not
+    // bounded, a record the store refused was this host's fault, retried eight times.
+    let payload = descriptor_payload_bytes(d);
+    if payload > MAX_DESCRIPTOR_PAYLOAD_BYTES {
+        return Err(skip(
+            SkipReason::EnvelopeOutOfRange,
+            &format!(
+                "the descriptor's payload (inputData and the extra data) is {payload} bytes, over \
+                 {MAX_DESCRIPTOR_PAYLOAD_BYTES}"
+            ),
         ));
     }
     if compute_descriptor_hash(d) != job.descriptor_hash {
@@ -2005,8 +2034,11 @@ pub async fn simulate_witness_job(
     tracing::info!(job = %job.job_id, attempt = %short(job_key), ?po2s, prefix = prefix.is_some(), sp1 = sp1.is_some(), nonce = proof_nonce.is_some(), "witness job: static gates passed");
 
     // 2. The builder artifact.
+    // Each step's time is the time the machine was awake (`AwakeMark`): the execute's is recorded in
+    // the bundle and sizes the claim, and a sleep of the PC counted in it had the job dropped as
+    // needing hours more than it does.
     check_abort(token, Step::Artifact)?;
-    let t = Instant::now();
+    let t = zkminer_prover::slept::AwakeMark::now();
     let artifact = match job.artifact {
         Some(bytes) => local_artifact(ctx, bytes, envelope.job.builderId)?,
         None => obtain_artifact(ctx, job, &envelope, job_key, hooks).await?,
@@ -2016,7 +2048,7 @@ pub async fn simulate_witness_job(
     // 3. The builder, W into a new bundle version.
     const B: Step = Step::Builder;
     check_abort(token, B)?;
-    let t = Instant::now();
+    let t = zkminer_prover::slept::AwakeMark::now();
     let fields = DescriptorFields {
         program_id,
         proof_system_id: d.proofSystemId,
@@ -2031,14 +2063,16 @@ pub async fn simulate_witness_job(
     ));
     let writer = {
         let (store, value) = (ctx.store.clone(), ctx.eviction_value.clone());
-        let (job_id, descriptor_hash, prover, max) = (
+        let (caller, job_id, descriptor_hash, prover, max) = (
+            job.caller,
             job.job_id,
             job.descriptor_hash,
             job.prover,
             limits.maxWitnessBytes,
         );
+        // Within the caller's share: its own cached versions make room first, never another's.
         blocking(B, move || {
-            store.begin_bundle_evicting(job_id, descriptor_hash, prover, max, &*value)
+            store.begin_caller_bundle(caller, job_id, descriptor_hash, prover, max, &*value)
         })
         .await?
         .map_err(|e| store_skip(&e, B))?
@@ -2084,7 +2118,11 @@ pub async fn simulate_witness_job(
     let StoreSink { writer, error } = sink;
     if result.aborted {
         return Err(Skip::Aborted {
-            reason: token.reason().unwrap_or(AbortReason::Shutdown),
+            reason: if result.slept {
+                AbortReason::Slept
+            } else {
+                token.reason().unwrap_or(AbortReason::Shutdown)
+            },
             step: B,
         });
     }
@@ -2128,7 +2166,7 @@ pub async fn simulate_witness_job(
     // 4. Seal W, hash prefix ‖ W from the sealed file, execute at every po2.
     const E: Step = Step::Execute;
     check_abort(token, E)?;
-    let t = Instant::now();
+    let t = zkminer_prover::slept::AwakeMark::now();
     let (writer, w_file, input, w_sha256, w_len) = blocking(E, move || {
         let mut writer = writer;
         let file = writer.seal_w().map_err(|e| store_skip(&e, E))?;
@@ -2345,7 +2383,7 @@ pub async fn simulate_witness_job(
     // 6. Publish: the ELF, then the bundle.
     const P: Step = Step::Publish;
     check_abort(token, P)?;
-    let t = Instant::now();
+    let t = zkminer_prover::slept::AwakeMark::now();
     let hold = {
         let (store, program_id_fn, elf, ps) = (
             ctx.store.clone(),
@@ -2449,6 +2487,40 @@ pub async fn simulate_witness_job(
 
 #[cfg(test)]
 mod tests {
+    /// A descriptor over the payload cap is the job's (refused at the static gates, never stored);
+    /// a record the store refuses as too large is the caller's too.
+    #[test]
+    fn an_oversized_descriptor_is_the_callers() {
+        let mut d = descriptor(B256::ZERO, B256::ZERO, Address::ZERO);
+        d.inputData = vec![0u8; MAX_DESCRIPTOR_PAYLOAD_BYTES - 10].into();
+        d.callbackExtraData = vec![0u8; 10].into();
+        d.extraVerifierData = Default::default();
+        assert_eq!(descriptor_payload_bytes(&d), MAX_DESCRIPTOR_PAYLOAD_BYTES);
+        d.extraVerifierData = vec![0u8; 1].into();
+        assert!(descriptor_payload_bytes(&d) > MAX_DESCRIPTOR_PAYLOAD_BYTES);
+        let r = store_reason(&StoreError::Rejected(Reject::Record(Defect::TooLarge)));
+        assert_eq!(r, SkipReason::EnvelopeOutOfRange);
+        assert!(r.verdict().blames_caller);
+        let src = include_str!("pipeline.rs");
+        let gates = &src[src.find("async fn static_gates(").unwrap()..];
+        let gates = &gates[..gates.find("\n}\n").unwrap()];
+        assert!(gates.contains("if payload > MAX_DESCRIPTOR_PAYLOAD_BYTES {"));
+    }
+
+    /// Every step's recorded time counts awake time only: a sleep of the PC during the execute
+    /// was recorded in the bundle and judged the job too slow for its window.
+    #[test]
+    fn step_times_are_awake_times() {
+        let src = include_str!("pipeline.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert_eq!(
+            code.matches("let t = zkminer_prover::slept::AwakeMark::now();")
+                .count(),
+            4
+        );
+        assert!(!code.contains("    let t = Instant::now();"));
+    }
+
     use super::*;
 
     /// Both execute workers answer the same build handshake: each flavour takes only its own
@@ -2485,6 +2557,8 @@ mod tests {
     fn an_sp1_execute_that_measured_nothing_is_charged_its_cap() {
         assert_eq!(sp1_execute_peak(3 << 30, 16 << 30), 3 << 30);
         assert_eq!(sp1_execute_peak(0, 16 << 30), 16 << 30);
+        // Nor more than the cap it ran under, whatever reached here.
+        assert_eq!(sp1_execute_peak(60 << 30, 16 << 30), 16 << 30);
     }
 
     fn descriptor(expected: B256, fields: B256, assigned: Address) -> JobDescriptor {
@@ -2683,6 +2757,19 @@ mod tests {
         assert_eq!(
             check_execution_sp1(&short, 1 << 30).unwrap_err().0,
             SkipReason::HostInternal
+        );
+        // 4 GiB or more of public values, which the worker reports at `u32::MAX`: the guest's
+        // journal over its limit, or its failed run, never this host's.
+        let mut huge = sp1_resp(b"", 1);
+        huge.public_values_len = u32::MAX;
+        assert_eq!(
+            check_execution_sp1(&huge, 1 << 30).unwrap_err().0,
+            SkipReason::JournalTooLarge
+        );
+        huge.exit_code = 1;
+        assert_eq!(
+            check_execution_sp1(&huge, 1 << 30).unwrap_err().0,
+            SkipReason::GuestFailed
         );
     }
 

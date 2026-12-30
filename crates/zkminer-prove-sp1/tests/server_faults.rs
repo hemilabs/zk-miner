@@ -51,6 +51,10 @@ fn fake_server(mode: &str) {
             std::process::exit(2);
         }
         println!("fd-shared-memory");
+        // One built before its socket's directory came from its worker lists only the above.
+        if mode != "stale" {
+            println!("socket-from-env");
+        }
         return;
     }
     if mode.starts_with("probe-shm:") {
@@ -59,7 +63,12 @@ fn fake_server(mode: &str) {
     let name = std::env::var("SP1_GPU_SERVER_NAME").unwrap_or_default();
     let base = if name.is_empty() { "sp1-cuda" } else { &name };
     let device = std::env::var("CUDA_VISIBLE_DEVICES").expect("the SDK sets this");
-    let path = format!("/tmp/{base}-{device}.sock");
+    // Where a real server listens: in the directory its worker names for it, else in `/tmp`.
+    let dir = std::env::var("SP1_GPU_SERVER_SOCKET_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or_else(|| "/tmp".to_string());
+    let path = format!("{dir}/{base}-{device}.sock");
     // About as long as a real one takes, which is what lets a client beat it to the socket.
     std::thread::sleep(Duration::from_millis(450));
     let _ = std::fs::remove_file(&path);
@@ -707,8 +716,9 @@ fn benchmark_by_hand_reports_and_cleans_up() -> Result<(), String> {
 fn an_orphan_is_waited_for(elf: &[u8]) -> Result<(), String> {
     for server in [CUDA_SERVER, HIP_SERVER] {
         let rig = Rig::new(&format!("orphan-{server}"), server, "err:boom");
-        // The socket the worker's SDK connects to: its server runs confined, through the shim it
-        // names `zkminer-confined-<server>` (and the socket after it).
+        // Where a worker's server listened before it had a directory of its own (through the shim
+        // it names `zkminer-confined-<server>`, and the socket after it): an orphan there is still
+        // ended and waited for, before this worker's server takes the card.
         let socket = format!("/tmp/zkminer-confined-{server}-{DEVICE}.sock");
         orphan(&rig.dir, server, DEVICE, &socket, 8);
         let started = Instant::now();
@@ -736,7 +746,21 @@ fn an_orphan_is_waited_for(elf: &[u8]) -> Result<(), String> {
 /// none of: the worker declines SP1 at its handshake, before any job could be claimed for it, and
 /// starts no server.
 fn an_old_server_is_declined_at_the_handshake() -> Result<(), String> {
-    let rig = Rig::new("old", CUDA_SERVER, "old");
+    declined_at_the_handshake("old", "/dev/shm")
+}
+
+/// A server built before its socket's directory came from its worker, which answers `--version`
+/// as the right one does (one kept by hand with `ZKMINER_SP1_SERVER_INSTALL=0`), would listen in
+/// `/tmp`, where its confinement lets it create nothing and its worker does not look: the worker
+/// declines SP1 at its handshake, and starts no server.
+fn a_server_that_listens_in_tmp_is_declined_at_the_handshake() -> Result<(), String> {
+    declined_at_the_handshake("stale", "does not listen where")
+}
+
+/// A worker whose server is the stand-in in `mode` declines SP1 at its handshake, with `reason`
+/// in what it answers, and starts no server.
+fn declined_at_the_handshake(mode: &str, reason: &str) -> Result<(), String> {
+    let rig = Rig::new(mode, CUDA_SERVER, mode);
     let mut child = rig
         .command()
         .stdin(Stdio::piped())
@@ -755,11 +779,11 @@ fn an_old_server_is_declined_at_the_handshake() -> Result<(), String> {
     let answer = worker.answer();
     let _ = worker.child.wait();
     match answer {
-        Some(WorkerResponse::Error { message, .. }) if message.contains("/dev/shm") => {}
+        Some(WorkerResponse::Error { message, .. }) if message.contains(reason) => {}
         Some(WorkerResponse::Error { message, .. }) if message.contains("GPU") => {
             // A host with no NVIDIA card declines on that first.
         }
-        other => return Err(format!("an old server was not declined: {other:?}")),
+        other => return Err(format!("the {mode} server was not declined: {other:?}")),
     }
     if rig.server_was_reached() {
         return Err("a server was started".to_string());
@@ -782,6 +806,32 @@ fn only_an_orphans_socket_is_removed() -> Result<(), String> {
     let _ = std::fs::remove_file(&bystander);
     expect(removed, "the orphan's socket is still there")?;
     expect(spared, "another card's socket was removed")
+}
+
+/// The path the server's socket had in `/tmp`, held by something this user cannot remove (here a
+/// directory; on a shared host, anything another user put there first). The server listens in its
+/// worker's private directory, so it starts and answers all the same.
+fn a_taken_path_in_tmp_does_not_stop_the_server(elf: &[u8]) -> Result<(), String> {
+    let rig = Rig::new("taken", CUDA_SERVER, "err:boom");
+    let taken = format!("/tmp/zkminer-confined-{CUDA_SERVER}-{DEVICE}.sock");
+    // (One an earlier run left, too.)
+    let _ = std::fs::remove_file(&taken);
+    let _ = std::fs::remove_dir(&taken);
+    std::fs::create_dir(&taken).map_err(|e| format!("{taken}: {e}"))?;
+    let mut worker = rig.start();
+    let answered = worker.prove(elf, 10, None);
+    let code = worker.shutdown();
+    let still_there = Path::new(&taken).is_dir();
+    let _ = std::fs::remove_dir(&taken);
+    match answered {
+        Some(WorkerResponse::Error { message, .. }) if message.contains("boom") => {}
+        other => return Err(format!("answered {other:?}")),
+    }
+    expect(rig.server_was_reached(), "the server was never reached")?;
+    expect(still_there, "what held the old path was removed")?;
+    expect(code == 0, format!("exit {code}"))?;
+    rig.no_panic()?;
+    no_server_left()
 }
 
 // ---- On a real server ----
@@ -927,12 +977,20 @@ fn main() {
             Box::new(only_an_orphans_socket_is_removed),
         ),
         (
+            "a path taken in /tmp does not stop the server",
+            Box::new(|| a_taken_path_in_tmp_does_not_stop_the_server(&elf)),
+        ),
+        (
             "a confined server reaches nothing in /dev/shm, and its worker needs nothing there",
             Box::new(|| a_confined_server_reaches_nothing_in_dev_shm(&elf)),
         ),
         (
             "a server older than --capabilities is declined at the handshake",
             Box::new(an_old_server_is_declined_at_the_handshake),
+        ),
+        (
+            "a server that would listen in /tmp is declined at the handshake",
+            Box::new(a_server_that_listens_in_tmp_is_declined_at_the_handshake),
         ),
     ];
     let mut failed = 0;

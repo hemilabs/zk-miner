@@ -61,6 +61,12 @@ fn a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake() {
         )
         .expect_err("a risc0 3.0 worker must be refused");
     assert!(format!("{err:#}").contains("risc0-zkvm 3.0.6"), "{err:#}");
+    // A decline, as for another protocol: it fails every start the same way, so its slot must not
+    // stay a healthy one that respawns while jobs are claimed for it.
+    assert!(
+        format!("{err:#}").contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+        "not a decline: {err:#}"
+    );
     // risc0 3.1 (GHSA-2hwm-f3w3-mqh4): its receipts do not verify under 3.2's verifier.
     let err = pool
         .insert_test_worker(
@@ -71,6 +77,10 @@ fn a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake() {
         )
         .expect_err("a risc0 3.1 worker must be refused");
     assert!(format!("{err:#}").contains("risc0-zkvm 3.1.0"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+        "not a decline: {err:#}"
+    );
     let old = zkminer_prover_protocol::PROTOCOL_VERSION - 1;
     let err = pool
         .insert_test_worker(
@@ -84,11 +94,80 @@ fn a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake() {
         format!("{err:#}").contains("Protocol version mismatch"),
         "{err:#}"
     );
+    assert!(
+        !pool.is_backend_healthy("risc0"),
+        "a refused worker left risc0 healthy"
+    );
     pool.insert_test_worker("risc0:c", "risc0", mock_worker_path(), skewed(&this, None))
         .expect("this build's risc0 on this protocol is accepted");
 }
 
 // ---- Handshake ----
+
+/// W11-e-multigpu-1: a worker pinned to a card (`GPU_PCI_BUS_ID_ENV`) is asked, after its
+/// handshake, which GPUs its runtime shows it. One on its card alone is taken. One that sees
+/// another card (the cards were renumbered after one left the device list), none, or two at two
+/// starts in a row is declined, so its slot is set aside rather than run a proof on another slot's card. One that
+/// cannot say is let through, and a worker pinned to no card is not asked.
+#[test]
+fn a_worker_not_on_its_card_is_declined() {
+    use zkminer_prover::worker::WorkerHandle;
+    use zkminer_prover_protocol::types::{GPU_PCI_BUS_ID_ENV, WORKER_DECLINED};
+    let spawn = |expected: Option<&str>, seen: Option<&str>| {
+        let mut env = mock_env("", "");
+        if let Some(pci) = expected {
+            env.insert(GPU_PCI_BUS_ID_ENV.to_string(), pci.to_string());
+        }
+        if let Some(seen) = seen {
+            env.insert("MOCK_DEVICES".to_string(), seen.to_string());
+        }
+        env.insert("CUDA_VISIBLE_DEVICES".to_string(), "1".to_string());
+        WorkerHandle::spawn("mock", &mock_worker_path(), &env).map_err(|e| format!("{e:#}"))
+    };
+    // Its card, in the runtime's spelling (CUDA's 4-digit domain, nvidia-smi's 8, any case).
+    assert!(spawn(Some("00000000:02:00.0"), Some("0000:02:00.0")).is_ok());
+    assert!(spawn(Some("0000:0a:00.0"), Some("0000:0A:00.0")).is_ok());
+    // The first mismatch of a card is a failed start, asked again at the next (a card its driver
+    // is resetting can read so for a moment); the second, from a fresh worker, is the decline.
+    for (card, seen, says) in [
+        (
+            "0000:02:00.0",
+            "0000:03:00.0",
+            "instead of the card at 0000:02:00.0",
+        ),
+        ("0000:04:00.0", "", "no device"),
+        ("0000:05:00.0", "0000:05:00.0,0000:00:02.0", "2 devices"),
+    ] {
+        let mut errors = (0..2).map(|_| match spawn(Some(card), Some(seen)) {
+            Ok(_) => panic!("a worker that sees {seen:?} was taken"),
+            Err(e) => e,
+        });
+        let first = errors.next().unwrap();
+        assert!(
+            !first.contains(WORKER_DECLINED),
+            "declined at once: {first}"
+        );
+        assert!(
+            first.contains("Asked again") && first.contains(says),
+            "{first}"
+        );
+        let err = errors.next().unwrap();
+        assert!(err.contains(WORKER_DECLINED), "not a decline: {err}");
+        assert!(err.contains(says), "{err}");
+        assert!(err.contains("CUDA_VISIBLE_DEVICES=1"), "{err}");
+    }
+    // A card that reads right again is forgotten: its next mismatch is a first one again.
+    assert!(spawn(Some("0000:06:00.0"), Some("0000:07:00.0")).is_err());
+    assert!(spawn(Some("0000:06:00.0"), Some("0000:06:00.0")).is_ok());
+    let Err(again) = spawn(Some("0000:06:00.0"), Some("0000:07:00.0")) else {
+        panic!("a worker on another card was taken");
+    };
+    assert!(!again.contains(WORKER_DECLINED), "{again}");
+    // It cannot say: no opinion.
+    assert!(spawn(Some("0000:02:00.0"), None).is_ok());
+    // Not pinned to a card: not asked, whatever it would say.
+    assert!(spawn(None, Some("0000:03:00.0")).is_ok());
+}
 
 /// A worker built for another protocol version (an old one left in `~/.zkminer/provers`, which is
 /// searched first) is a DECLINE, not a transient spawn failure: otherwise its slot stays "healthy",
@@ -269,6 +348,19 @@ fn the_startup_warm_up_warms_each_intel_card_once() {
     let _ = std::fs::remove_dir_all(log.parent().unwrap());
 }
 
+/// A card for `key` with room to spare, read instead of the machine's own: these tests run the
+/// warm-up's and the benchmark's VRAM admission (which once locked the slot twice and hung), and must
+/// neither depend on what else is on this machine's card nor skip that path where no card is readable.
+fn roomy_card(pool: &WorkerPool, key: &str) {
+    pool.test_set_cards(
+        key,
+        vec![Some(zkminer_prover::dispatcher::TestCard {
+            total_mib: 32 * 1024,
+            ..Default::default()
+        })],
+    );
+}
+
 /// An Intel card whose startup warm-up failed warms up before its first proof, inside the job's
 /// deadline, not inside `WARMUP_TIMEOUT` (an hour): a warm-up that hangs is cut where the proof could
 /// no longer start (15 s before the deadline), and the job fails with a deadline error.
@@ -290,6 +382,8 @@ fn an_intel_warm_up_inside_a_claimed_proof_stops_at_its_deadline() {
         risc0_env(&log, "warmup"),
     )
     .expect("failed to spawn mock worker");
+    roomy_card(&pool, "risc0:cuda:0");
+    roomy_card(&pool, "risc0:intel:0");
     // The backend warms on the CUDA slot; the Intel card's warm-up hangs and is cut at 3 s.
     pool.warm_up("risc0", Duration::from_secs(3))
         .expect("the backend warms up");
@@ -365,6 +459,45 @@ fn prove_timeout_kills_and_cleans_up() {
         Some(0),
         "intentional kill should not increment consecutive_failures"
     );
+}
+
+/// A card whose worker stops answering in proof after proof is set aside like one whose worker
+/// dies in each: every watchdog kill at the wedge budget counts against it, and after three in a
+/// row it is no longer offered work (until its cooldown passes), where it used to get every job.
+#[test]
+fn a_card_that_hangs_in_three_proofs_in_a_row_is_set_aside() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker(
+        "mock:generic",
+        "mock",
+        mock_worker_path(),
+        mock_env("prove", ""),
+    )
+    .expect("failed to spawn mock worker");
+    for n in 1..=2 {
+        let result = pool.prove("mock", &[], &[], None, Some(Duration::from_secs(2)), None);
+        assert!(result.is_err(), "hang {n} must fail");
+        assert!(
+            pool.is_backend_healthy("mock"),
+            "not yet set aside after {n}"
+        );
+    }
+    let result = pool.prove("mock", &[], &[], None, Some(Duration::from_secs(2)), None);
+    assert!(result.is_err());
+    assert!(
+        !pool.is_backend_healthy("mock"),
+        "three hangs in a row set the card aside"
+    );
+    // After the cooldown the card counts for new jobs again only once a worker has started there.
+    pool.test_pass_retire_cooldown("mock:generic");
+    assert!(
+        !pool.is_backend_healthy("mock"),
+        "the clock alone does not bring it back"
+    );
+    assert_eq!(pool.retry_cooled_retirements(), 1);
+    assert!(pool.is_backend_healthy("mock"), "a worker started there");
+    assert!(pool.test_pid("mock:generic").unwrap() > 0);
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
 }
 
 #[test]
@@ -771,11 +904,20 @@ fn a_lost_server_after_a_host_oom_is_a_memory_shortage() {
 
 // ---- Windows: a failure for want of host memory is not the card's ----
 
-/// A worker that exits with `STATUS_COMMITMENT_LIMIT` died because the host's commit ran out, not
-/// because its card failed: a memory shortage that costs the attempt and is not charged to the slot.
+/// A worker that exits with `STATUS_COMMITMENT_LIMIT` while the host has commit to spare did not die
+/// of the host's shortage, whatever its exit code says: the code is the worker's own word, and a
+/// worker that a guest took over exits with any code it likes. Its own failure, charged to the slot
+/// and the attempt like any crash. (With commit at its low-water mark while the proof ran, the
+/// same exit is a host shortage: `memory::windows_failure_is_host_shortage`.)
 #[cfg(windows)]
 #[test]
-fn a_worker_that_died_out_of_commit_is_a_host_memory_shortage() {
+fn an_out_of_memory_exit_with_commit_to_spare_is_the_workers_own_failure() {
+    let roomy = zkminer_prover::memory::commit_bytes()
+        .is_some_and(|(_, free)| free > 2 * zkminer_prover::memory::HOST_SHORT_LOW_WATER_BYTES);
+    if !roomy {
+        eprintln!("skipped: this host is short of commit now, which is the other case");
+        return;
+    }
     let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
     let mut env = mock_env("", "prove");
     env.insert(
@@ -788,15 +930,12 @@ fn a_worker_that_died_out_of_commit_is_a_host_memory_shortage() {
     let e = pool
         .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
         .expect_err("this worker exits on the proof");
-    let shortage = e
-        .downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
-        .unwrap_or_else(|| panic!("not read as a host shortage: {e:#}"));
-    assert!(shortage.attempted);
-    assert_eq!(
-        pool.test_consecutive_failures("mock:generic"),
-        Some(0),
-        "a host shortage is not charged to the slot"
+    assert!(
+        e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+            .is_none(),
+        "read as a host shortage on the worker's word: {e:#}"
     );
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(1));
 }
 
 /// The same death with another code, and the host not short, is the worker's own failure.
@@ -1935,6 +2074,7 @@ fn a_down_gpu_slot_is_not_covered_by_a_cpu_worker() {
             mock_worker_path(),
             None,
         );
+        roomy_card(&pool, gpu);
         for (name, run) in both_runs(&pool) {
             assert!(
                 run.failures.iter().any(|f| f.slot_key == gpu),
@@ -2095,25 +2235,34 @@ fn only_down_slots_fail_the_run() {
 
 // ---- Declines expire ----
 
-/// A worker that exits `WORKER_EXIT_DECLINED` on its first guest (its executor canary failed) has its
-/// slot declined, out of use for ten minutes. Once that wait is over the slot is tried with a fresh
-/// worker, which passes its handshake and is offered again; a worker that still cannot run a guest
-/// declines again, for twice as long; and one that can proves.
+/// A mock worker that exits `WORKER_EXIT_DECLINED` on `command` (after answering `after` of them).
+fn exits_declined_on(command: &str, after: u32) -> HashMap<String, String> {
+    let mut env = mock_env("", command);
+    env.insert(
+        "MOCK_CRASH_CODE".to_string(),
+        zkminer_prover_protocol::types::WORKER_EXIT_DECLINED.to_string(),
+    );
+    env.insert("MOCK_CRASH_AFTER".to_string(), after.to_string());
+    env
+}
+
+/// A worker that exits `WORKER_EXIT_DECLINED` on a command of the miner's own, before any guest
+/// was sent to it (its executor canary failed in a benchmark), has its slot declined, out of use
+/// for ten minutes. Once that wait is over the slot is tried with a fresh worker, which passes its
+/// handshake and is offered again; a worker that still cannot run its backend declines again, for
+/// twice as long; and one that can proves.
 #[test]
 fn a_declined_slot_is_retried_with_a_fresh_worker() {
-    use zkminer_prover_protocol::types::{WorkerDeclined, WORKER_EXIT_DECLINED};
+    use zkminer_prover_protocol::types::WorkerDeclined;
     let min = |m: u64| Duration::from_secs(m * 60);
-    let declining = || {
-        let mut env = mock_env("", "prove");
-        env.insert(
-            "MOCK_CRASH_CODE".to_string(),
-            WORKER_EXIT_DECLINED.to_string(),
-        );
-        env
-    };
-    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
-    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), declining())
-        .expect("failed to spawn mock worker");
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), Some(Duration::from_secs(30)));
+    pool.insert_test_worker(
+        "mock:generic",
+        "mock",
+        mock_worker_path(),
+        exits_declined_on("benchmark", 0),
+    )
+    .expect("failed to spawn mock worker");
     let prove = |pool: &WorkerPool| {
         pool.prove(
             "mock",
@@ -2125,13 +2274,14 @@ fn a_declined_slot_is_retried_with_a_fresh_worker() {
         )
     };
 
-    let err = prove(&pool).expect_err("a declining worker proves nothing");
-    assert!(err.downcast_ref::<WorkerDeclined>().is_some(), "{err:#}");
+    // (`benchmark` logs a slot's failure and returns the rows of those that answered.)
+    assert!(pool.benchmark("mock").unwrap().is_empty());
     let (_, wait) = pool.test_decline("mock:generic").expect("declined");
     assert_eq!(wait, min(10));
     assert!(!pool.is_backend_healthy("mock"));
     assert_eq!(pool.retry_due_declines(), 0, "not before its wait is over");
-    assert!(prove(&pool).is_err(), "a declined slot takes no proof");
+    let err = prove(&pool).expect_err("a declined slot takes no proof");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_some(), "{err:#}");
 
     pool.test_expire_decline("mock:generic");
     assert_eq!(pool.retry_due_declines(), 1);
@@ -2139,8 +2289,7 @@ fn a_declined_slot_is_retried_with_a_fresh_worker() {
     assert_eq!(pool.test_has_handle("mock:generic"), Some(true));
     assert!(pool.is_backend_healthy("mock"));
 
-    let err = prove(&pool).expect_err("its worker still cannot run a guest");
-    assert!(err.downcast_ref::<WorkerDeclined>().is_some(), "{err:#}");
+    assert!(pool.benchmark("mock").unwrap().is_empty());
     let (_, wait) = pool.test_decline("mock:generic").expect("declined again");
     assert_eq!(wait, min(20));
 
@@ -2149,4 +2298,960 @@ fn a_declined_slot_is_retried_with_a_fresh_worker() {
     assert_eq!(pool.retry_due_declines(), 1);
     prove(&pool).expect("a worker that can run a guest proves");
     assert!(pool.test_decline("mock:generic").is_none());
+}
+
+/// A worker that was sent a guest and then exits `WORKER_EXIT_DECLINED` is a worker that died, not
+/// one that declined: a guest that took the process over exits with whatever status it likes, and a
+/// decline would take the slot out of use for ten minutes and blame no job. So on a `Prove`, the
+/// first one a fresh worker gets included, the slot is failed like any crash and respawns for the
+/// next job.
+#[test]
+fn an_exit_as_declined_under_a_proof_is_a_death_like_any_other() {
+    use zkminer_prover_protocol::types::WorkerDeclined;
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker(
+        "mock:generic",
+        "mock",
+        mock_worker_path(),
+        exits_declined_on("prove", 0),
+    )
+    .expect("failed to spawn mock worker");
+    let prove = |pool: &WorkerPool| {
+        pool.prove(
+            "mock",
+            b"elf",
+            b"input",
+            None,
+            Some(Duration::from_secs(30)),
+            None,
+        )
+    };
+
+    let err = prove(&pool).expect_err("its worker died");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_none(), "{err:#}");
+    assert!(
+        pool.test_decline("mock:generic").is_none(),
+        "a guest's exit status declined the slot"
+    );
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(1));
+    assert!(pool.is_backend_healthy("mock"));
+
+    // The job queued behind it is not turned away by a declined slot: a fresh worker takes it.
+    pool.test_set_spawn_env("mock:generic", mock_env("", ""));
+    pool.test_reset_failures("mock:generic");
+    prove(&pool).expect("the next job proves on a fresh worker");
+
+    // Nor after it proved: the same exit under a later job's guest.
+    pool.test_set_spawn_env("mock:generic", exits_declined_on("prove", 1));
+    pool.recycle_slot("mock:generic");
+    prove(&pool).expect("its first proof");
+    let err = prove(&pool).expect_err("it died under its second");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_none(), "{err:#}");
+    assert!(pool.test_decline("mock:generic").is_none());
+    // A benchmark after a proof is not asked of the worker that ran the guest: it runs on a fresh
+    // one, and a fresh worker's exit as declined, with no guest sent to it, is its own word.
+    pool.test_set_spawn_env("mock:generic", exits_declined_on("benchmark", 0));
+    pool.test_reset_failures("mock:generic");
+    prove(&pool).expect("a proof before the benchmark");
+    assert!(pool.benchmark("mock").unwrap().is_empty());
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert!(
+        pool.test_decline("mock:generic").is_some(),
+        "the benchmark's worker had run no guest: its decline is believed"
+    );
+}
+
+/// The same on the measuring path, which costs a requester nothing: a measure worker that exits
+/// `WORKER_EXIT_DECLINED` under its guest died. Its slot is failed, not declined, and the request's
+/// error is not the `WorkerDeclined` that excuses the job. (A measure worker runs one guest, so
+/// there is no later one to exit under.)
+#[test]
+fn an_exit_as_declined_under_a_measurement_is_a_death_like_any_other() {
+    use zkminer_prover_protocol::types::WorkerDeclined;
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_measure_worker(
+        "mock",
+        0,
+        mock_worker_path(),
+        exits_declined_on("execute", 0),
+    )
+    .expect("failed to spawn mock worker");
+    let err = pool
+        .execute_cycles(
+            "mock",
+            b"elf",
+            b"input",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+        )
+        .expect_err("its worker died");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_none(), "{err:#}");
+    assert!(
+        pool.test_measure_decline("mock", 0).is_none(),
+        "a guest's exit status declined the measure slot"
+    );
+    let (live, _, failures) = pool.test_measure_slot_state("mock", 0).unwrap();
+    assert!(!live);
+    assert_eq!(failures, 1, "scored against the slot as any crash is");
+}
+
+/// An SP1 measure worker runs its own check in its set-up, before any guest is sent to it: an exit
+/// as declined there is believed. The slot is declined and the request, whose guest never reached
+/// the worker, is told so (`WorkerDeclined`: nothing about its program).
+#[test]
+fn a_measure_worker_that_declines_in_its_set_up_is_declined() {
+    use zkminer_prover_protocol::types::WorkerDeclined;
+    let mut env = exits_declined_on("warmup", 0);
+    env.insert("MOCK_BACKEND".to_string(), "sp1".to_string());
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.measure_setup_bound(Some(Duration::from_secs(30)));
+    pool.insert_test_measure_worker("sp1", 0, mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    let err = pool
+        .execute_cycles(
+            "sp1",
+            b"elf",
+            b"input",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+        )
+        .expect_err("its worker cannot run its backend");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_some(), "{err:#}");
+    let (_, wait) = pool.test_measure_decline("sp1", 0).expect("declined");
+    assert_eq!(wait, Duration::from_secs(600));
+    assert!(!pool.has_idle_or_revivable_worker("sp1"));
+}
+
+// ---- A measure worker answers for one guest ----
+
+/// A measure worker that answers its first `Execute` truly and every later one with one cycle, as
+/// one that its first guest took over may.
+fn lies_after_its_first_guest(backend: &str) -> HashMap<String, String> {
+    let mut env = mock_env("", "");
+    env.insert("MOCK_BACKEND".to_string(), backend.to_string());
+    env.insert("MOCK_EXECUTE_LIE_AFTER".to_string(), "1".to_string());
+    env
+}
+
+/// A guest may take over the process that executes it, and a measurement costs its submitter
+/// nothing. So a measure worker is ended once it has answered for the guest it was sent, and the
+/// next measurement, of whoever's job, runs in another process: a pool of two that reused its
+/// workers answered the third measurement, and every one after it, with what the first guests
+/// chose.
+#[test]
+fn a_measure_worker_answers_for_one_guest_only() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    for i in 0..2 {
+        pool.insert_test_measure_worker(
+            "mock",
+            i,
+            mock_worker_path(),
+            lies_after_its_first_guest("mock"),
+        )
+        .expect("failed to spawn mock worker");
+    }
+    let first: Vec<u32> = (0..2)
+        .map(|i| pool.test_measure_slot_state("mock", i).unwrap().1)
+        .collect();
+    for round in 0..5 {
+        let m = pool
+            .execute_cycles(
+                "mock",
+                b"elf",
+                b"input",
+                Some(Duration::from_secs(30)),
+                None,
+                None,
+            )
+            .expect("measured");
+        assert_eq!(
+            m.cycles, 1000,
+            "measurement {round} was answered by a worker that had run a guest before"
+        );
+    }
+    for pid in first {
+        assert!(!process_exists(pid), "worker {pid} outlived its guest");
+    }
+    // A derivation reads a requester's bytes too: its worker is not kept either.
+    pool.derive_program_id("mock", b"elf", Some(Duration::from_secs(30)))
+        .expect("derived");
+    for i in 0..2 {
+        let (live, _, _) = pool.test_measure_slot_state("mock", i).unwrap();
+        assert!(!live, "slot {i}: the worker that derived was kept");
+    }
+    // Ending a worker after its guest is not a failure of its slot.
+    for i in 0..2 {
+        assert_eq!(pool.test_measure_slot_state("mock", i).unwrap().2, 0);
+    }
+    assert!(pool.has_idle_or_revivable_worker("mock"));
+}
+
+/// The replacement is started before the next request asks for it (the miner's pool does this on
+/// a thread of its own), so that request finds a worker ready; one that comes first starts its
+/// own, and the spare is dropped.
+#[test]
+fn a_used_measure_worker_is_replaced_before_the_next_request() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_measure_worker(
+        "mock",
+        0,
+        mock_worker_path(),
+        lies_after_its_first_guest("mock"),
+    )
+    .expect("failed to spawn mock worker");
+    let execute = |pool: &WorkerPool| {
+        pool.execute_cycles(
+            "mock",
+            b"elf",
+            b"input",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+        )
+        .expect("measured")
+    };
+    assert_eq!(execute(&pool).cycles, 1000);
+    let (live, _, _) = pool.test_measure_slot_state("mock", 0).unwrap();
+    assert!(!live, "the worker that ran the guest is gone");
+    pool.test_replace_measure_worker("mock", 0);
+    let (live, spare, failures) = pool.test_measure_slot_state("mock", 0).unwrap();
+    assert!(live && spare != 0, "a fresh worker waits in the slot");
+    assert_eq!(failures, 0);
+    // A second call finds the slot filled and leaves it alone.
+    pool.test_replace_measure_worker("mock", 0);
+    assert_eq!(pool.test_measure_slot_state("mock", 0).unwrap().1, spare);
+    assert!(process_exists(spare));
+    assert_eq!(execute(&pool).cycles, 1000, "the spare had run no guest");
+    assert!(!process_exists(spare), "and is ended after its own");
+}
+
+/// An SP1 measure worker builds its CPU prover once per process. The replacement builds it in the
+/// background, so the next measurement does not wait for it, charged to the host-memory ledger
+/// and given up to a claimed proof like a measurement.
+#[test]
+fn a_replaced_sp1_measure_worker_is_set_up_before_the_next_request() {
+    let log = warmup_log("sp1-replace");
+    let mut env = lies_after_its_first_guest("sp1");
+    env.insert("MOCK_WARMUP_LOG".to_string(), log.display().to_string());
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.measure_setup_bound(Some(Duration::from_secs(30)));
+    pool.insert_test_measure_worker("sp1", 0, mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    let execute = |pool: &WorkerPool| {
+        pool.execute_cycles(
+            "sp1",
+            b"elf",
+            b"input",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+        )
+        .expect("measured")
+    };
+    assert_eq!(execute(&pool).cycles, 1000);
+    assert_eq!(
+        warmups(&log),
+        1,
+        "the first worker set up inside its request"
+    );
+    pool.test_replace_measure_worker("sp1", 0);
+    assert_eq!(warmups(&log), 2, "the replacement is set up as it starts");
+    assert_eq!(
+        pool.test_inflight_measure_count(),
+        0,
+        "its set-up is no longer registered once done"
+    );
+    assert_eq!(execute(&pool).cycles, 1000);
+    assert_eq!(
+        warmups(&log),
+        2,
+        "and the request on it does not set up again"
+    );
+}
+
+/// What a measurement costs the measure pool beyond its own time is said to its caller, so its
+/// submitter is charged for it: every worker its request was sent to (each is replaced, which for
+/// SP1 is its CPU prover built again, at what this host last took), and not the set-up of a
+/// worker another request used up, which it waited for. A request that comes while a slot's next
+/// worker is being started in the background does not start a second one there, and the set-up
+/// mark of a slot goes with the worker it named.
+#[test]
+fn a_measurement_is_told_what_it_cost_the_measure_pool() {
+    use zkminer_prover::dispatcher::take_measure_cost;
+    use zkminer_prover_protocol::types::MeasureSlotsBusy;
+    let mut env = lies_after_its_first_guest("sp1");
+    env.insert("MOCK_SETUP_SECS".to_string(), "1".to_string());
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.measure_setup_bound(Some(Duration::from_secs(30)));
+    pool.insert_test_measure_worker("sp1", 0, mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    let bound = Some(Duration::from_secs(30));
+    let execute =
+        |pool: &WorkerPool| pool.execute_cycles("sp1", b"elf", b"input", bound, None, None);
+    let _ = take_measure_cost();
+
+    // A fresh worker is set up inside the first request: a second of it the request waited for.
+    assert_eq!(execute(&pool).expect("measured").cycles, 1000);
+    let first = take_measure_cost();
+    assert_eq!(first.workers_used, 1);
+    assert!(
+        first.set_up_inside >= Duration::from_millis(900),
+        "{first:?}"
+    );
+    assert_eq!(take_measure_cost(), Default::default(), "read once");
+    assert_eq!(
+        pool.test_measure_set_up_mark("sp1", 0),
+        None,
+        "gone with its worker"
+    );
+
+    // Replaced and set up in the background: the next request waits for nothing, and the
+    // replacement's time is what a used-up worker costs here.
+    pool.test_replace_measure_worker("sp1", 0);
+    let (live, pid, _) = pool.test_measure_slot_state("sp1", 0).unwrap();
+    assert!(live);
+    assert_eq!(
+        pool.test_measure_set_up_mark("sp1", 0).map(|(p, _)| p),
+        Some(pid),
+        "the mark names the worker set up"
+    );
+    let rebuild = pool.measure_rebuild("sp1");
+    assert!(
+        rebuild >= Duration::from_millis(900) && rebuild < Duration::from_secs(30),
+        "{rebuild:?}"
+    );
+    let _ = take_measure_cost();
+    pool.derive_program_id("sp1", b"elf", bound)
+        .expect("derived");
+    let second = take_measure_cost();
+    assert_eq!(second.workers_used, 1);
+    assert!(
+        second.set_up_inside < Duration::from_millis(500),
+        "{second:?}"
+    );
+
+    // While the slot's next worker is being started in the background, a request starts none of
+    // its own there: it finds no worker, uses none, and the slot is not offered as revivable.
+    pool.test_mark_measure_replacing("sp1", 0);
+    assert!(!pool.has_idle_or_revivable_worker("sp1"));
+    let busy = execute(&pool).expect_err("no worker to take");
+    assert!(
+        busy.downcast_ref::<MeasureSlotsBusy>().is_some(),
+        "{busy:#}"
+    );
+    assert_eq!(take_measure_cost().workers_used, 0);
+    assert!(
+        !pool.test_measure_slot_state("sp1", 0).unwrap().0,
+        "nothing started"
+    );
+    // The background start puts its worker in the slot, and the next request runs on it.
+    pool.test_replace_measure_worker("sp1", 0);
+    assert!(pool.has_idle_or_revivable_worker("sp1"));
+    let (live, spare, _) = pool.test_measure_slot_state("sp1", 0).unwrap();
+    assert!(live);
+    assert_eq!(execute(&pool).expect("measured").cycles, 1000);
+    assert!(!process_exists(spare), "the request ran on the replacement");
+    assert_eq!(take_measure_cost().workers_used, 1);
+    pool.shutdown_all();
+}
+
+// ---- An SP1 program's set-up makes room as a measurement does ----
+
+/// An SP1 measure worker beside `provers` idle SP1 prove workers (`sp1:cuda:0`, ...) that each
+/// hold `HOG_MIB` of host memory, as a warm `sp1-gpu-server` does between proofs. Returns the
+/// pool once their memory shows.
+#[cfg(not(target_os = "macos"))]
+fn sp1_measure_pool_beside_idle_provers(provers: usize) -> WorkerPool {
+    const HOG_MIB: u64 = 1200;
+    let sp1 = |extra: &[(&str, &str)]| {
+        let mut env = mock_env("", "");
+        env.insert("MOCK_BACKEND".to_string(), "sp1".to_string());
+        for (k, v) in extra {
+            env.insert(k.to_string(), v.to_string());
+        }
+        env
+    };
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.measure_setup_bound(Some(Duration::from_secs(30)));
+    pool.insert_test_measure_worker("sp1", 0, mock_worker_path(), sp1(&[]))
+        .expect("failed to spawn mock measure worker");
+    for i in 0..provers {
+        let key = format!("sp1:cuda:{i}");
+        pool.insert_test_worker(
+            &key,
+            "sp1",
+            mock_worker_path(),
+            sp1(&[("MOCK_HOLD_MIB", &HOG_MIB.to_string())]),
+        )
+        .expect("failed to spawn mock prove worker");
+        let started = Instant::now();
+        while pool
+            .current_host_bytes_for_slot(&key)
+            .is_none_or(|held| held < 1 << 30)
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the idle prove worker's memory never showed: {:?}",
+                pool.current_host_bytes_for_slot(&key)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    pool
+}
+
+/// The pids of the prove workers of `pool` that run (`sp1:cuda:0`, ...).
+#[cfg(not(target_os = "macos"))]
+fn running_provers(pool: &WorkerPool) -> Vec<u32> {
+    (0..4)
+        .filter_map(|i| pool.test_pid(&format!("sp1:cuda:{i}")))
+        .filter(|pid| *pid != 0)
+        .collect()
+}
+
+/// A host of `TOTAL` bytes on which an SP1 measurement's charge is half a GiB short of fitting
+/// while all of the workers `hogs` run, and fits once one of them is gone and its pages are back
+/// (a moment after the process is): runs `f` on it.
+#[cfg(not(target_os = "macos"))]
+fn on_a_host_short_of_an_sp1_measurement<R>(hogs: Vec<u32>, f: impl FnOnce() -> R) -> R {
+    use zkminer_prover::memory;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 64 * GIB;
+    let want = memory::with_test_host_memory(
+        TOTAL,
+        || TOTAL,
+        || memory::sp1_measure_charge_bytes(TOTAL, false),
+    );
+    let short = want + memory::DEFAULT_HOST_RESERVE_BYTES - GIB / 2;
+    let gone_at = std::cell::Cell::new(None::<Instant>);
+    let available = move || {
+        if gone_at.get().is_none() && !hogs.iter().all(|pid| process_exists(*pid)) {
+            gone_at.set(Some(Instant::now()));
+        }
+        match gone_at.get() {
+            Some(at) if at.elapsed() >= Duration::from_millis(150) => short + GIB,
+            _ => short,
+        }
+    };
+    memory::with_test_host_memory(TOTAL, available, f)
+}
+
+/// On a host where an SP1 measurement's charge only fits once the idle `sp1-gpu-server` is
+/// recycled, a measurement recycled it and ran, and the derivation of a new program's key, which
+/// is charged the same, was refused for as long as the server idled: nothing else recycles it, so
+/// no job of a program this host had not set up yet was ever measured or claimed. Both make the
+/// room now.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn an_sp1_set_up_makes_host_memory_room_as_a_measurement_does() {
+    for derive in [false, true] {
+        let what = if derive { "derivation" } else { "measurement" };
+        let pool = sp1_measure_pool_beside_idle_provers(1);
+        let bound = Some(Duration::from_secs(30));
+        let answered = on_a_host_short_of_an_sp1_measurement(running_provers(&pool), || {
+            if derive {
+                pool.derive_program_id("sp1", b"elf", bound).map(|_| ())
+            } else {
+                pool.execute_cycles("sp1", b"elf", b"input", bound, None, None)
+                    .map(|_| ())
+            }
+        });
+        if let Err(e) = answered {
+            panic!("the {what} found no room, with an idle prove worker holding it: {e:#}");
+        }
+        assert_eq!(
+            pool.test_has_handle("sp1:cuda:0"),
+            Some(false),
+            "the {what} ran without the idle prove worker's memory"
+        );
+        assert_eq!(
+            pool.test_consecutive_failures("sp1:cuda:0"),
+            Some(0),
+            "making room is not a failure of the prove slot"
+        );
+        assert_eq!(pool.reserved_host_memory(), 0, "the charge is given back");
+        pool.shutdown_all();
+    }
+}
+
+/// The room is made at most once per cooldown, for derivations and measurements together: a
+/// second request inside it is refused as a host-memory shortage, which costs the job nothing,
+/// and the other idle prove worker is left alone.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn an_sp1_set_up_recycles_an_idle_prover_under_the_measurements_cooldown() {
+    use zkminer_prover_protocol::types::HostMemoryShortage;
+    let pool = sp1_measure_pool_beside_idle_provers(2);
+    let bound = Some(Duration::from_secs(30));
+    on_a_host_short_of_an_sp1_measurement(running_provers(&pool), || {
+        pool.derive_program_id("sp1", b"elf", bound)
+            .expect("the first derivation makes room");
+    });
+    let left = running_provers(&pool);
+    assert_eq!(left.len(), 1, "one idle prove worker was enough: {left:?}");
+    let err = on_a_host_short_of_an_sp1_measurement(left.clone(), || {
+        pool.derive_program_id("sp1", b"elf2", bound)
+            .expect_err("inside the cooldown nothing is recycled")
+    });
+    assert!(
+        err.downcast_ref::<HostMemoryShortage>()
+            .is_some_and(|h| !h.attempted),
+        "typed, so the job waits and is not struck: {err:#}"
+    );
+    assert_eq!(running_provers(&pool), left, "left alone");
+    pool.shutdown_all();
+}
+
+// ---- A prove worker that answered without a proof is not asked again ----
+
+/// A proof's guest may take over the worker that proves it. Kept after an error, such a worker
+/// failed the next jobs it was handed, other submitters' among them, with one frame each: here one
+/// that proves its first job and answers every later one "this ELF is not the job's program". The
+/// worker is ended after any request it did not answer with a proof, so the job after the failed
+/// one is proved by a fresh worker, and that is not held against the card.
+#[test]
+fn a_prove_worker_that_answered_without_a_proof_is_not_asked_again() {
+    use zkminer_prover_protocol::types::{ErrorKind, WorkerProofError};
+    for kind in ["program_mismatch", "invalid_input", "proof_failed"] {
+        let mut env = mock_env("", "");
+        env.insert("MOCK_PROVE_ERROR_KIND".to_string(), kind.to_string());
+        env.insert("MOCK_PROVE_ERROR_AFTER".to_string(), "1".to_string());
+        let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+        pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+            .expect("failed to spawn mock worker");
+        let prove = |pool: &WorkerPool| {
+            pool.prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        };
+        let first = pool.test_pid("mock:generic").unwrap();
+        prove(&pool).expect("its first job is proved");
+        assert_eq!(
+            pool.test_pid("mock:generic"),
+            Some(first),
+            "a proof keeps its worker"
+        );
+
+        let err = prove(&pool).expect_err("it fails the second");
+        let typed = err
+            .downcast_ref::<WorkerProofError>()
+            .unwrap_or_else(|| panic!("{kind}: typed: {err:#}"));
+        assert!(
+            matches!(
+                (kind, &typed.kind),
+                ("program_mismatch", ErrorKind::ProgramMismatch)
+                    | ("invalid_input", ErrorKind::InvalidInput)
+                    | ("proof_failed", ErrorKind::ProofFailed)
+            ),
+            "{kind}: {:?}",
+            typed.kind
+        );
+        assert_eq!(
+            pool.test_has_handle("mock:generic"),
+            Some(false),
+            "{kind}: the worker that answered without a proof was kept"
+        );
+        assert!(!process_exists(first), "{kind}: and still runs");
+        assert_eq!(
+            pool.test_consecutive_failures("mock:generic"),
+            Some(0),
+            "{kind}: a job's failure is not the card's"
+        );
+
+        let out = prove(&pool).expect("the next job is proved by a fresh worker");
+        assert_eq!(out.cycles, 1000);
+        assert_ne!(pool.test_pid("mock:generic"), Some(first));
+    }
+}
+
+// ---- What a worker may send while the miner waits for its answer ----
+
+/// A mock worker that sends `flood` (`MOCK_PROVE_FLOOD`) before it answers a proof.
+fn flooding(flood: &str) -> HashMap<String, String> {
+    let mut env = mock_env("", "");
+    env.insert("MOCK_PROVE_FLOOD".to_string(), flood.to_string());
+    env
+}
+
+/// A proof request sent to `handle`, and what the miner reads for it.
+fn proof_answer(
+    handle: &mut zkminer_prover::worker::WorkerHandle,
+    on_progress: &Option<Box<dyn Fn(zkminer_prover_protocol::ProveEvent) + Send>>,
+) -> anyhow::Result<zkminer_prover_protocol::WorkerResponse> {
+    handle.send(&zkminer_prover_protocol::WorkerCommand::Prove {
+        request_id: 7,
+        elf: Vec::new(),
+        input_data: Vec::new(),
+        po2: None,
+        program_id: None,
+        witness: None,
+        measured: None,
+        output: zkminer_prover_protocol::OutputKind::Groth16,
+    })?;
+    handle.recv_proof(7, on_progress)
+}
+
+/// Frames that answer nothing were skipped one by one, each printed whole into the log, for as
+/// long as the worker cared to send them (a megabyte each here; a frame may be 256). They now
+/// count toward the limit on stale answers, at which the read fails and the worker is ended.
+#[test]
+fn frames_that_answer_nothing_fail_the_read_at_the_stale_limit() {
+    use zkminer_prover::worker::WorkerHandle;
+    use zkminer_prover_protocol::WorkerResponse;
+    // A few strays are skipped, as before.
+    let mut few =
+        WorkerHandle::spawn("mock", &mock_worker_path(), &flooding("unexpected:3")).expect("spawn");
+    let answer = proof_answer(&mut few, &None).expect("three stray frames are skipped");
+    assert!(matches!(answer, WorkerResponse::ProofResult { .. }));
+
+    let mut many = WorkerHandle::spawn("mock", &mock_worker_path(), &flooding("unexpected:500"))
+        .expect("spawn");
+    let err = proof_answer(&mut many, &None).expect_err("the sixteenth fails the read");
+    many.kill();
+    let said = format!("{err:#}");
+    assert!(said.contains("protocol desync"), "{said}");
+    assert!(
+        said.len() < 300,
+        "the error quotes no frame: {} bytes",
+        said.len()
+    );
+
+    // Through the pool: the proof fails and its worker is ended.
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker(
+        "mock:generic",
+        "mock",
+        mock_worker_path(),
+        flooding("unexpected:500"),
+    )
+    .expect("failed to spawn mock worker");
+    let pid = pool.test_pid("mock:generic").unwrap();
+    pool.prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect_err("no proof from a worker that floods");
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert!(
+        !process_exists(pid),
+        "the flooding worker outlived its request"
+    );
+}
+
+/// Stage reports are the worker's to send, and each one passed on is queued and takes a lock in
+/// the miner. A worker that sends them as fast as its pipe carries them is still read to its
+/// answer, but only a bounded number are passed on; one that reports a new stage every time is
+/// cut off.
+#[test]
+fn a_flood_of_stage_reports_is_thinned_or_cut_off() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use zkminer_prover::worker::WorkerHandle;
+    use zkminer_prover_protocol::WorkerResponse;
+    let mut chatty =
+        WorkerHandle::spawn("mock", &mock_worker_path(), &flooding("stage:50000")).expect("spawn");
+    let passed = Arc::new(AtomicU32::new(0));
+    let count: Option<Box<dyn Fn(zkminer_prover_protocol::ProveEvent) + Send>> = {
+        let passed = passed.clone();
+        Some(Box::new(move |_| {
+            passed.fetch_add(1, Ordering::Relaxed);
+        }))
+    };
+    let started = Instant::now();
+    let answer = proof_answer(&mut chatty, &count).expect("its proof is still its proof");
+    assert!(matches!(answer, WorkerResponse::ProofResult { .. }));
+    let passed = passed.load(Ordering::Relaxed);
+    // The first report, a burst of 64, then 20 a second.
+    let most = 1 + 64 + 20 * (started.elapsed().as_secs() as u32 + 1);
+    assert!(
+        (1..=most).contains(&passed),
+        "{passed} of 50,000 reports were passed on (at most {most})"
+    );
+
+    let mut erratic = WorkerHandle::spawn("mock", &mock_worker_path(), &flooding("changes:50000"))
+        .expect("spawn");
+    let err = proof_answer(&mut erratic, &None).expect_err("cut off");
+    erratic.kill();
+    assert!(format!("{err:#}").contains("protocol desync"), "{err:#}");
+}
+
+// ---- What a benchmark is asked of, and what is taken from its answer ----
+
+/// A pool of one mock worker that answers a benchmark with rows (`MOCK_BENCH_ROWS`), and `extra`.
+fn benchmarking_pool(extra: &[(&str, &str)], timeout: Duration) -> WorkerPool {
+    let mut env = mock_env("", "");
+    env.insert("MOCK_BENCH_ROWS".to_string(), "all".to_string());
+    for (k, v) in extra {
+        env.insert(k.to_string(), v.to_string());
+    }
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), Some(timeout));
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    pool
+}
+
+/// A benchmark's rows are saved and price every later job on the card, of every submitter. They
+/// are asked of a worker that has run no requester's guest: one that has is replaced first. A
+/// worker that has only answered the miner's own commands is kept, so a benchmark after a start,
+/// or after another benchmark, pays for no extra start.
+#[test]
+fn a_benchmark_is_asked_of_a_worker_that_ran_no_guest() {
+    let pool = benchmarking_pool(&[], Duration::from_secs(30));
+    let first = pool.test_pid("mock:generic").unwrap();
+    assert!(!pool.benchmark("mock").unwrap().is_empty());
+    assert!(!pool.benchmark("mock").unwrap().is_empty());
+    assert_eq!(
+        pool.test_pid("mock:generic"),
+        Some(first),
+        "a worker that ran no guest was replaced for a benchmark"
+    );
+
+    pool.prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect("a proof");
+    assert_eq!(pool.test_pid("mock:generic"), Some(first));
+    assert!(!pool.benchmark("mock").unwrap().is_empty());
+    let fresh = pool.test_pid("mock:generic").unwrap();
+    assert_ne!(
+        fresh, first,
+        "the benchmark was asked of the worker that had run a guest"
+    );
+    assert!(!process_exists(first));
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
+}
+
+/// What is taken from a benchmark's answer: the cycles and seconds of each program that was asked
+/// for, once. The rate is the miner's own division and the row is filed under the slot's backend,
+/// whatever the worker wrote there; an answer with a figure no proof measures, a program twice
+/// or a program nobody asked for gives no rows at all.
+#[test]
+fn a_benchmarks_rows_are_checked_against_what_was_asked() {
+    for lie in ["rate", "backend"] {
+        let pool = benchmarking_pool(&[("MOCK_BENCH_LIE", lie)], Duration::from_secs(30));
+        let rows = pool.benchmark("mock").unwrap();
+        assert!(rows.len() >= 5, "{lie}: {} rows", rows.len());
+        for row in &rows {
+            assert_eq!(
+                row.throughput,
+                row.cycles as f64 / row.duration_secs,
+                "{lie}: {}",
+                row.program_name
+            );
+            assert_eq!(row.prover_backend, "mock", "{lie}");
+        }
+    }
+    for lie in ["wrap", "twice", "extra"] {
+        let pool = benchmarking_pool(&[("MOCK_BENCH_LIE", lie)], Duration::from_secs(30));
+        let rows = pool.benchmark("mock").unwrap();
+        assert!(rows.is_empty(), "{lie}: {} rows were taken", rows.len());
+    }
+}
+
+/// Each program's progress row re-arms the benchmark's watchdog, which bounds one step. A worker
+/// that kept sending rows kept its watchdog from ever firing, and with it the card, the slot and
+/// (while a benchmark runs) every claim. A request now takes one progress row per program asked
+/// for, each program's once: here the same program's row comes again and again, and the sixth row
+/// of a five-program request fails the read.
+#[test]
+fn progress_rows_do_not_keep_a_benchmark_going() {
+    // The suite's first row every 300 ms for 12 s, under a 2 s watchdog, then silence.
+    let pool = benchmarking_pool(&[("MOCK_BENCH_DRIP", "40:300")], Duration::from_secs(2));
+    let pid = pool.test_pid("mock:generic").unwrap();
+    let started = Instant::now();
+    assert!(pool.benchmark("mock").unwrap().is_empty());
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(9),
+        "{took:?}: progress rows kept the benchmark's watchdog from its worker"
+    );
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert!(!process_exists(pid), "the worker outlived its benchmark");
+}
+
+// ---- A worker cannot keep the miner waiting ----
+
+/// More than any pipe holds, so that sending it to a worker that does not read waits.
+fn large_elf() -> Vec<u8> {
+    vec![0x5a; 4 << 20]
+}
+
+/// Whether a process has pid `pid` now.
+fn process_exists(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let list = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&list.stdout).contains(&format!("\"{pid}\""))
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// A worker that completes its handshake and then never reads its input again (as one a guest took
+/// over may) is ended at its request's bound, on the proving and the measuring path alike: the
+/// command is written under the request's watchdog, so the write that waits on it ends with the
+/// worker. Written before the watchdog existed, it waited for good, and with it the card, the slot
+/// and a claimed job's way to its release.
+#[test]
+fn a_worker_that_stops_reading_is_ended_at_its_requests_bound() {
+    let deaf = || {
+        let mut env = mock_env("", "");
+        env.insert("MOCK_DEAF_AFTER_COMMANDS".to_string(), "1".to_string());
+        env
+    };
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), deaf())
+        .expect("failed to spawn mock worker");
+    let pid = pool.test_pid("mock:generic").unwrap();
+    assert!(pid > 0);
+
+    let started = Instant::now();
+    let err = pool
+        .prove(
+            "mock",
+            &large_elf(),
+            b"input",
+            None,
+            Some(Duration::from_secs(3)),
+            None,
+        )
+        .expect_err("a worker that does not read proves nothing");
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(2), "{took:?}: {err:#}");
+    assert!(took < Duration::from_secs(40), "{took:?}: {err:#}");
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert_ne!(pool.test_pid("mock:generic"), Some(pid));
+    // Ended by the watchdog: not held against the slot.
+    assert_eq!(pool.test_intentional_kill("mock:generic"), Some(true));
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
+    assert!(!process_exists(pid), "the worker outlived its request");
+
+    // A measurement the same way: typed, the slot cleared, its worker gone.
+    pool.insert_test_measure_worker("mock", 0, mock_worker_path(), deaf())
+        .expect("failed to spawn mock worker");
+    let (_, pid, _) = pool.test_measure_slot_state("mock", 0).unwrap();
+    let started = Instant::now();
+    let err = pool
+        .execute_cycles(
+            "mock",
+            &large_elf(),
+            b"input",
+            Some(Duration::from_secs(3)),
+            None,
+            None,
+        )
+        .expect_err("a worker that does not read measures nothing");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(40), "{took:?}: {err:#}");
+    assert!(
+        err.downcast_ref::<zkminer_prover_protocol::types::MeasureWorkerGone>()
+            .is_some(),
+        "{err:#}"
+    );
+    let (live, _, _) = pool.test_measure_slot_state("mock", 0).unwrap();
+    assert!(!live);
+    assert!(!process_exists(pid), "the worker outlived its request");
+}
+
+/// A worker that starts a child holding its output pipe and then exits leaves the miner's read with
+/// no end of the stream to see. The request's watchdog ends everything the worker started (its
+/// cgroup or job, its process group) and the read with it, so the request returns at its bound and
+/// the child is gone.
+#[test]
+fn a_child_that_holds_a_dead_workers_pipe_does_not_hold_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    // Windows: the worker runs at Low integrity, and writes only where a Low process may.
+    #[cfg(windows)]
+    zkminer_prover::windows_sandbox::label_low_writable_for_tests(dir.path()).unwrap();
+    let pid_file = dir.path().join("holder.pid");
+    let mut env = mock_env("", "");
+    env.insert("MOCK_PIPE_HOLDER".to_string(), "exit".to_string());
+    env.insert(
+        "MOCK_PIPE_HOLDER_PID_FILE".to_string(),
+        pid_file.display().to_string(),
+    );
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+
+    let started = Instant::now();
+    let err = pool
+        .prove(
+            "mock",
+            b"elf",
+            b"input",
+            None,
+            Some(Duration::from_secs(4)),
+            None,
+        )
+        .expect_err("its worker exited");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(40), "{took:?}: {err:#}");
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    let holder: u32 = std::fs::read_to_string(&pid_file)
+        .expect("the worker started its child")
+        .trim()
+        .parse()
+        .unwrap();
+    // It goes with the worker's cgroup, job or process group; give the system a moment.
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        !process_exists(holder)
+    });
+    assert!(gone, "the child that held the pipe outlived the worker");
+}
+
+/// Windows: a worker that gives its own process an access list refusing everyone cannot be opened by
+/// its pid any more, which is how it used to be ended: nothing was terminated and the request
+/// waited for good. It is ended through its job and the handle it was created with instead.
+#[cfg(windows)]
+#[test]
+fn a_worker_that_refuses_to_be_opened_is_still_ended() {
+    let mut env = mock_env("prove", "");
+    env.insert("MOCK_LOCK_SELF".to_string(), "1".to_string());
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    let pid = pool.test_pid("mock:generic").unwrap();
+
+    let started = Instant::now();
+    let err = pool
+        .prove(
+            "mock",
+            b"elf",
+            b"input",
+            None,
+            Some(Duration::from_secs(3)),
+            None,
+        )
+        .expect_err("a worker that hangs proves nothing");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(40), "{took:?}: {err:#}");
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert_eq!(pool.test_intentional_kill("mock:generic"), Some(true));
+    assert!(!process_exists(pid), "the worker outlived its request");
+}
+
+/// Windows: a worker whose file is gone since it was found (Defender quarantines a file it refused:
+/// error 2 after 225) is a decline, as Windows' other refusals of a program for good are: its
+/// backend is not offered, rather than a slot that respawns into the refusal (W11-e-defender-2).
+#[cfg(windows)]
+#[test]
+fn a_worker_whose_file_is_gone_declines() {
+    let gone = std::env::temp_dir().join(format!(
+        "zkminer-gone-{}-{}.exe",
+        std::process::id(),
+        line!()
+    ));
+    let err = match zkminer_prover::worker::WorkerHandle::spawn("risc0", &gone, &HashMap::new()) {
+        Ok(_) => panic!("a worker that does not exist was started"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+        "not a decline: {err}"
+    );
 }

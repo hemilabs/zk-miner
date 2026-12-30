@@ -99,6 +99,22 @@ pub fn devices() -> Result<Vec<HipDevice>, String> {
     }
 }
 
+/// `hipErrorNoDevice` (hip_runtime_api.h): HIP shows this process no device.
+const HIP_ERROR_NO_DEVICE: c_int = 100;
+
+/// The PCI address of each device [`devices`] lists, and none where HIP shows this process no
+/// device, as a `HIP_VISIBLE_DEVICES` that names no card leaves it: what this worker answers
+/// `WorkerCommand::Devices` with, so that a worker whose pin names no card is declined, not let
+/// through as one that cannot say.
+pub fn pci_bus_ids() -> Result<Vec<String>, String> {
+    let mut count: c_int = 0;
+    // SAFETY: a plain HIP runtime query into a local.
+    if unsafe { hipGetDeviceCount(&mut count) } == HIP_ERROR_NO_DEVICE {
+        return Ok(Vec::new());
+    }
+    devices().map(|d| d.into_iter().map(|d| d.pci_bus_id).collect())
+}
+
 /// Print `index|pci_bus_id|integrated|total_mem|name` per device on stdout (the format the
 /// host's `parse_hip_device_list` reads), each followed by `arch|pci_bus_id|gcnArchName` where the
 /// runtime reports the target (`parse_hip_arch_list`; a host that predates it skips the line, as

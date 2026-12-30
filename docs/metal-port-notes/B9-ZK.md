@@ -20,7 +20,7 @@ No Metal kernel and no risc0 file changed, so R17 (`ir_scan.py`, `run_stress.sh`
 | (1) 4 GiB worker, keccak, key release | No functional change was needed. The risc0 B9-4G fix alone lets the unmodified worker wrap at 4 GiB after warm-up and after keccak jobs (profile below). Added: one log line per Groth16 key release, giving the MiB freed, the prover layout that size identifies, and the device allocation after the release. Also a new IPC test of the sequence warm-up -> fibonacci -> keccak -> rv32im -> fibonacci, every job wrapped, which checks one release per wrap. `GROTH16_PLAN_FALLBACK` refreshed (4235118872 B -> 3886 MiB). |
 | (2) README and docs | Updated for 3.1: fork path and branch, v0.2.0 component directory and sizes, a section on the 3.1 verifier and selector, the tier table with 3.1 measurements, the 4 GiB tier now wrapping, beta/unsigned, and the keccak prewarm knob. The `dispatcher.rs` comment now gives 2.4 GB download / 5.4 GB installed. |
 | (3) macOS-incompatible capture test | `proc::capture_tests::a_persistently_busy_executable_is_reported_transient` is `#[cfg(target_os = "linux")]`. `zkminer-prover-protocol` passes 42/42 on macOS. |
-| (4) 3.1 verifier pin | `pins::RISC0_V3_1_SELECTOR` (`e71e6620`, derived from the 3.1 parameters and tested against the linked risc0). `pins::RISC0_V3_1_GROTH16_VERIFIER: Option<B256> = None` is the place to fill in. `verify_proof_system` picks the verifier pin by seal selector. Startup logs `PAGE: risczero.groth16.v1 cannot be served yet — ...` naming exactly what is missing. No address or hash was invented. |
+| (4) 3.1 verifier pin | `pins::RISC0_V3_1_SELECTOR` (`e71e6620`, derived from the 3.1 parameters and tested against the linked risc0). `pins::RISC0_V3_1_GROTH16_VERIFIER: Option<B256> = None` is the place to fill in. `verify_proof_system` picks the verifier pin by seal selector. Startup logs `PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 cannot be served yet — ...` naming exactly what is missing. No address or hash was invented. |
 | (5) worker/CLI version-skew check | Unchanged. `worker_lifecycle::a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake` passes, twice. |
 
 ## Profile before (worker A = `metal-3.1` 0e57ab4 on risc0-3.1 d94ef6501)
@@ -142,7 +142,7 @@ Medians [min-max]; B-A per pair, with the count of pairs where B > A.
     It also says that no risc0 job is claimed meanwhile and that held locks are still driven.
 - `zkminer-cli/src/commands/run.rs`: at startup, before the risc0 adapter check,
   `risc0_verifier_pin_startup_notice` logs
-  `PAGE: risczero.groth16.v1 cannot be served yet — <that message>`.
+  `PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 cannot be served yet — <that message>`.
   - It is not logged when the code pins are skipped (`ZKMINER_SKIP_CODE_PINS=1`).
   - It is not logged when a selector override is already refused (that refusal is reported instead).
   - The adapter check then refuses with the same text, and `risc0_claimable` stays false. This is the

@@ -19,15 +19,46 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use zkminer_chain::client::ChainClient;
+use zkminer_chain::client::{ChainClient, SignedKind};
 
 const CHAIN_ID: u64 = 743111;
 const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 struct Counts {
     mined: u64,
     pending: u64,
+    /// Every raw transaction handed to `eth_sendRawTransaction`, in order.
+    sent: Vec<Vec<u8>>,
+    /// Whether `eth_getTransactionByHash` knows what was sent (a replica that pools nothing of
+    /// ours knows none of it).
+    knows_sent: bool,
+    /// An error message `eth_sendRawTransaction` answers with (the bytes are still recorded).
+    send_error: Option<&'static str>,
+    /// How many `latest` transaction counts fail before one is answered.
+    fail_latest: u32,
+    /// What `jobs()` answers: `(status, prover)`; `None` answers an error (an unreadable record).
+    job: Option<(u8, alloy::primitives::Address)>,
+}
+
+fn rpc_error(id: &Value, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": -32000, "message": message } })
+}
+
+/// A pending transaction as a node answers `eth_getTransactionByHash`, from its raw bytes.
+fn pending_tx_json(raw: &[u8]) -> Value {
+    use alloy::consensus::transaction::SignerRecoverable as _;
+    use alloy::eips::eip2718::Decodable2718 as _;
+    let envelope = alloy::consensus::TxEnvelope::decode_2718(&mut &raw[..]).unwrap();
+    let from = envelope.recover_signer().unwrap();
+    let tx = alloy::rpc::types::Transaction {
+        inner: alloy::consensus::transaction::Recovered::new_unchecked(envelope, from),
+        block_hash: None,
+        block_number: None,
+        transaction_index: None,
+        effective_gas_price: None,
+    };
+    serde_json::to_value(tx).unwrap()
 }
 
 fn handle(req: &Value, c: &Arc<Mutex<Counts>>) -> Value {
@@ -39,9 +70,36 @@ fn handle(req: &Value, c: &Arc<Mutex<Counts>>) -> Value {
         "eth_getTransactionCount" => {
             // params[1] is the block tag; alloy sends "pending" for `.pending()`.
             let tag = params[1].as_str().unwrap_or("latest");
-            let c = c.lock().unwrap();
+            let mut c = c.lock().unwrap();
+            if tag != "pending" && c.fail_latest > 0 {
+                c.fail_latest -= 1;
+                return rpc_error(&req["id"], "upstream request timed out");
+            }
             let n = if tag == "pending" { c.pending } else { c.mined };
             json!(format!("0x{n:x}"))
+        }
+        "eth_getBlockByNumber" => json!({
+            "hash": format!("0x{}", "11".repeat(32)), "parentHash": format!("0x{}", "00".repeat(32)),
+            "sha3Uncles": format!("0x{}", "00".repeat(32)), "miner": format!("0x{}", "00".repeat(20)),
+            "stateRoot": format!("0x{}", "00".repeat(32)),
+            "transactionsRoot": format!("0x{}", "00".repeat(32)),
+            "receiptsRoot": format!("0x{}", "00".repeat(32)),
+            "logsBloom": format!("0x{}", "00".repeat(256)), "difficulty": "0x0", "number": "0x100",
+            "gasLimit": "0x1c9c380", "gasUsed": "0x0", "extraData": "0x",
+            "timestamp": format!("0x{:x}", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()),
+            "mixHash": format!("0x{}", "00".repeat(32)), "nonce": format!("0x{}", "00".repeat(8)),
+            "baseFeePerGas": "0x7", "transactions": [], "uncles": []
+        }),
+        "eth_getBalance" => json!("0xde0b6b3a7640000"),
+        "eth_getTransactionByHash" => {
+            let want = params[0].as_str().unwrap_or_default().to_ascii_lowercase();
+            let c = c.lock().unwrap();
+            c.sent
+                .iter()
+                .find(|raw| format!("{:#x}", alloy::primitives::keccak256(raw)) == want)
+                .filter(|_| c.knows_sent)
+                .map_or(Value::Null, |raw| pending_tx_json(raw))
         }
         // Enough of a node to let a REAL heal broadcast and then wait for a receipt that
         // never comes. Without these the send panics the stub thread, the heal takes its
@@ -57,8 +115,24 @@ fn handle(req: &Value, c: &Arc<Mutex<Counts>>) -> Value {
         "eth_sendRawTransaction" => {
             let raw = params[0].as_str().unwrap_or("0x");
             let bytes = alloy::hex::decode(raw.trim_start_matches("0x")).unwrap_or_default();
-            json!(format!("{:#x}", alloy::primitives::keccak256(&bytes)))
+            let hash = format!("{:#x}", alloy::primitives::keccak256(&bytes));
+            let mut c = c.lock().unwrap();
+            c.sent.push(bytes);
+            if let Some(message) = c.send_error {
+                return rpc_error(&req["id"], message);
+            }
+            json!(hash)
         }
+        // The router's `jobs()` record: 27 words, the status at 1 and the prover at 8.
+        "eth_call" => match c.lock().unwrap().job {
+            Some((status, prover)) => {
+                let mut words = vec![0u8; 27 * 32];
+                words[63] = status;
+                words[8 * 32 + 12..9 * 32].copy_from_slice(prover.as_slice());
+                json!(format!("0x{}", alloy::hex::encode(words)))
+            }
+            None => return rpc_error(&req["id"], "execution reverted"),
+        },
         // Accepted, but never mined: the state the receipt budget exists to bound.
         "eth_getTransactionReceipt" => Value::Null,
         other => panic!("stub RPC got an unexpected method: {other}"),
@@ -152,9 +226,20 @@ async fn client_with(mined: u64, pending: u64, next: u64) -> ChainClient {
 /// are what it reports afterwards. Separating them lets a test advance the chain underneath
 /// a synced allocator, which is the only way to reach `next == mined` with `synced == true`.
 async fn client_from(anchor_at: u64, mined: u64, pending: u64, next: u64) -> ChainClient {
+    client_and_stub(anchor_at, mined, pending, next).await.0
+}
+
+/// [`client_from`], with the stub's state for the test to change and read.
+async fn client_and_stub(
+    anchor_at: u64,
+    mined: u64,
+    pending: u64,
+    next: u64,
+) -> (ChainClient, Arc<Mutex<Counts>>) {
     let counts = Arc::new(Mutex::new(Counts {
         mined: anchor_at,
         pending: anchor_at,
+        ..Default::default()
     }));
     let url = start_stub(counts.clone()).await;
     let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
@@ -172,7 +257,7 @@ async fn client_from(anchor_at: u64, mined: u64, pending: u64, next: u64) -> Cha
         c.mined = mined;
         c.pending = pending;
     }
-    client
+    (client, counts)
 }
 
 /// A hole above the mined frontier: mined=100, txs executable at 100 and 101, hole at 102,
@@ -243,6 +328,7 @@ async fn an_unsynced_allocator_never_reports_a_gap() {
     let counts = Arc::new(Mutex::new(Counts {
         mined: 100,
         pending: 100,
+        ..Default::default()
     }));
     let url = start_stub(counts).await;
     let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
@@ -610,4 +696,387 @@ async fn the_vetted_heal_honours_the_callers_receipt_budget() {
         "waited {waited:?} against a 2s budget — a hard-coded receipt wait would blow the \
          shutdown deadline and make the multi-hole walk single-shot"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Our own live sends, as a replica that never saw them counts the nonces.
+//
+// Behind a load balancer whose replicas do not share pools (or a provider that relays sends
+// straight to the sequencer), a read can answer `pending == mined` while our transactions at
+// `mined` and above are live. The "hole" the pending count shows is then our own oldest
+// transaction, and the watchdog used to replace it with a self-transfer bid 12.5% over our own fee.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Two live sends of ours at 100 and 101; the endpoint's pending count says 100 (a replica that
+/// pools nothing of ours). The detector sends our transaction at 100 again and nominates nothing;
+/// the healer, asked for 100 anyway, sends no self-transfer over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_without_our_sends_never_gets_our_live_transaction_replaced() {
+    let (c, stub) = client_and_stub(100, 100, 100, 100).await;
+    let first = c.reserve_nonce().await.unwrap();
+    let second = c.reserve_nonce().await.unwrap();
+    assert_eq!((first, second), (100, 101));
+    // Two sends of ours the node takes (the filler is the simplest send that keeps its bytes).
+    c.fill_reserved_nonce(first).await.unwrap();
+    c.fill_reserved_nonce(second).await.unwrap();
+    let ours = stub.lock().unwrap().sent.clone();
+    assert_eq!(ours.len(), 2);
+    // The replica counting the nonces holds none of them.
+    stub.lock().unwrap().pending = 100;
+
+    assert_eq!(
+        c.nonce_gap_frontier().await.unwrap(),
+        None,
+        "our own live transaction at 100 was taken for a hole"
+    );
+    {
+        let s = stub.lock().unwrap();
+        assert_eq!(s.sent.len(), 3, "our transaction at 100 is sent again");
+        assert_eq!(
+            s.sent[2], ours[0],
+            "with the very bytes we signed, not a replacement"
+        );
+    }
+
+    assert!(!c.heal_nonce_gap_at(100).await.unwrap());
+    let s = stub.lock().unwrap();
+    assert!(
+        s.sent[3..].iter().all(|raw| raw == &ours[0]),
+        "the healer sent something over our own live transaction"
+    );
+}
+
+/// With only its hash kept, a transaction a replica still knows settles it: not a hole. One no
+/// replica knows (dropped) is a hole again, and the healer may fill it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_send_known_only_by_its_hash_is_judged_by_that_hash() {
+    let (c, stub) = client_and_stub(100, 100, 100, 100).await;
+    let first = c.reserve_nonce().await.unwrap();
+    let second = c.reserve_nonce().await.unwrap();
+    let hash = c.fill_reserved_nonce(first).await.unwrap();
+    c.fill_reserved_nonce(second).await.unwrap();
+    // Forget its bytes: as a send path that keeps only the hash records it.
+    c.note_sent_hash(first, hash);
+    {
+        let mut s = stub.lock().unwrap();
+        s.pending = 100;
+        s.knows_sent = true;
+    }
+    assert_eq!(
+        c.nonce_gap_frontier().await.unwrap(),
+        None,
+        "a replica that knows our transaction by its hash shows the nonce is not empty"
+    );
+    stub.lock().unwrap().knows_sent = false;
+    assert_eq!(
+        c.nonce_gap_frontier().await.unwrap(),
+        Some(100),
+        "no replica knows the transaction: the nonce is a hole"
+    );
+}
+
+/// A lone recycled nonce at the frontier, with nothing handed out above it, blocks nothing: the
+/// next reservation takes it first. The watchdog must not pay a self-transfer for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_recycled_nonce_at_the_frontier_is_not_a_wedge() {
+    let c = client_with(100, 100, 101).await;
+    c.abort_nonce(100);
+    assert_eq!(c.nonce_gap_frontier().await.unwrap(), None);
+    assert_eq!(
+        c.reserve_nonce().await.unwrap(),
+        100,
+        "it is reissued first"
+    );
+}
+
+/// The previous run's pending transactions are marked at the first send even when the endpoint
+/// fails the first mined-count read; and when every read fails, at the next nonce check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_at_the_first_send_does_not_leave_inherited_nonces_unmarked() {
+    for fails in [1u32, 5] {
+        let counts = Arc::new(Mutex::new(Counts {
+            mined: 100,
+            pending: 102,
+            ..Default::default()
+        }));
+        let url = start_stub(counts.clone()).await;
+        let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
+        let c = ChainClient::new(&config(&url), signer).await.unwrap();
+        counts.lock().unwrap().fail_latest = fails;
+        // The first send anchors at the pending count, above the two inherited nonces.
+        assert_eq!(c.reserve_nonce().await.unwrap(), 102);
+        assert_eq!(c.reserve_nonce().await.unwrap(), 103);
+        counts.lock().unwrap().fail_latest = 0;
+        assert_eq!(
+            c.nonce_gap_frontier().await.unwrap(),
+            Some(100),
+            "the inherited nonce 100 carries no mark after {fails} failed read(s): a stuck \
+             transaction of the previous run there would hold every later send"
+        );
+    }
+}
+
+/// An answer that may have come after the node took the transaction ("already known") counts as
+/// sent: the nonce is not recycled for the next reservation to draw and replace our own send.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ambiguous_send_answer_does_not_recycle_the_nonce() {
+    let (c, stub) = client_and_stub(100, 100, 100, 100).await;
+    let n = c.reserve_nonce().await.unwrap();
+    let _above = c.reserve_nonce().await.unwrap();
+    stub.lock().unwrap().send_error = Some("already known");
+    c.fill_reserved_nonce(n)
+        .await
+        .expect("an 'already known' answer is a filler the node holds");
+    assert!(!c.nonce_is_freed(n), "the filler's nonce was recycled");
+    // The heal of a recycled gap of ours, answered the same way: the gap is in use.
+    c.abort_nonce(n);
+    let _ = c.heal_nonce_gap_at(n).await;
+    assert!(
+        !c.nonce_is_freed(n),
+        "the heal's nonce was recycled though the node may hold the fill"
+    );
+}
+
+/// A refused fill of an UNRESOLVED nonce (no second owner, never in `freed`) leaves it unresolved:
+/// recycled, a new owner could reserve it while the shutdown and release gates still read it as
+/// abandoned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_fill_of_an_unresolved_nonce_keeps_it_out_of_the_reissue_set() {
+    let (c, stub) = client_and_stub(100, 100, 100, 103).await;
+    c.note_nonce_unresolved(100);
+    stub.lock().unwrap().send_error = Some("insufficient funds for gas * price + value");
+    let out = c
+        .heal_owned_nonce_gap_at(100, std::time::Duration::from_secs(1))
+        .await;
+    assert!(out.is_err(), "{out:?}");
+    assert!(
+        !c.nonce_is_freed(100),
+        "an unresolved nonce went into the reissue set after a refused fill"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Held transactions must not block a more urgent one behind them.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Another lock's fulfil is HELD at the mined frontier (at its tip limit, re-published as it is),
+/// and its lock's release point is later than this release's: the release takes that nonce, the
+/// fulfil's stash goes (its next round starts at a fresh nonce) and the nonce reads as taken (its
+/// running loop moves on). Not so for a lock due sooner, for this lock's own fulfil, or when the
+/// frontier is not below the release.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_release_takes_the_nonce_of_a_held_fulfil_whose_lock_is_due_later() {
+    let other = alloy::primitives::B256::repeat_byte(0x0a);
+    let ours = alloy::primitives::B256::repeat_byte(0x0b);
+    let now = zkminer_chain::client::chain_now();
+    // The other lock's fulfil out at 100 (the frontier), our release at 101.
+    let c = client_with(100, 102, 102).await;
+    c.note_broadcast_fee(100, 3_000_000_000, 9_000_000_000, 9_000_000_000);
+    c.stash_abandoned_nonce(other, 100);
+
+    // Its lock is due sooner than ours: it goes first, nothing is taken.
+    c.note_nonce_held(100, other, Some(now - 10));
+    assert_eq!(c.take_held_frontier(ours, 101, now).await, None);
+    // Our own fulfil is our release's to displace through its stash, not this way.
+    c.note_nonce_held(100, ours, Some(now + 3_600));
+    assert_eq!(c.take_held_frontier(ours, 101, now).await, None);
+    // The frontier is not below the release.
+    c.note_nonce_held(100, other, Some(now + 3_600));
+    assert_eq!(c.take_held_frontier(ours, 100, now).await, None);
+
+    assert_eq!(c.take_held_frontier(ours, 101, now).await, Some(100));
+    assert_eq!(c.nonce_taken_by(100), Some(ours));
+    assert!(
+        !c.has_abandoned_nonce(other),
+        "the held fulfil's stash still names the nonce the release took"
+    );
+    // Its lifecycle cannot stash it again: the nonce is the release's now.
+    c.stash_abandoned_nonce(other, 100);
+    assert!(!c.has_abandoned_nonce(other));
+    // Taken once: a second release finds nothing held there.
+    assert_eq!(
+        c.take_held_frontier(alloy::primitives::B256::repeat_byte(0x0c), 101, now)
+            .await,
+        None
+    );
+}
+
+/// A self-transfer of ours (a DA filler) still unmined a block after it was sent is raised over
+/// itself (12.5% at the going quote, inside the ceiling); one that mined is left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_filler_climbs_its_own_fee_ladder() {
+    let (c, stub) = client_and_stub(100, 100, 100, 100).await;
+    let filler = c.reserve_nonce().await.unwrap();
+    let _fulfil = c.reserve_nonce().await.unwrap();
+    c.fill_reserved_nonce(filler).await.unwrap();
+    assert_eq!(
+        c.rebid_stuck_transfers(102).await,
+        0,
+        "raised before it had a block"
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    assert_eq!(c.rebid_stuck_transfers(102).await, 1);
+    let (first, second) = {
+        use alloy::consensus::Transaction as _;
+        use alloy::eips::eip2718::Decodable2718 as _;
+        let s = stub.lock().unwrap();
+        assert_eq!(s.sent.len(), 2);
+        let tx = |raw: &Vec<u8>| alloy::consensus::TxEnvelope::decode_2718(&mut &raw[..]).unwrap();
+        let (a, b) = (tx(&s.sent[0]), tx(&s.sent[1]));
+        assert_eq!((a.nonce(), b.nonce()), (filler, filler));
+        (
+            a.max_priority_fee_per_gas().unwrap(),
+            b.max_priority_fee_per_gas().unwrap(),
+        )
+    };
+    assert!(second >= first + first / 8, "{first} -> {second}");
+    // Mined: nothing to raise.
+    stub.lock().unwrap().mined = 101;
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    assert_eq!(c.rebid_stuck_transfers(102).await, 0);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A restart takes back the fulfils and releases the last run recorded.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A fulfil of this key to the router at `nonce`, signed as the miner signs it.
+async fn signed_fulfil(c: &ChainClient, nonce: u64) -> Vec<u8> {
+    use alloy::eips::eip2718::Encodable2718 as _;
+    use alloy::network::TransactionBuilder as _;
+    let req = alloy::rpc::types::TransactionRequest::default()
+        .with_from(c.address)
+        .with_to(address!("00000000000000000000000000000000000000CC"))
+        .with_nonce(nonce)
+        .with_gas_limit(10_000_000)
+        .with_max_priority_fee_per_gas(3_000_000_000)
+        .with_max_fee_per_gas(9_000_000_000)
+        .with_input(vec![0xde, 0xad])
+        .with_chain_id(CHAIN_ID);
+    let filled = c.provider.fill(req).await.unwrap();
+    filled.try_into_envelope().unwrap().encoded_2718()
+}
+
+/// The previous run's fulfil at 100 is pending (the count says 101) and recorded in the journal.
+/// Taken back before the first send: it is sent again, the allocator starts above it, its nonce is
+/// not marked as a stranger's (no heal is armed on it), a replica that does not show it gets it sent
+/// again rather than replaced, and the lock's next fulfil goes on at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_takes_back_the_fulfil_its_journal_recorded() {
+    let job = alloy::primitives::B256::repeat_byte(0x0d);
+    let (c, stub) = client_and_stub(100, 100, 101, 100).await;
+    let raw = signed_fulfil(&c, 100).await;
+    assert!(c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    assert_eq!(
+        stub.lock().unwrap().sent,
+        vec![raw.clone()],
+        "sent again at start"
+    );
+    assert!(
+        c.has_abandoned_nonce(job),
+        "the lock's next fulfil resumes it"
+    );
+    // The first send of the run anchors above it, and marks nothing of ours inherited.
+    assert_eq!(c.reserve_nonce().await.unwrap(), 101);
+    assert_eq!(c.reserve_nonce().await.unwrap(), 102);
+    assert!(
+        c.live_send(100).is_some(),
+        "the recorded fulfil was marked a stranger's"
+    );
+    // A replica that pools nothing of ours: the fulfil is sent again, not replaced.
+    stub.lock().unwrap().pending = 100;
+    assert_eq!(c.nonce_gap_frontier().await.unwrap(), None);
+    assert_eq!(stub.lock().unwrap().sent.last(), Some(&raw));
+
+    // What is not this key's transaction to the router at that nonce is not taken back.
+    let (c2, _stub2) = client_and_stub(100, 100, 101, 100).await;
+    assert!(c2
+        .adopt_recorded_send(job, SignedKind::Fulfil, 101, &raw, true)
+        .await
+        .is_err());
+    let mut tampered = raw.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(c2
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &tampered, true)
+        .await
+        .is_err());
+    // One that mined meanwhile: nothing to take back.
+    let (c3, stub3) = client_and_stub(100, 101, 101, 100).await;
+    stub3.lock().unwrap().send_error = Some("nonce too low");
+    assert!(!c3
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    assert!(!c3.has_abandoned_nonce(job));
+}
+
+/// The previous run ended with a release broadcast at 101 above a nonce it had reserved and never
+/// sent (100): the release waits behind that hole. Taken back at start, the release is kept, and
+/// the hole below it is the first nonce this run hands out, so its first send fills it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hole_below_a_taken_back_transaction_is_handed_out_first() {
+    let job = alloy::primitives::B256::repeat_byte(0x0e);
+    // Mined 100, and the node counts 100 pending: its transaction at 101 is queued behind 100.
+    let (c, stub) = client_and_stub(100, 100, 100, 100).await;
+    let raw = signed_fulfil(&c, 101).await;
+    assert!(c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 101, &raw, true)
+        .await
+        .unwrap());
+    assert_eq!(stub.lock().unwrap().sent, vec![raw]);
+    assert_eq!(c.reserve_nonce().await.unwrap(), 100, "the hole first");
+    assert_eq!(
+        c.reserve_nonce().await.unwrap(),
+        102,
+        "never the taken-back nonce"
+    );
+}
+
+/// A recorded fulfil is not sent again for a lock that is no longer ours (it ended while the miner
+/// was down: fulfilled, released, slashed or reopened), nor where the node answers that a different
+/// transaction holds the nonce ("replacement transaction underpriced"); neither lock goes on at it.
+/// One that is still ours, or whose record cannot be read, is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_send_is_not_taken_back_for_an_ended_lock_or_an_occupied_nonce() {
+    let job = alloy::primitives::B256::repeat_byte(0x0f);
+    // Fulfilled (status 2) while the miner was down.
+    let (c, stub) = client_and_stub(100, 100, 101, 100).await;
+    let raw = signed_fulfil(&c, 100).await;
+    stub.lock().unwrap().job = Some((2, c.address));
+    assert!(!c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    assert!(
+        stub.lock().unwrap().sent.is_empty(),
+        "sent for an ended lock"
+    );
+    assert!(!c.has_abandoned_nonce(job));
+    // Locked, but by someone else (reopened and claimed again).
+    let stranger = alloy::primitives::Address::repeat_byte(0x77);
+    stub.lock().unwrap().job = Some((1, stranger));
+    assert!(!c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    // Ours, but another transaction holds the nonce at a higher bid.
+    stub.lock().unwrap().job = Some((1, c.address));
+    stub.lock().unwrap().send_error = Some("replacement transaction underpriced");
+    assert!(!c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    assert!(!c.has_abandoned_nonce(job));
+    assert!(c.live_send(100).is_none());
+    // Ours and held: taken back.
+    stub.lock().unwrap().send_error = None;
+    assert!(c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    assert!(c.has_abandoned_nonce(job));
 }

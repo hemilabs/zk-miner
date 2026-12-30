@@ -151,7 +151,11 @@ fn print_after(client_state: Result<ExitState>) {
                 println!("{line}");
             }
         }
-        Err(e) => println!("(sent, but could not re-read the stake: {e:#})"),
+        // The RPC's error text: no control character reaches the terminal, and no URL's key.
+        Err(e) => println!(
+            "(sent, but could not re-read the stake: {})",
+            zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
+        ),
     }
 }
 

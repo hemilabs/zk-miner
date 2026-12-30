@@ -56,6 +56,7 @@ impl ProvingEngine for Sp1Prover {
             duration,
             cycles: 0,
             succinct: None,
+            host_peaks: None,
         })
     }
 }

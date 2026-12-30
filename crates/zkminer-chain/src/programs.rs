@@ -43,6 +43,17 @@ pub fn clean_error_text(text: &str) -> String {
     redact_urls(&sanitize_log(text))
 }
 
+/// [`clean_error_text`] for a multi-line error (an error chain printed with its causes), not
+/// bounded: control characters but `\n`, bidi controls and line separators stripped, then every URL
+/// cut to its scheme and host.
+pub fn clean_error_lines(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .filter(|&c| c == '\n' || (!c.is_control() && !is_log_unsafe_format(c)))
+        .collect();
+    redact_urls(&kept)
+}
+
 /// `text` with every URL cut to its scheme and host. An RPC client's error embeds the request URL,
 /// and an operator's RPC URL carries its API key in the path, the query or the userinfo: a report is
 /// stored and served by its reader, so no reason may carry one.
@@ -79,7 +90,17 @@ pub fn redact_urls(text: &str) -> String {
         let host_start = span.rfind('@').map_or(0, |p| p + 1);
         let tail = &span[host_start..];
         let authority_end = host_start + tail.find(['/', '?', '#']).unwrap_or(tail.len());
-        let host = &span[host_start..authority_end];
+        // An `@` after a `/`, `?` or `#` makes the host ambiguous: a password with an unencoded
+        // `/`, or a path that only looks like userinfo (`https://a.example/x@b.example/`, whose
+        // host is `a.example`). Showing the part after the `@` would let a requester's URI pass
+        // for another host's, and showing the part before it could show a password: neither is
+        // shown.
+        let ambiguous = host_start > 0 && span[..host_start - 1].contains(['/', '?', '#']);
+        let host = if ambiguous {
+            "…"
+        } else {
+            &span[host_start..authority_end]
+        };
         out.push_str(&rest[..scheme_start]);
         if scheme_start == i {
             // No scheme letters: not a URL, keep the text as it is.
@@ -101,13 +122,28 @@ pub fn redact_urls(text: &str) -> String {
 
 /// Bidi controls / explicit directional format chars and the line/paragraph separators that
 /// `char::is_control()` (Cc-only) does not catch but that can still reorder or forge log lines.
-fn is_log_unsafe_format(c: char) -> bool {
+pub fn is_log_unsafe_format(c: char) -> bool {
     matches!(
         c,
         '\u{2028}' | '\u{2029}'               // line / paragraph separator (Zl, Zp)
         | '\u{200E}' | '\u{200F}' | '\u{061C}' // LRM / RLM / ALM
         | '\u{202A}'..='\u{202E}'             // LRE / RLE / PDF / LRO / RLO
         | '\u{2066}'..='\u{2069}'             // LRI / RLI / FSI / PDI (isolates)
+        // Invisible characters (format or filler): text in them is drawn as nothing, so a name
+        // or a refused URI could hide part of itself. Kept out at the price of an emoji joined by
+        // a zero-width joiner or a variation selector showing as its parts.
+        | '\u{00AD}' | '\u{034F}' | '\u{180E}'   // soft hyphen, grapheme joiner, Mongolian VS
+        | '\u{200B}'..='\u{200D}'             // zero-width space / non-joiner / joiner
+        | '\u{2060}'..='\u{2064}'             // word joiner, invisible operators
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' // variation selectors, zero-width no-break space
+        | '\u{E0000}'..='\u{E007F}'           // tag characters
+        | '\u{E0100}'..='\u{E01EF}'           // variation selectors supplement
+        | '\u{180B}'..='\u{180D}' | '\u{180F}' // Mongolian free variation selectors
+        | '\u{2065}' | '\u{206A}'..='\u{206F}' // unassigned, deprecated format controls
+        | '\u{FFF9}'..='\u{FFFB}'             // interlinear annotation
+        | '\u{1BCA0}'..='\u{1BCA3}'           // shorthand format controls
+        | '\u{1D173}'..='\u{1D17A}'           // musical format controls
+        | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' // Hangul fillers: blank width
     )
 }
 
@@ -671,6 +707,29 @@ impl ElfCache {
         }
     }
 
+    /// Where the cache keeps its files.
+    pub fn cache_dir(&self) -> &std::path::Path {
+        &self.cache_dir
+    }
+
+    /// How much more disk the cache may take before it is pruned: its budget less what its ELFs
+    /// take now (an unbounded cache is counted at the default budget). For the disk the miner
+    /// promises its own writers, beside a proof's segments and the page file's growth.
+    pub fn headroom_bytes(&self) -> u64 {
+        let budget = match Self::cache_budget_bytes() {
+            0 => 4 * 1024 * 1024 * 1024,
+            b => b,
+        };
+        let held = std::fs::read_dir(&self.cache_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("elf"))
+            .filter_map(|e| e.metadata().ok())
+            .fold(0u64, |sum, m| sum.saturating_add(m.len()));
+        budget.saturating_sub(held)
+    }
+
     /// Maximum total bytes kept in the on-disk ELF cache. Override with
     /// `ZKMINER_ELF_CACHE_MAX_BYTES` (0 = unbounded, the old behaviour).
     fn cache_budget_bytes() -> u64 {
@@ -800,6 +859,445 @@ impl std::fmt::Display for ArtifactEndpointUnavailable {
     }
 }
 impl std::error::Error for ArtifactEndpointUnavailable {}
+
+/// A download before a claim was not made, or was stopped: the program's or the miner's download
+/// allowance for the day is spent, or every source of the program failed lately and is not read
+/// again yet ([`FetchLedger`]). It says nothing new about the program, so callers wait `retry_in`
+/// instead of counting a failure against the program or its job.
+#[derive(Debug, Clone)]
+pub struct ElfFetchHeld {
+    /// How long until a download of the program can do more than this one did.
+    pub retry_in: Duration,
+    why: &'static str,
+}
+
+impl ElfFetchHeld {
+    /// The error for a download held for `retry_in`, for the reason `why`.
+    pub fn new(retry_in: Duration, why: &'static str) -> Self {
+        Self { retry_in, why }
+    }
+}
+
+impl std::fmt::Display for ElfFetchHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (its sources are read again in {} min)",
+            self.why,
+            self.retry_in.as_secs().div_ceil(60)
+        )
+    }
+}
+impl std::error::Error for ElfFetchHeld {}
+
+/// The window the download allowances count over.
+const FETCH_WINDOW: Duration = Duration::from_secs(24 * 3600);
+/// Bytes one program's sources may serve in [`FETCH_WINDOW`] to downloads made before a claim: four
+/// ELFs of the largest size there is. A real program is downloaded once and then read from the
+/// on-disk cache, and real guest ELFs are a few megabytes, so honest use is a hundredth of this.
+pub const PROGRAM_DAILY_BYTES: u64 = 4 * MAX_ELF_BYTES;
+/// The same for every program together.
+pub const TOTAL_DAILY_BYTES: u64 = 64 * MAX_ELF_BYTES;
+/// What each program may still download in [`FETCH_WINDOW`] once [`TOTAL_DAILY_BYTES`] is spent, so
+/// that programs made to spend it do not keep an honest one from being read: more than twice the
+/// size of the guests seen so far.
+pub const PROGRAM_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
+/// Programs and, per program, sources remembered.
+const LEDGER_PROGRAMS: usize = 8192;
+const LEDGER_SOURCES: usize = 32;
+
+/// How long a source is not read again after its `failures`-th failure in a row. One that served
+/// a whole body that was another ELF, or one over the size cap, serves the same again until its
+/// owner changes it: 10 minutes, doubling, up to a day. Any other failure (the transport, a
+/// status, a body cut short, a read that outlasted its caller's time) may be the network's: one
+/// minute, doubling, up to six hours. Doubling keeps the wait after an outage ends no longer than
+/// the outage was, and each read of a source that stalls costs a measure slot a minute.
+fn source_backoff(wrong_body: bool, failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(9);
+    if wrong_body {
+        Duration::from_secs(600 << shift).min(FETCH_WINDOW)
+    } else {
+        Duration::from_secs(60 << shift).min(Duration::from_secs(6 * 3600))
+    }
+}
+
+/// Bytes read within [`FETCH_WINDOW`].
+#[derive(Debug, Default)]
+struct Spent {
+    /// (when, bytes), oldest first; reads within a minute of each other share an entry.
+    reads: std::collections::VecDeque<(std::time::Instant, u64)>,
+    bytes: u64,
+}
+
+impl Spent {
+    fn prune(&mut self, now: std::time::Instant) {
+        while let Some(&(at, n)) = self.reads.front() {
+            if now.saturating_duration_since(at) < FETCH_WINDOW {
+                break;
+            }
+            self.reads.pop_front();
+            self.bytes = self.bytes.saturating_sub(n);
+        }
+    }
+
+    fn add(&mut self, now: std::time::Instant, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(n);
+        match self.reads.back_mut() {
+            Some((at, sum)) if now.saturating_duration_since(*at) < Duration::from_secs(60) => {
+                *sum = sum.saturating_add(n);
+            }
+            _ => self.reads.push_back((now, n)),
+        }
+    }
+
+    /// How long until the oldest read leaves the window (zero with none).
+    fn frees_in(&self, now: std::time::Instant) -> Duration {
+        self.reads.front().map_or(Duration::ZERO, |(at, _)| {
+            FETCH_WINDOW.saturating_sub(now.saturating_duration_since(*at))
+        })
+    }
+}
+
+/// What is remembered of one source of a program.
+#[derive(Debug)]
+struct SourceMemory {
+    /// Failures in a row.
+    failures: u32,
+    /// Not read again before (after a failure).
+    until: std::time::Instant,
+    /// The keccak256 of the whole body it served last, when that was another ELF than expected.
+    served: Option<B256>,
+    /// The size of the body it last declared or served, never above the size cap (a source over
+    /// the cap waits out its back-off like any other refusal): one larger than what the program
+    /// may still read is not asked for.
+    size: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct ProgramFetches {
+    spent: Spent,
+    sources: std::collections::HashMap<B256, SourceMemory>,
+    touched: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Default)]
+struct LedgerState {
+    programs: std::collections::HashMap<B256, ProgramFetches>,
+    all: Spent,
+}
+
+/// What a source of a program is to a download now.
+#[derive(Debug, PartialEq, Eq)]
+enum SourceState {
+    Read,
+    /// It failed and is not read again for `retry_in`; `served` is the other ELF it served, if it
+    /// served one.
+    Skip {
+        retry_in: Duration,
+        served: Option<B256>,
+    },
+}
+
+/// Bounds on what the downloads made before a claim cost: a requester lists a program's sources and
+/// leaves jobs open, and the miner reads them for as long as it would claim those jobs. Unbounded,
+/// eight sources of 248 MiB that never hash to the expected ELF were read three times every ten
+/// minutes, most of a terabyte a day for each such program, each read in a measure slot.
+///
+/// - **An allowance per program and in all**, over a day: [`PROGRAM_DAILY_BYTES`] and
+///   [`TOTAL_DAILY_BYTES`], counted in bytes read (whole bodies and ones cut short, verified or not:
+///   bytes with no hash to hold them to are only known to be the program after a worker ran them).
+///   A program keeps [`PROGRAM_FLOOR_BYTES`] of its own when the total is spent.
+/// - **A memory per source**: one that failed is not read again for a time that grows with each
+///   failure in a row ([`source_backoff`]); one that served another ELF is remembered with that
+///   ELF's hash, which a later download reports without reading it again, and is read at once
+///   when that hash becomes the expected one.
+///
+/// A held lock's downloads go through [`download_elf`], which none of this touches.
+#[derive(Debug)]
+pub struct FetchLedger {
+    state: std::sync::Mutex<LedgerState>,
+    program_bytes: u64,
+    total_bytes: u64,
+    floor_bytes: u64,
+    /// Tests move the clock.
+    #[cfg(test)]
+    skew: std::sync::Mutex<Duration>,
+}
+
+impl Default for FetchLedger {
+    fn default() -> Self {
+        Self::with_allowances(PROGRAM_DAILY_BYTES, TOTAL_DAILY_BYTES, PROGRAM_FLOOR_BYTES)
+    }
+}
+
+impl FetchLedger {
+    /// A ledger allowing each program `program_bytes` and all of them `total_bytes` a day, and
+    /// each `floor_bytes` once the total is spent.
+    pub fn with_allowances(program_bytes: u64, total_bytes: u64, floor_bytes: u64) -> Self {
+        FetchLedger {
+            state: Default::default(),
+            program_bytes,
+            total_bytes,
+            floor_bytes,
+            #[cfg(test)]
+            skew: Default::default(),
+        }
+    }
+
+    /// The miner's own ledger (one per process).
+    pub fn shared() -> &'static FetchLedger {
+        static LEDGER: std::sync::OnceLock<FetchLedger> = std::sync::OnceLock::new();
+        LEDGER.get_or_init(FetchLedger::default)
+    }
+
+    fn now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        let skew = *self.skew.lock().unwrap();
+        #[cfg(not(test))]
+        let skew = Duration::ZERO;
+        std::time::Instant::now() + skew
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `program`'s record, made if there is none: a full map first drops the programs that read
+    /// nothing in the window and have no source backing off, then the one touched longest ago.
+    fn program(
+        state: &mut LedgerState,
+        program: B256,
+        now: std::time::Instant,
+    ) -> &mut ProgramFetches {
+        if !state.programs.contains_key(&program) && state.programs.len() >= LEDGER_PROGRAMS {
+            state.programs.retain(|_, p| {
+                p.spent.prune(now);
+                p.spent.bytes > 0 || p.sources.values().any(|s| s.until > now)
+            });
+            if state.programs.len() >= LEDGER_PROGRAMS {
+                let oldest = state
+                    .programs
+                    .iter()
+                    .min_by_key(|(_, p)| p.touched)
+                    .map(|(k, _)| *k);
+                if let Some(k) = oldest {
+                    state.programs.remove(&k);
+                }
+            }
+        }
+        let p = state.programs.entry(program).or_default();
+        p.touched = Some(now);
+        p
+    }
+
+    /// How many bytes a download of `program` may read now, or how long until it may read any.
+    fn allowance(&self, program: B256) -> std::result::Result<u64, Duration> {
+        let now = self.now();
+        let mut state = self.state();
+        state.all.prune(now);
+        let total_left = self.total_bytes.saturating_sub(state.all.bytes);
+        let total_frees = state.all.frees_in(now);
+        let p = Self::program(&mut state, program, now);
+        p.spent.prune(now);
+        let own_left = self.program_bytes.saturating_sub(p.spent.bytes);
+        let floor_left = self.floor_bytes.saturating_sub(p.spent.bytes);
+        let left = own_left.min(total_left.max(floor_left));
+        if left > 0 {
+            return Ok(left);
+        }
+        // Its own allowance is spent: until its oldest read leaves the window. Else the total is,
+        // and its floor with it: until the total's oldest read leaves, or its own does (which
+        // gives it its floor back).
+        let own_frees = p.spent.frees_in(now);
+        let retry_in = if own_left == 0 || (p.spent.bytes > 0 && own_frees < total_frees) {
+            own_frees
+        } else {
+            total_frees
+        };
+        Err(retry_in.max(Duration::from_secs(60)))
+    }
+
+    /// How long until `program` may read more than it may now: when its allowance is spent, as
+    /// [`Self::allowance`] says; else when its oldest read (or, with none, the total's) leaves the
+    /// window. For a body larger than what is left.
+    fn more_room_in(&self, program: B256) -> Duration {
+        if let Err(retry_in) = self.allowance(program) {
+            return retry_in;
+        }
+        let now = self.now();
+        let state = self.state();
+        let own = state
+            .programs
+            .get(&program)
+            .map_or(Duration::ZERO, |p| p.spent.frees_in(now));
+        let frees = if own.is_zero() {
+            state.all.frees_in(now)
+        } else {
+            own
+        };
+        frees.max(Duration::from_secs(60))
+    }
+
+    /// `bytes` were read from a source of `program`.
+    fn charge(&self, program: B256, bytes: u64) {
+        let now = self.now();
+        let mut state = self.state();
+        state.all.add(now, bytes);
+        Self::program(&mut state, program, now)
+            .spent
+            .add(now, bytes);
+    }
+
+    /// Whether `source` of `program` is read by a download expecting `expected`.
+    fn source_state(&self, program: B256, source: B256, expected: Option<B256>) -> SourceState {
+        let now = self.now();
+        let state = self.state();
+        match state
+            .programs
+            .get(&program)
+            .and_then(|p| p.sources.get(&source))
+        {
+            // What it served is what is wanted now (the registry names it again).
+            Some(m) if m.served.is_some() && m.served == expected => SourceState::Read,
+            Some(m) if m.until > now => SourceState::Skip {
+                retry_in: m.until.saturating_duration_since(now),
+                served: m.served,
+            },
+            _ => SourceState::Read,
+        }
+    }
+
+    /// The size of the body `source` of `program` last declared or served, if any.
+    fn source_size(&self, program: B256, source: B256) -> Option<u64> {
+        self.state()
+            .programs
+            .get(&program)
+            .and_then(|p| p.sources.get(&source))
+            .and_then(|m| m.size)
+    }
+
+    /// `source`'s record in `p`, made if there is none.
+    fn source(p: &mut ProgramFetches, source: B256, now: std::time::Instant) -> &mut SourceMemory {
+        if !p.sources.contains_key(&source) && p.sources.len() >= LEDGER_SOURCES {
+            // A registrant that keeps listing new sources: the one due soonest goes (the byte
+            // allowance bounds what the forgotten ones can cost).
+            let soonest = p
+                .sources
+                .iter()
+                .min_by_key(|(_, m)| m.until)
+                .map(|(k, _)| *k);
+            if let Some(k) = soonest {
+                p.sources.remove(&k);
+            }
+        }
+        p.sources.entry(source).or_insert(SourceMemory {
+            failures: 0,
+            until: now,
+            served: None,
+            size: None,
+        })
+    }
+
+    /// `source` of `program` declared, or served, a body of `size` bytes.
+    fn note_size(&self, program: B256, source: B256, size: u64) {
+        let now = self.now();
+        let mut state = self.state();
+        Self::source(Self::program(&mut state, program, now), source, now).size = Some(size);
+    }
+
+    /// A read of `source` of `program` failed; `served` is the hash of the whole body it served
+    /// when that was another ELF than expected, `wrong_body` whether what it served will not
+    /// change by itself (another ELF, another content than declared, one over the size cap).
+    fn source_failed(&self, program: B256, source: B256, wrong_body: bool, served: Option<B256>) {
+        let now = self.now();
+        let mut state = self.state();
+        let m = Self::source(Self::program(&mut state, program, now), source, now);
+        m.failures = m.failures.saturating_add(1);
+        m.until = now + source_backoff(wrong_body, m.failures);
+        m.served = served;
+    }
+
+    /// `source` of `program` served the expected ELF: its failures are forgotten.
+    fn source_ok(&self, program: B256, source: B256) {
+        let now = self.now();
+        if let Some(m) = self
+            .state()
+            .programs
+            .get_mut(&program)
+            .and_then(|p| p.sources.get_mut(&source))
+        {
+            m.failures = 0;
+            m.until = now;
+            m.served = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn advance(&self, by: Duration) {
+        *self.skew.lock().unwrap() += by;
+    }
+}
+
+/// One read of a source by a download, for the ledger: what it came to, and the bytes it cost. A
+/// read that is dropped before it came to anything (its caller's time budget ran out while it
+/// waited on the source) is a failure of the source, as a time-out of its own is.
+struct SourceRead<'a> {
+    bound: Option<(&'a FetchLedger, B256)>,
+    source: B256,
+    settled: bool,
+}
+
+impl SourceRead<'_> {
+    fn failed(&mut self, wrong_body: bool, served: Option<B256>) {
+        self.settled = true;
+        if let Some((ledger, program)) = self.bound {
+            ledger.source_failed(program, self.source, wrong_body, served);
+        }
+    }
+
+    fn ok(&mut self) {
+        self.settled = true;
+        if let Some((ledger, program)) = self.bound {
+            ledger.source_ok(program, self.source);
+        }
+    }
+
+    /// Ended for the allowance, not for anything the source did.
+    fn not_judged(&mut self) {
+        self.settled = true;
+    }
+
+    fn size(&self, bytes: u64) {
+        if let Some((ledger, program)) = self.bound {
+            ledger.note_size(program, self.source, bytes);
+        }
+    }
+
+    fn charge(&self, bytes: u64) {
+        if let Some((ledger, program)) = self.bound {
+            ledger.charge(program, bytes);
+        }
+    }
+}
+
+impl Drop for SourceRead<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.failed(false, None);
+        }
+    }
+}
+
+/// A source's key in the ledger: its storage type and URI.
+fn source_key(uri: &ResolvedURI) -> B256 {
+    let mut bytes = Vec::with_capacity(uri.uri.len() + 1);
+    bytes.push(uri.storage_type as u8);
+    bytes.extend_from_slice(uri.uri.as_bytes());
+    alloy::primitives::keccak256(&bytes)
+}
 
 /// Holds `actual`, the keccak256 of bytes a storage URI served, to `expected_hash` (the registry
 /// `elf_hash`, or the risc0 measurement's) and the URI's `content_hash` (when not zero). `Err` says
@@ -959,6 +1457,30 @@ pub async fn download_elf(
     uris: &[ResolvedURI],
     expected_hash: Option<B256>,
 ) -> Result<Vec<u8>> {
+    download_elf_inner(fetcher, uris, expected_hash, None).await
+}
+
+/// [`download_elf`] for `program`, before a claim: within `ledger`'s allowances, and passing over
+/// the sources it remembers as failed ([`FetchLedger`]). A source whose declared content hash is
+/// not `expected_hash` is passed over without a request (it cannot serve the expected ELF). When
+/// the allowance stopped it, or nothing was read because every source is waiting out a failure,
+/// the error is [`ElfFetchHeld`].
+pub async fn download_elf_bounded(
+    fetcher: &ElfFetcher,
+    ledger: &FetchLedger,
+    program: B256,
+    uris: &[ResolvedURI],
+    expected_hash: Option<B256>,
+) -> Result<Vec<u8>> {
+    download_elf_inner(fetcher, uris, expected_hash, Some((ledger, program))).await
+}
+
+async fn download_elf_inner(
+    fetcher: &ElfFetcher,
+    uris: &[ResolvedURI],
+    expected_hash: Option<B256>,
+    bound: Option<(&FetchLedger, B256)>,
+) -> Result<Vec<u8>> {
     if uris.is_empty() {
         return Err(NoStorageUris.into());
     }
@@ -983,6 +1505,12 @@ pub async fn download_elf(
     let tried = &uris[..uris.len().min(MAX_ELF_URIS)];
     // Why the artifact endpoint failed, when the hemi-code read failed for that.
     let mut endpoint_failed: Option<String> = None;
+    // Under a ledger: how long until a source it passed over is read again (the soonest), whether
+    // any source was asked at all, and how long until the allowance that stopped this download
+    // frees.
+    let mut passed_over: Option<Duration> = None;
+    let mut asked = false;
+    let mut allowance_spent: Option<Duration> = None;
     for uri_info in tried.iter().filter(|u| is_hemi_code(u)) {
         let (miss, read) = match read_hemi_code(fetcher, uri_info, expected_hash).await {
             HemiCodeOutcome::Elf(elf) => return Ok(elf),
@@ -1018,6 +1546,60 @@ pub async fn download_elf(
         // The URL string is submitter-controlled (built from a registered URI); sanitize it in
         // every log line so embedded ANSI/OSC/CRLF cannot forge or corrupt operator console output.
         let url_log = sanitize_log(&url);
+        let source = source_key(uri_info);
+        // The most this body may be: the size cap, and under a ledger what the program has left.
+        let mut body_cap = MAX_ELF_BYTES;
+        if let Some((ledger, program)) = bound {
+            // Its registrant declares it to hold other bytes than the expected ELF: whatever it
+            // serves fails one of the two hashes, so nothing is read.
+            if let Some(expected) = expected_hash {
+                if uri_info.content_hash != B256::ZERO && uri_info.content_hash != expected {
+                    tracing::debug!(
+                        "Not reading {url_log}: its declared content hash {} is not the expected {expected}",
+                        uri_info.content_hash
+                    );
+                    last_failure =
+                        Some("its declared content hash is not the expected ELF's".into());
+                    served_mismatch.push(uri_info.content_hash);
+                    continue;
+                }
+            }
+            if let SourceState::Skip { retry_in, served } =
+                ledger.source_state(program, source, expected_hash)
+            {
+                tracing::debug!(
+                    "Not reading {url_log}: it failed before and is read again in {}s",
+                    retry_in.as_secs()
+                );
+                passed_over = Some(passed_over.map_or(retry_in, |p| p.min(retry_in)));
+                served_mismatch.extend(served);
+                last_failure = Some("it failed before and is not read again yet".into());
+                continue;
+            }
+            match ledger.allowance(program) {
+                Ok(left) => body_cap = body_cap.min(left),
+                Err(retry_in) => {
+                    allowance_spent = Some(retry_in);
+                    break;
+                }
+            }
+            // Known to be larger than what the program may still read today: not asked for.
+            if ledger
+                .source_size(program, source)
+                .is_some_and(|size| size > body_cap)
+            {
+                last_failure = Some("over the program's download allowance".into());
+                allowance_spent = Some(ledger.more_room_in(program));
+                continue;
+            }
+        }
+        // What this read of the source comes to, for the ledger (nothing without one).
+        let mut read = SourceRead {
+            bound,
+            source,
+            settled: false,
+        };
+        asked = true;
         tracing::info!("Downloading ELF from {}...", url_log);
         // Every hop is checked by the network guard, and connects only to an address it admitted.
         let fetched = fetcher
@@ -1029,6 +1611,7 @@ pub async fn download_elf(
                 if !response.status().is_success() {
                     tracing::warn!("HTTP {} from {}", response.status(), url_log);
                     last_failure = Some(format!("HTTP {}", response.status()));
+                    read.failed(false, None);
                     continue;
                 }
                 // Reject an over-cap body up front when the server declares its size.
@@ -1041,6 +1624,26 @@ pub async fn download_elf(
                             MAX_ELF_BYTES
                         );
                         last_failure = Some("over the ELF size cap".into());
+                        read.failed(true, None);
+                        continue;
+                    }
+                    // Remembered only under the cap: a size above it is more than any allowance
+                    // ever leaves, so the source would never be asked again; it waits out the
+                    // back-off above instead, and is then read again.
+                    read.size(len);
+                    // More than the program may still read today: not started. The next source
+                    // may be smaller.
+                    if len > body_cap {
+                        tracing::warn!(
+                            "ELF at {} declares {} bytes, more than its program may still \
+                             download today ({}) — not read",
+                            url_log,
+                            len,
+                            body_cap
+                        );
+                        last_failure = Some("over the program's download allowance".into());
+                        allowance_spent = bound.map(|(l, p)| l.more_room_in(p));
+                        read.not_judged();
                         continue;
                     }
                 }
@@ -1054,7 +1657,11 @@ pub async fn download_elf(
                 loop {
                     match response.chunk().await {
                         Ok(Some(chunk)) => {
-                            if elf.len() as u64 + chunk.len() as u64 > MAX_ELF_BYTES {
+                            // Every byte read counts, whatever becomes of the body (the chunk
+                            // that passes the cap included), and as it is read: a caller whose
+                            // time runs out drops this read where it waits.
+                            read.charge(chunk.len() as u64);
+                            if elf.len() as u64 + chunk.len() as u64 > body_cap {
                                 over_cap = true;
                                 break;
                             }
@@ -1067,6 +1674,21 @@ pub async fn download_elf(
                         }
                     }
                 }
+                if !over_cap && read_err.is_none() {
+                    read.size(elf.len() as u64);
+                }
+                if over_cap && body_cap < MAX_ELF_BYTES {
+                    tracing::warn!(
+                        "ELF from {} is more than its program may still download today — \
+                         stopped after {} bytes",
+                        url_log,
+                        elf.len()
+                    );
+                    last_failure = Some("over the program's download allowance".into());
+                    allowance_spent = bound.map(|(l, p)| l.more_room_in(p));
+                    read.not_judged();
+                    continue;
+                }
                 if over_cap {
                     tracing::warn!(
                         "ELF from {} exceeds {} cap mid-stream — skipping",
@@ -1074,6 +1696,7 @@ pub async fn download_elf(
                         MAX_ELF_BYTES
                     );
                     last_failure = Some("over the ELF size cap".into());
+                    read.failed(true, None);
                     continue;
                 }
                 if let Some(e) = read_err {
@@ -1083,6 +1706,7 @@ pub async fn download_elf(
                         sanitize_log(&e)
                     );
                     last_failure = Some(format!("reading the body: {}", sanitize_log(&e)));
+                    read.failed(false, None);
                     continue;
                 }
 
@@ -1114,10 +1738,12 @@ pub async fn download_elf(
                         if other_elf {
                             served_mismatch.push(actual);
                         }
+                        read.failed(true, other_elf.then_some(actual));
                         continue;
                     }
                 }
 
+                read.ok();
                 tracing::info!("Downloaded ELF: {} bytes", elf.len());
                 return Ok(elf);
             }
@@ -1125,9 +1751,28 @@ pub async fn download_elf(
                 let why = sanitize_log(&e.to_string());
                 tracing::warn!("Failed to download from {}: {}", url_log, why);
                 last_failure = Some(why);
+                read.failed(false, None);
                 continue;
             }
         }
+    }
+
+    // The allowance stopped it, or no source was asked because each is waiting out a failure:
+    // nothing new is known of the program. (Not when the artifact endpoint failed: that is said
+    // below, and is the endpoint's.)
+    if let Some(retry_in) = allowance_spent {
+        return Err(ElfFetchHeld {
+            retry_in,
+            why: "the download allowance of the program, or of all programs, is spent for now",
+        }
+        .into());
+    }
+    if let (false, Some(retry_in), None) = (asked, passed_over, &endpoint_failed) {
+        return Err(ElfFetchHeld {
+            retry_in,
+            why: "every source of the program failed lately and is not read again yet",
+        }
+        .into());
     }
 
     let message = match last_failure {
@@ -1152,6 +1797,26 @@ pub async fn download_elf(
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    /// The cache's headroom is its budget less what its ELFs take (other files not counted).
+    #[test]
+    fn the_cache_headroom_is_its_budget_less_its_elfs() {
+        let dir =
+            std::env::temp_dir().join(format!("zkminer-elf-room-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = ElfCache {
+            cache_dir: dir.clone(),
+        };
+        let budget = ElfCache::cache_budget_bytes();
+        let budget = if budget == 0 { 4 << 30 } else { budget };
+        assert_eq!(cache.headroom_bytes(), budget);
+        std::fs::write(dir.join("a.elf"), vec![0u8; 3000]).unwrap();
+        std::fs::write(dir.join("a.elf.tmp"), vec![0u8; 5000]).unwrap();
+        assert_eq!(cache.headroom_bytes(), budget - 3000);
+        assert_eq!(cache.cache_dir(), dir.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pinned_elfs_are_not_evicted_by_prune() {
@@ -1356,6 +2021,22 @@ mod security_tests {
             "at http://[::1]:8545/… down"
         );
         assert_eq!(redact_urls("no url here :// odd"), "no url here :// odd");
+        // A path that only looks like userinfo shows no host rather than the wrong one.
+        assert_eq!(
+            redact_urls("at https://attacker.example/x@trusted.example/y down"),
+            "at https://…/… down"
+        );
+    }
+
+    #[test]
+    fn clean_error_lines_keeps_lines_and_strips_escapes() {
+        let e = "top\nCaused by:\n    rpc \u{1b}]52;c;QUJD\u{7}\u{1b}[2J\r\u{2066}x\u{2029} at https\u{1b}://h/KEY";
+        let out = clean_error_lines(e);
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+        assert!(!out.chars().any(is_log_unsafe_format), "{out:?}");
+        assert!(!out.contains("KEY"), "{out}");
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(out.contains("https://h/…"), "{out}");
     }
 
     #[test]
@@ -1364,7 +2045,29 @@ mod security_tests {
         assert_eq!(super::sanitize_log("a\r\nb\x1b[31mc\td"), "ab[31mc\td");
         // Bidi overrides/isolates (Cf) and line/paragraph separators (Zl/Zp) stripped.
         for bad in [
-            '\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{2028}', '\u{2029}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{200F}',
+            '\u{061C}',
+            '\u{2028}',
+            '\u{2029}',
+            // Invisible: zero-width, joiners, the BOM, the soft hyphen, variation selectors and
+            // tag characters draw as nothing.
+            '\u{200B}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{FEFF}',
+            '\u{00AD}',
+            '\u{FE0F}',
+            '\u{E0041}',
+            '\u{E007F}',
+            '\u{E0100}',
+            '\u{180B}',
+            '\u{206A}',
+            '\u{FFF9}',
+            '\u{1BCA0}',
+            '\u{1D173}',
+            '\u{3164}',
         ] {
             let input = format!("safe{bad}text");
             let out = super::sanitize_log(&input);
@@ -1773,6 +2476,408 @@ mod fetch_tests {
             format!("{e:#}").contains("refused by the network guard"),
             "{e:#}"
         );
+    }
+
+    /// A body of `n` bytes, declared or not (a server that names no length).
+    fn body_server(n: usize, declare: bool) -> Server {
+        serve(move |_| {
+            let head = if declare {
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n")
+            } else {
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
+            };
+            let mut r = head.into_bytes();
+            r.extend(std::iter::repeat_n(b'x', n));
+            r
+        })
+    }
+
+    fn local(s: &Server) -> ResolvedURI {
+        http(format!("http://127.0.0.1:{}/guest.elf", s.port))
+    }
+
+    fn held(e: &anyhow::Error) -> Duration {
+        e.downcast_ref::<ElfFetchHeld>()
+            .unwrap_or_else(|| panic!("not held: {e:#}"))
+            .retry_in
+    }
+
+    /// A source that served another ELF is not read again until its back-off ends, and what it
+    /// served is still reported; a download with nothing left to read is held, not failed. The
+    /// back-off doubles, and ends at once when the registry names the bytes the source serves.
+    #[tokio::test]
+    async fn a_source_that_served_another_elf_is_not_read_again_until_its_back_off_ends() {
+        let (wrong, good) = (elf_server(), body_server(40, true));
+        let fetcher = real(NetMode::DevPrivate);
+        let ledger = FetchLedger::default();
+        let program = B256::repeat_byte(7);
+        let served = alloy::primitives::keccak256(ELF);
+        let expected = alloy::primitives::keccak256([b'x'; 40]);
+        let get = |uris: Vec<ResolvedURI>, expected: B256| {
+            let (fetcher, ledger) = (&fetcher, &ledger);
+            async move { download_elf_bounded(fetcher, ledger, program, &uris, Some(expected)).await }
+        };
+
+        // Read once: another ELF.
+        let e = get(vec![local(&wrong)], expected).await.unwrap_err();
+        let m = e.downcast_ref::<ElfHashMismatch>().expect("another ELF");
+        assert_eq!(m.served, vec![served]);
+        assert_eq!(hits(&wrong), 1);
+        // Asked again at once (the next strike, another job of the program): nothing is read.
+        let e = get(vec![local(&wrong)], expected).await.unwrap_err();
+        assert_eq!(held(&e), Duration::from_secs(600).min(held(&e)));
+        assert!(held(&e) > Duration::from_secs(590), "{e:#}");
+        assert_eq!(hits(&wrong), 1);
+        // Another source of the program is read, and the first is not: the bytes come from the
+        // second, and the first's are still reported if that fails too.
+        assert_eq!(
+            get(vec![local(&wrong), local(&good)], expected)
+                .await
+                .unwrap(),
+            vec![b'x'; 40]
+        );
+        assert_eq!((hits(&wrong), hits(&good)), (1, 1));
+        let e = get(vec![local(&wrong), local(&good)], B256::repeat_byte(9))
+            .await
+            .unwrap_err();
+        let m = e.downcast_ref::<ElfHashMismatch>().expect("another ELF");
+        assert_eq!(m.served, vec![served, expected]);
+        assert_eq!((hits(&wrong), hits(&good)), (1, 2));
+        // Its back-off over, it is read again, fails again, and waits twice as long.
+        ledger.advance(Duration::from_secs(601));
+        let e = get(vec![local(&wrong)], expected).await.unwrap_err();
+        assert!(e.downcast_ref::<ElfHashMismatch>().is_some(), "{e:#}");
+        assert_eq!(hits(&wrong), 2);
+        let e = get(vec![local(&wrong)], expected).await.unwrap_err();
+        assert!(held(&e) > Duration::from_secs(1190), "{e:#}");
+        assert_eq!(hits(&wrong), 2);
+        // The registry names what it serves (a change back): read at once, and forgotten.
+        assert_eq!(get(vec![local(&wrong)], served).await.unwrap(), ELF);
+        assert_eq!(hits(&wrong), 3);
+        assert_eq!(get(vec![local(&wrong)], served).await.unwrap(), ELF);
+        assert_eq!(hits(&wrong), 4);
+        // A download that is not bounded reads every source every time, as before.
+        for n in 5..7 {
+            let e = download_elf(&fetcher, &[local(&wrong)], Some(expected))
+                .await
+                .unwrap_err();
+            assert!(e.downcast_ref::<ElfHashMismatch>().is_some(), "{e:#}");
+            assert_eq!(hits(&wrong), n);
+        }
+    }
+
+    /// A source whose registrant declares other content than the expected ELF is never asked.
+    #[tokio::test]
+    async fn a_source_declared_to_hold_other_bytes_is_not_requested() {
+        let server = elf_server();
+        let fetcher = real(NetMode::DevPrivate);
+        let ledger = FetchLedger::default();
+        let declared = B256::repeat_byte(3);
+        let uri = ResolvedURI {
+            content_hash: declared,
+            ..local(&server)
+        };
+        let e = download_elf_bounded(
+            &fetcher,
+            &ledger,
+            B256::repeat_byte(7),
+            std::slice::from_ref(&uri),
+            Some(alloy::primitives::keccak256(ELF)),
+        )
+        .await
+        .unwrap_err();
+        let m = e
+            .downcast_ref::<ElfHashMismatch>()
+            .expect("reported as other bytes");
+        assert_eq!(m.served, vec![declared]);
+        assert_eq!(hits(&server), 0);
+        // With no expected hash the declared one is all there is to hold the bytes to: asked.
+        let e = download_elf_bounded(&fetcher, &ledger, B256::repeat_byte(7), &[uri], None)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("content hash mismatch"), "{e:#}");
+        assert_eq!(hits(&server), 1);
+    }
+
+    /// A program's sources serve at most its allowance in a day, whole bodies or not, and the
+    /// download is then held until its reads leave the window; other programs are not held.
+    #[tokio::test]
+    async fn a_program_downloads_at_most_its_allowance_in_a_day() {
+        let fetcher = real(NetMode::DevPrivate);
+        // 100 bytes a program, plenty in all.
+        let ledger = FetchLedger::with_allowances(100, 10_000, 0);
+        let (a, b) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        let wrong = B256::repeat_byte(9);
+        let sources: Vec<Server> = (0..4).map(|_| body_server(40, true)).collect();
+        let uris: Vec<ResolvedURI> = sources.iter().map(local).collect();
+        // Two bodies of 40 are read (80); the third declares more than the 20 left and is not
+        // read, nor is the fourth.
+        let e = download_elf_bounded(&fetcher, &ledger, a, &uris, Some(wrong))
+            .await
+            .unwrap_err();
+        let wait = held(&e);
+        assert!(wait > Duration::from_secs(23 * 3600), "{e:#}");
+        let read: Vec<usize> = sources.iter().map(hits).collect();
+        // The declared length is read from the response's head: the request was made, no body.
+        assert_eq!(read, vec![1, 1, 1, 1]);
+        assert_eq!(ledger.state().programs[&a].spent.bytes, 80);
+        // Their sizes are known now: asked again, the two too large for what is left get no
+        // request at all (the two that served another ELF are waiting out their failure).
+        let e = download_elf_bounded(&fetcher, &ledger, a, &uris, Some(wrong))
+            .await
+            .unwrap_err();
+        assert!(held(&e) > Duration::from_secs(23 * 3600), "{e:#}");
+        assert_eq!(
+            sources.iter().map(hits).collect::<Vec<_>>(),
+            vec![1, 1, 1, 1]
+        );
+        // A server that declares no length is cut off at what is left, and that is counted.
+        let undeclared = body_server(4_000, false);
+        let e = download_elf_bounded(&fetcher, &ledger, a, &[local(&undeclared)], Some(wrong))
+            .await
+            .unwrap_err();
+        assert!(held(&e) > Duration::from_secs(23 * 3600), "{e:#}");
+        assert!(ledger.state().programs[&a].spent.bytes >= 100);
+        // Spent: nothing more is asked of any source of the program.
+        let before = hits(&undeclared);
+        let e = download_elf_bounded(&fetcher, &ledger, a, &[local(&undeclared)], Some(wrong))
+            .await
+            .unwrap_err();
+        assert!(held(&e) > Duration::from_secs(23 * 3600), "{e:#}");
+        assert_eq!(hits(&undeclared), before);
+        // Another program has its own allowance.
+        let fresh = body_server(40, true);
+        assert_eq!(
+            download_elf_bounded(&fetcher, &ledger, b, &[local(&fresh)], None)
+                .await
+                .unwrap()
+                .len(),
+            40
+        );
+        // A day on, the program's reads have left the window.
+        ledger.advance(FETCH_WINDOW + Duration::from_secs(1));
+        assert_eq!(
+            download_elf_bounded(&fetcher, &ledger, a, &[local(&fresh)], None)
+                .await
+                .unwrap()
+                .len(),
+            40
+        );
+    }
+
+    /// With the allowance of all programs spent, a program still reads its floor, and no more.
+    #[tokio::test]
+    async fn a_spent_total_leaves_each_program_its_floor() {
+        let fetcher = real(NetMode::DevPrivate);
+        // 100 a program, 60 in all, a floor of 50.
+        let ledger = FetchLedger::with_allowances(100, 60, 50);
+        let server = body_server(40, true);
+        let get = |program: u8| {
+            let (fetcher, ledger, uri) = (&fetcher, &ledger, local(&server));
+            async move {
+                download_elf_bounded(fetcher, ledger, B256::repeat_byte(program), &[uri], None)
+                    .await
+            }
+        };
+        // 40, then 40 more: the total (60) is passed by the second, which its 20 left and the
+        // program's floor both allow.
+        get(1).await.unwrap();
+        get(2).await.unwrap();
+        // The total is spent. A third program reads its floor (40 of 50) and then no more, and
+        // the first two have theirs behind them.
+        get(3).await.unwrap();
+        for program in [1, 2, 3] {
+            let e = get(program).await.unwrap_err();
+            assert!(held(&e) > Duration::from_secs(23 * 3600), "{e:#}");
+        }
+        assert_eq!(
+            hits(&server),
+            3,
+            "a body known to be over what is left is not asked for"
+        );
+        // Without a floor the third program would have been held at once.
+        let ledger = FetchLedger::with_allowances(100, 80, 0);
+        for program in [1, 2] {
+            download_elf_bounded(
+                &fetcher,
+                &ledger,
+                B256::repeat_byte(program),
+                &[local(&server)],
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let e = download_elf_bounded(
+            &fetcher,
+            &ledger,
+            B256::repeat_byte(3),
+            &[local(&server)],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(held(&e) > Duration::from_secs(23 * 3600), "{e:#}");
+    }
+
+    /// A source that once declares a body over the size cap waits out its back-off (10 minutes)
+    /// and is then asked again, as any refused source is: the size it declared is not remembered,
+    /// so it does not read as over the program's download allowance for the rest of the process.
+    #[tokio::test]
+    async fn a_source_that_declared_too_large_a_body_is_asked_again_after_its_back_off() {
+        let fetcher = real(NetMode::DevPrivate);
+        let ledger = FetchLedger::default();
+        let program = B256::repeat_byte(5);
+        let answered = Arc::new(AtomicUsize::new(0));
+        let seen = answered.clone();
+        // The first answer declares one byte over the cap (and sends no body); the next ones
+        // serve 40 bytes.
+        let server = serve(move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_ELF_BYTES + 1
+                )
+                .into_bytes()
+            } else {
+                let mut r =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n".to_vec();
+                r.extend_from_slice(&[b'x'; 40]);
+                r
+            }
+        });
+        let uris = [local(&server)];
+        let get = || download_elf_bounded(&fetcher, &ledger, program, &uris, None);
+        let e = get().await.unwrap_err();
+        assert!(format!("{e:#}").contains("over the ELF size cap"), "{e:#}");
+        assert_eq!(hits(&server), 1);
+        // Within its back-off it is not asked.
+        let e = get().await.unwrap_err();
+        assert!(held(&e) <= Duration::from_secs(600), "{e:#}");
+        assert_eq!(hits(&server), 1);
+        // Once it is over, the source is asked again, and what it serves now is read.
+        ledger.advance(Duration::from_secs(601));
+        assert_eq!(get().await.unwrap(), vec![b'x'; 40]);
+        assert_eq!(hits(&server), 2);
+    }
+
+    /// A read its caller gave up on (the measure path's time budget) is a failure of the source
+    /// like a time-out of its own, and the bytes it read are counted.
+    #[tokio::test]
+    async fn a_read_dropped_by_its_caller_is_remembered() {
+        use std::io::{Read, Write};
+        // Sends a head and 10 bytes of a body it says is 1,000 long, then stalls.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n0123456789",
+                );
+                let _ = stream.flush();
+                held.push(stream);
+            }
+        });
+        let fetcher = real(NetMode::DevPrivate);
+        let ledger = FetchLedger::default();
+        let program = B256::repeat_byte(7);
+        let uri = http(format!("http://127.0.0.1:{port}/guest.elf"));
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(3),
+            download_elf_bounded(&fetcher, &ledger, program, std::slice::from_ref(&uri), None),
+        )
+        .await;
+        assert!(stalled.is_err(), "the caller's budget ends it");
+        assert_eq!(ledger.state().programs[&program].spent.bytes, 10);
+        assert!(matches!(
+            ledger.source_state(program, source_key(&uri), None),
+            SourceState::Skip { served: None, .. }
+        ));
+        let e = download_elf_bounded(&fetcher, &ledger, program, &[uri], None)
+            .await
+            .unwrap_err();
+        assert!(held(&e) <= Duration::from_secs(60), "{e:#}");
+    }
+
+    /// The back-offs: a minute doubling to six hours for a failure that may be the network's, ten
+    /// minutes doubling to a day for a body that will not change by itself. A success forgets.
+    #[test]
+    fn a_source_backs_off_longer_with_each_failure_in_a_row() {
+        let mins = |wrong, n| source_backoff(wrong, n).as_secs() / 60;
+        assert_eq!(
+            (1..=11).map(|n| mins(false, n)).collect::<Vec<_>>(),
+            vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 360, 360]
+        );
+        assert_eq!(
+            (1..=10).map(|n| mins(true, n)).collect::<Vec<_>>(),
+            vec![10, 20, 40, 80, 160, 320, 640, 1280, 1440, 1440]
+        );
+        assert_eq!(
+            source_backoff(false, u32::MAX),
+            Duration::from_secs(6 * 3600)
+        );
+
+        let ledger = FetchLedger::default();
+        let (program, source) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        assert_eq!(
+            ledger.source_state(program, source, None),
+            SourceState::Read
+        );
+        ledger.source_failed(program, source, false, None);
+        assert!(matches!(
+            ledger.source_state(program, source, None),
+            SourceState::Skip { served: None, .. }
+        ));
+        ledger.advance(Duration::from_secs(61));
+        assert_eq!(
+            ledger.source_state(program, source, None),
+            SourceState::Read
+        );
+        ledger.source_failed(program, source, false, None);
+        ledger.advance(Duration::from_secs(61));
+        assert!(
+            matches!(
+                ledger.source_state(program, source, None),
+                SourceState::Skip { .. }
+            ),
+            "the second failure in a row waits two minutes"
+        );
+        ledger.source_ok(program, source);
+        assert_eq!(
+            ledger.source_state(program, source, None),
+            SourceState::Read
+        );
+        // Other programs' sources are their own, the same URI included.
+        ledger.source_failed(program, source, true, Some(B256::repeat_byte(5)));
+        assert_eq!(
+            ledger.source_state(B256::repeat_byte(9), source, None),
+            SourceState::Read
+        );
+    }
+
+    /// The ledger stays bounded however many programs and sources a requester lists.
+    #[test]
+    fn the_ledger_is_bounded() {
+        let ledger = FetchLedger::default();
+        let id = |n: usize| B256::from(alloy::primitives::U256::from(n));
+        for n in 0..LEDGER_PROGRAMS + 50 {
+            ledger.source_failed(id(n), id(1), true, None);
+        }
+        assert!(ledger.state().programs.len() <= LEDGER_PROGRAMS);
+        for n in 0..LEDGER_SOURCES + 50 {
+            ledger.source_failed(id(0), id(n), true, None);
+        }
+        assert!(ledger.state().programs[&id(0)].sources.len() <= LEDGER_SOURCES);
+        // A day's reads of one program are a bounded list too.
+        for _ in 0..10_000 {
+            ledger.charge(id(0), 1);
+        }
+        assert!(ledger.state().programs[&id(0)].spent.reads.len() <= 2);
+        assert_eq!(ledger.state().programs[&id(0)].spent.bytes, 10_000);
     }
 
     #[test]

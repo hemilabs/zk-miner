@@ -10,6 +10,17 @@ use crate::fsutil::{is_enoent, read_capped, Kind, ReadError};
 use crate::layout::{parse_verdict_name, verdict_name};
 use crate::store::{Inner, State, Store, Usage, MAX_SMALL_RECORD_BYTES};
 
+/// A verdict file this release cannot read as a record, but that a later release could have
+/// written (one of a shape this release does not know): a JSON object whose `expires_at` is a
+/// number still ahead of `now_unix`. [`Store::expire_verdicts`] keeps it until then, so going back
+/// to this release does not delete a later release's post-lock verdicts; it is not acted on here.
+fn later_record_holds(bytes: &[u8], now_unix: u64) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("expires_at")?.as_u64())
+        .is_some_and(|t| t > now_unix)
+}
+
 impl Inner {
     /// Removes a job's verdict if present.
     pub(crate) fn drop_verdict(&self, st: &mut State, job_id: &B256) -> Result<bool, StoreError> {
@@ -26,9 +37,20 @@ impl Store {
     /// whose lock failed from being locked again, and the per-caller and per-device tallies): like
     /// pins, they protect stake, so only a full filesystem refuses them. They are few (one per
     /// released lock, caller and device class) and small.
+    ///
+    /// For the same reason a poisoned store still writes them (and [`Store::verdict`] reads
+    /// them): otherwise the restart that clears the poison would reopen a store without the
+    /// verdict, and the job could be locked again. The write is best effort there: a new file,
+    /// fsynced and renamed as always, durable when its own fsyncs succeed. Every other verdict is
+    /// refused on a poisoned store.
     pub fn put_verdict(&self, v: &VerdictRecord) -> Result<(), StoreError> {
         let inner = &self.inner;
-        inner.check_usable()?;
+        let post_lock = v.reason == SkipReason::PostLockFailure;
+        if post_lock {
+            inner.check_root()?;
+        } else {
+            inner.check_usable()?;
+        }
         let json = serde_json::to_vec(v).expect("verdict serializes");
         debug_assert!(json.len() as u64 <= MAX_SMALL_RECORD_BYTES);
         let verdicts = inner.verdicts()?;
@@ -42,17 +64,19 @@ impl Store {
             Ok(None) => Usage::new(json.len() as u64, 1),
             Err(e) => return Err(StoreError::io(e, &verdicts.child(&name))),
         };
-        if v.reason != SkipReason::PostLockFailure {
+        if !post_lock {
             inner.admit(&st, add)?;
         }
         inner.write_atomic(&mut st, &verdicts, &name, &json, 0o600)
     }
 
     /// A job's verdict: `None` when there is none, [`StoreError::Corrupt`] when its file does not
-    /// read back as a record for this job.
+    /// read back as a record for this job. Read on a poisoned store too, where post-lock verdicts
+    /// are still written ([`Store::put_verdict`]): a post-lock tally read as nothing would be
+    /// counted up from zero and written back.
     pub fn verdict(&self, job_id: B256) -> Result<Option<VerdictRecord>, StoreError> {
         let inner = &self.inner;
-        inner.check_usable()?;
+        inner.check_root()?;
         let verdicts = inner.verdicts()?;
         let name = verdict_name(&job_id);
         let p = verdicts.child(&name);
@@ -105,8 +129,10 @@ impl Store {
     }
 
     /// Drops every verdict with `expires_at <= now_unix`, and every verdict file that does not read
-    /// back as a record for its job (a verdict is advisory; an unreadable one is worth nothing).
-    /// Returns how many were dropped.
+    /// back as a record for its job (a verdict is advisory; an unreadable one is worth nothing),
+    /// except one that reads as a later release's record: a JSON object whose `expires_at` is still
+    /// ahead ([`later_record_holds`]), which this release keeps (a reason it does not know already
+    /// reads, as [`SkipReason::Unknown`]). Returns how many were dropped.
     pub fn expire_verdicts(&self, now_unix: u64) -> Result<usize, StoreError> {
         let inner = &self.inner;
         inner.check_usable()?;
@@ -122,8 +148,10 @@ impl Store {
                 continue;
             };
             let keep = match read_capped(&verdicts, name, MAX_SMALL_RECORD_BYTES) {
-                Ok(b) => serde_json::from_slice::<VerdictRecord>(&b)
-                    .is_ok_and(|v| v.job_id == job_id && v.expires_at > now_unix),
+                Ok(b) => match serde_json::from_slice::<VerdictRecord>(&b) {
+                    Ok(v) => v.job_id == job_id && v.expires_at > now_unix,
+                    Err(_) => later_record_holds(&b, now_unix),
+                },
                 Err(ReadError::Io(err)) if is_enoent(&err) => continue,
                 Err(ReadError::Io(err)) => return Err(StoreError::io(err, &verdicts.child(name))),
                 Err(ReadError::TooLarge | ReadError::NotRegular) => false,

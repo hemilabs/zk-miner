@@ -58,7 +58,8 @@ fn a_junction_component_is_never_followed() {
     // rmdir refuses a link (as Linux rmdir(symlink) does); unlink and remove_tree delete it as
     // itself.
     assert_eq!(errno(&d.rmdir("j").unwrap_err()), Some(errc::ENOTDIR));
-    d.remove_tree("j").unwrap();
+    let mut walk = crate::fsutil::Walk::DEFAULT;
+    d.remove_tree_in("j", &mut walk).unwrap();
     assert!(fs::symlink_metadata(root.join("j")).is_err());
     assert_eq!(
         fs::read(outside.join("secret")).unwrap(),
@@ -199,6 +200,223 @@ fn the_lock_is_exclusive() {
     assert!(matches!(b.try_lock(), Err(fs::TryLockError::WouldBlock)));
     drop(a);
     b.try_lock().unwrap();
+}
+
+/// Puts (`on`) or takes off the data-deduplication reparse tag on `p`, with a dummy payload and
+/// the file's bytes left where they are: what Windows Server's optimisation job leaves, except that
+/// no deduplication filter runs on this host to serve it (an ordinary open fails, as for a
+/// deduplicated volume moved to a system without deduplication). Needs no privilege.
+fn set_dedup_tag(p: &Path, on: bool) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::CreateFileW;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00AC;
+    const ACCESS: u32 = 0x0002 | 0x0080 | 0x0100; // FILE_WRITE_DATA, FILE_{READ,WRITE}_ATTRIBUTES
+    const FLAGS: u32 = 0x0200_0000 | 0x0020_0000; // BACKUP_SEMANTICS, OPEN_REPARSE_POINT
+    make_writable(p);
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-terminated path; the handle is closed below.
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            ACCESS,
+            7,
+            std::ptr::null(),
+            3,
+            FLAGS,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(h, INVALID_HANDLE_VALUE, "{}", p.display());
+    // REPARSE_DATA_BUFFER: the tag, the data length, a reserved u16, then the data.
+    let data: &[u8] = if on { &[1, 0, 0, 0, 0, 0, 0, 0] } else { &[] };
+    let mut buf = 0x8000_0013u32.to_le_bytes().to_vec();
+    buf.extend((data.len() as u16).to_le_bytes());
+    buf.extend([0, 0]);
+    buf.extend(data);
+    let code = if on {
+        FSCTL_SET_REPARSE_POINT
+    } else {
+        FSCTL_DELETE_REPARSE_POINT
+    };
+    let mut n = 0u32;
+    // SAFETY: `buf` is valid for its length; no output buffer; a synchronous handle.
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            code,
+            buf.as_ptr().cast(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut n,
+            std::ptr::null_mut(),
+        )
+    };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: the handle opened above.
+    unsafe { CloseHandle(h) };
+    assert_ne!(ok, 0, "{} (on={on}): {err}", p.display());
+}
+
+/// A store file that Windows Server data deduplication optimised carries the dedup reparse tag.
+/// The store reads it through the deduplication filter as any reader would, and never calls it
+/// corrupt (the class that gives a held lock up): it is listed and stat-ed as a file, and where no
+/// filter can serve it (here) a read is unavailable (the lock is kept, the volume paged). Taken off
+/// again, the version verifies as before.
+#[test]
+fn a_deduplicated_store_file_is_never_corrupt() {
+    let d = tmpdir();
+    let s = open(d.path());
+    let spec = Spec::new(job(0x40));
+    let w = witness(0x40, 70_000);
+    let r = put_and_publish(&s, &spec, &w);
+    s.pin(&pin_rec(&s, &r)).unwrap();
+    let vd = vdir(d.path(), &r);
+    let elf_file = d
+        .path()
+        .join("elfs")
+        .join(hex::encode(sha256(&elf(spec.elf))));
+    for p in [vd.join("w.bin"), vd.join("bundle.json"), elf_file] {
+        set_dedup_tag(&p, true);
+        let parent = dir(p.parent().unwrap());
+        let name = p.file_name().unwrap();
+        assert_eq!(
+            parent.stat(name).unwrap().kind,
+            Kind::File,
+            "{}",
+            p.display()
+        );
+        let listed = parent.entries().unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|e| e.name.as_os_str() == name && e.kind == Kind::File),
+            "{}",
+            p.display()
+        );
+        match s.verify(&r, &desc_hash, &image_id) {
+            // A host with the deduplication filter reads the file's bytes back.
+            Ok(b) => assert_eq!(b.w_len, w.len() as u64),
+            Err(e) => assert!(e.is_unavailable(), "{}: {e:?}", p.display()),
+        }
+        if let Err(e) = s.open_w(&r) {
+            assert!(e.is_unavailable(), "{}: {e:?}", p.display());
+        }
+        set_dedup_tag(&p, false);
+        s.verify(&r, &desc_hash, &image_id).unwrap();
+    }
+    assert_eq!(read_back(&s, &r), w);
+}
+
+fn read_back(s: &crate::Store, r: &crate::BundleRef) -> Vec<u8> {
+    let mut v = Vec::new();
+    s.open_w(r).unwrap().read_to_end(&mut v).unwrap();
+    v
+}
+
+/// `compact /c /exe` (WOF compression) over every file of a store, as an operator short of space
+/// might run it: the files still read back and verify, and the store reopens and scans clean.
+/// (Where WOF marks a compressed file as a reparse point, the store reads it through the WOF
+/// filter; on systems where it does not, the file is unchanged to the store.)
+#[test]
+fn a_store_compressed_with_compact_still_verifies() {
+    let d = tmpdir();
+    let s = open(d.path());
+    let w: Vec<u8> = b"a compressible witness "
+        .iter()
+        .copied()
+        .cycle()
+        .take(300_000)
+        .collect();
+    let spec = Spec::new(job(0x41));
+    let r = put_and_publish(&s, &spec, &w);
+    let rec = pin_rec(&s, &r);
+    s.pin(&rec).unwrap();
+    let vd = vdir(d.path(), &r);
+    let files = [
+        vd.join("w.bin"),
+        vd.join("bundle.json"),
+        d.path()
+            .join("elfs")
+            .join(hex::encode(sha256(&elf(spec.elf)))),
+        pin_file(d.path(), &r),
+        d.path().join("identity.json"),
+        d.path().join("next_version"),
+    ];
+    let out = std::process::Command::new("compact")
+        .args(["/c", "/exe:xpress4k"])
+        .args(&files)
+        .output()
+        .expect("compact");
+    if !out.status.success() {
+        eprintln!("compact /exe is not available on this volume, nothing to check: {out:?}");
+        return;
+    }
+    let reparse = files
+        .iter()
+        .filter(|p| {
+            use std::os::windows::fs::MetadataExt;
+            fs::symlink_metadata(p).unwrap().file_attributes() & 0x400 != 0
+        })
+        .count();
+    eprintln!(
+        "compact /exe: {reparse} of {} files became reparse points",
+        files.len()
+    );
+    s.verify(&r, &desc_hash, &image_id).unwrap();
+    assert_eq!(read_back(&s, &r), w);
+    drop(s);
+    let s = open(d.path());
+    let scan = s.scan().unwrap();
+    assert!(scan.anomalies.is_empty(), "{:?}", scan.anomalies);
+    assert!(scan.bundles.iter().all(|m| m.record.is_ok()));
+    assert_eq!(scan.pins, vec![rec]);
+    s.verify(&r, &desc_hash, &image_id).unwrap();
+    assert_eq!(read_back(&s, &r), w);
+}
+
+/// A file below an unpinned version's directory that something else holds open by name (a backup
+/// agent, a scanner, a process that opened `W` by its path) makes NTFS refuse the version's rename:
+/// eviction skips that version, evicts the next one, and takes it once the file is closed.
+#[test]
+fn eviction_goes_on_past_a_version_held_open_elsewhere() {
+    let d = tmpdir();
+    let s = open_with(
+        d.path(),
+        crate::StoreOptions {
+            quota_bytes: 1 << 20,
+            ..opts()
+        },
+    );
+    let a = put_and_publish(
+        &s,
+        &Spec {
+            block: 1,
+            ..Spec::new(job(0x50))
+        },
+        &witness(1, 4000),
+    );
+    let b = put_and_publish(
+        &s,
+        &Spec {
+            block: 2,
+            ..Spec::new(job(0x51))
+        },
+        &witness(2, 4000),
+    );
+    s.mark_recovery_scan_complete();
+    let by_block = |m: &crate::BundleMeta| m.record.as_ref().map_or(0, |r| r.created_at_block);
+    let held = fs::File::open(vdir(d.path(), &a).join("w.bin")).unwrap();
+    let rep = s.evict_to(s.headroom().unwrap() + 1, &by_block).unwrap();
+    assert_eq!((rep.evicted, rep.busy), (vec![b], vec![a]));
+    s.verify(&a, &desc_hash, &image_id).unwrap();
+    drop(held);
+    let rep = s.evict_to(s.headroom().unwrap() + 1, &by_block).unwrap();
+    assert_eq!(rep.evicted, vec![a]);
+    assert_accounting(&s);
 }
 
 /// The test disk is a local NTFS (or ReFS) volume: accepted, with free space and a working

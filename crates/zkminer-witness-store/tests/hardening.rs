@@ -11,7 +11,7 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use common::*;
 use zkminer_witness::bundle::{BundleV1, GuestExit, Po2Result};
 use zkminer_witness_store::*;
@@ -736,6 +736,50 @@ fn begin_version_from_reuses_the_retained_witness() {
     assert_accounting(&s);
 }
 
+/// A held lock's re-version (its prove found a journal divergence) shares the retained `W` by a
+/// hard link: no new data. Like a pin or a post-lock verdict it protects stake, so it is never
+/// refused for the store's quota or free-space floor (a refusal re-drives the old version into the
+/// same divergence until the lock is released at the penalty, and a floor that could not be read
+/// refuses every admission for good), while a new bundle still is. Its bytes still count.
+#[test]
+fn a_re_version_is_never_refused_for_the_quota_or_the_floor() {
+    let d = tmpdir();
+    let s = open(d.path());
+    let w = witness(21, 40_000);
+    let spec = Spec::new(job(21));
+    let r1 = put_and_publish(&s, &spec, &w);
+    s.pin(&pin_rec(&s, &r1)).unwrap();
+    let b1 = s.read(&r1, &desc_hash).unwrap();
+    let used = s.usage();
+    drop(s);
+    for o in [
+        // The quota reached: no room for another |W|, nor for another entry.
+        StoreOptions {
+            quota_bytes: used.bytes,
+            quota_inodes: used.inodes,
+            ..opts()
+        },
+        // A floor above the volume's free space (an unreadable volume size sets it to the maximum).
+        StoreOptions {
+            free_space_floor_bytes: u64::MAX,
+            ..opts()
+        },
+    ] {
+        let s = open_with(d.path(), o);
+        let b = spec.bundle(&w);
+        let new_bundle = s
+            .begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 20)
+            .and_then(|mut wr| wr.write_w(&w));
+        assert!(new_bundle.unwrap_err().is_full(), "{o:?}");
+        let wr = s.begin_version_from(&r1).unwrap();
+        let v = wr.version();
+        let r2 = wr.finish(&at(&b1, v), &desc_hash).unwrap();
+        s.pin(&pin_rec(&s, &r2)).unwrap();
+        assert_eq!(read_all(s.open_w(&r2).unwrap()), w);
+        assert_accounting(&s);
+    }
+}
+
 /// Admission: unpinned versions count against the quota until evicted; `begin_bundle_evicting`
 /// evicts them (lowest value first) once eviction is enabled.
 #[test]
@@ -797,4 +841,123 @@ fn begin_bundle_evicting_makes_room_from_the_cache() {
         "the unpinned cache went, the pinned version stayed"
     );
     assert_accounting(&s);
+}
+
+fn versions_left(s: &Store) -> Vec<BundleRef> {
+    s.scan().unwrap().bundles.iter().map(|m| m.bundle).collect()
+}
+
+fn of_caller(caller: Address, j: u8) -> Spec {
+    Spec {
+        caller,
+        block: u64::from(j),
+        ..Spec::new(job(j))
+    }
+}
+
+/// `[retention] per_caller_bytes`: one caller's cached bundles hold at most its share. A version
+/// whose publication would pass it first evicts that caller's own, oldest first, never another
+/// caller's; pinned versions do not count; a version before the recovery scan enabled eviction, or
+/// one the share cannot hold at all, is refused, and nothing of the caller's is evicted for it.
+#[test]
+fn a_callers_bundles_stay_within_its_share() {
+    let d = tmpdir();
+    let s = open(d.path());
+    let (alice, bob) = (Address::repeat_byte(0xa1), Address::repeat_byte(0xb0));
+    let w = witness(3, 10_000);
+    let publish_of = |s: &Store, c, j| publish(s, &of_caller(c, j).bundle(&w), &w, 4096);
+    let b1 = put_and_publish(&s, &of_caller(bob, 0x80), &w);
+    let a1 = publish_of(&s, alice, 0x81).unwrap();
+    let a2 = publish_of(&s, alice, 0x82).unwrap();
+    let one = s.scan().unwrap().bundles[0].usage.bytes;
+    // Room for two of a caller's bundles, not three.
+    s.set_per_caller_bytes(one * 5 / 2);
+    let refused = |r: Result<BundleRef, StoreError>| {
+        assert!(
+            matches!(r, Err(StoreError::RetentionFull(FullReason::CallerQuota))),
+            "{r:?}"
+        )
+    };
+    refused(publish_of(&s, alice, 0x83));
+    assert_eq!(versions_left(&s), vec![b1, a1, a2], "nothing evicted yet");
+    s.mark_recovery_scan_complete();
+    let a3 = publish_of(&s, alice, 0x83).unwrap();
+    assert_eq!(
+        versions_left(&s),
+        vec![b1, a2, a3],
+        "her oldest went, bob's older one stayed"
+    );
+    // Pinned (held locks), hers no longer count: two more fit.
+    s.pin(&pin_rec(&s, &a2)).unwrap();
+    s.pin(&pin_rec(&s, &a3)).unwrap();
+    let a4 = publish_of(&s, alice, 0x84).unwrap();
+    let a5 = publish_of(&s, alice, 0x85).unwrap();
+    assert_eq!(versions_left(&s), vec![b1, a2, a3, a4, a5]);
+    // A share smaller than one version refuses it at once.
+    s.set_per_caller_bytes(one / 2);
+    refused(publish_of(&s, alice, 0x86));
+    assert_eq!(versions_left(&s), vec![b1, a2, a3, a4, a5]);
+    assert_eq!(tmp_entries(d.path()), 0);
+    assert_accounting(&s);
+}
+
+/// [`Store::begin_caller_bundle`]: when the store is short of room as well, a caller over its share
+/// makes the room from its own bundles first, so another caller's older bundle is not evicted for
+/// it (`begin_bundle_evicting`, oldest first, would take that one).
+#[test]
+fn begin_caller_bundle_evicts_the_callers_own_first() {
+    let (alice, bob) = (Address::repeat_byte(0xa1), Address::repeat_byte(0xb0));
+    let w = witness(4, 10_000);
+    let room = 10_000 + BUNDLE_JSON_ALLOWANCE;
+    let by_block = |m: &BundleMeta| m.record.as_ref().map_or(0, |r| r.created_at_block);
+    let b = of_caller(alice, 0x93).bundle(&w);
+    for caller_aware in [false, true] {
+        let d = tmpdir();
+        let s = open(d.path());
+        let b1 = put_and_publish(&s, &of_caller(bob, 0x90), &w);
+        let a1 = put_and_publish(&s, &of_caller(alice, 0x91), &w);
+        let a2 = put_and_publish(&s, &of_caller(alice, 0x92), &w);
+        let one = s.scan().unwrap().bundles[0].usage.bytes;
+        let used = s.usage().bytes;
+        drop(s);
+        // Half a bundle short of the room a new bundle asks for.
+        let s = open_with(
+            d.path(),
+            StoreOptions {
+                quota_bytes: used + room - one / 2,
+                ..opts()
+            },
+        );
+        s.mark_recovery_scan_complete();
+        // Her two cached bundles and the new one's room pass her share by half a bundle.
+        s.set_per_caller_bytes(one + room + one / 2);
+        let mut wr = if caller_aware {
+            s.begin_caller_bundle(
+                alice,
+                b.job_id,
+                b.descriptor_hash,
+                b.prover,
+                10_000,
+                &by_block,
+            )
+        } else {
+            s.begin_bundle_evicting(b.job_id, b.descriptor_hash, b.prover, 10_000, &by_block)
+        }
+        .unwrap();
+        wr.write_w(&w).unwrap();
+        let v = wr.version();
+        let a3 = wr.finish(&at(&b, v), &desc_hash).unwrap();
+        if caller_aware {
+            assert_eq!(
+                versions_left(&s),
+                vec![b1, a2, a3],
+                "her oldest went, bob's older one stayed"
+            );
+        } else {
+            // Room in the store, oldest first, before her share is looked at: bob's went (her
+            // three real versions are within her share).
+            assert_eq!(versions_left(&s), vec![a1, a2, a3]);
+        }
+        assert_accounting(&s);
+    }
 }

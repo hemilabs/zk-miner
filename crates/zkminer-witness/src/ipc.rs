@@ -42,7 +42,31 @@ pub const KIND_FETCH: u8 = 0x01;
 pub const KIND_FETCH_RESULT: u8 = 0x02;
 /// Miner ↔ broker control frames (JSON payloads, at most `MAX_CONTROL_BYTES`).
 pub const KIND_CONTROL: u8 = 0x10;
+/// The largest control payload either side reads. A reader refuses a longer frame by its header and
+/// cannot find the next one, so its channel ends there: a sender must never write one (the miner's
+/// client refuses to, `zkminer_witness_broker::client`).
 pub const MAX_CONTROL_BYTES: u32 = 64 * 1024;
+/// The most entries (prefixes and own addresses together) one `RefreshPrefixes` frame carries. With
+/// each address in its longest spelling a full frame stays under [`MAX_CONTROL_BYTES`]; a longer
+/// list travels in several frames (`RefreshPrefixes::part`).
+pub const REFRESH_ENTRIES_PER_FRAME: usize = 1_000;
+/// The most entries a whole `RefreshPrefixes` may carry, over all its parts: what the broker holds
+/// for the miner, and what its floor then compares every connection against.
+pub const MAX_REFRESH_ENTRIES: usize = 16_000;
+/// The version of the control channel, which the miner asks a broker for before anything else
+/// (`ControlRequest::Version`, `zkminer_witness_broker::client::BrokerClient::check_version`) and
+/// requires to be its own before it sends it any other request or serves its connector; the
+/// broker reports it with its `SelfTest` answer too. The two ship together, and a request one of
+/// them understands otherwise than the other is not always refused. Any change to what either side
+/// reads on the control channel or on the connector's socket bumps it.
+/// 1: `RefreshPrefixes` in parts (`part`, `more`). A broker from before reports no version (read
+/// as 0), ignores both fields and takes every part for a whole list, so that its floor would end
+/// up with the last part only.
+/// 2: on Windows a connector answer carries the value of the pipe end a connection is relayed over
+/// (48 bytes), not a socket's protocol info (668 bytes), and the miner asks the version first
+/// (`ControlRequest::Version`). A broker of version 1 cannot answer that, and would read the
+/// connector's answers out of frame.
+pub const CONTROL_VERSION: u32 = 2;
 /// The fd at which the broker finds its end of the control socketpair.
 pub const BROKER_CONTROL_FD: i32 = 3;
 /// The fd at which the broker finds its end of the socketpair to the miner's connector, which
@@ -150,7 +174,9 @@ pub fn decode_fetch_result(payload: &[u8]) -> Result<(FetchStatus, &[u8]), Frame
     Ok((FetchStatus::from_u8(s).ok_or(FrameError::Malformed)?, body))
 }
 
-/// Builder runner exit codes (the runner's process exit status).
+/// Builder runner exit codes (the runner's process exit status). Part of the runner's protocol
+/// ([`RUNNER_PROTOCOL_VERSION`]): a code is never given another meaning, and one this list lacks is
+/// read as the host's, never the module's (`crate::verdict::builder_verdict`).
 pub mod exit {
     pub const OK: i32 = 0;
     pub const INVALID_MODULE: i32 = 10;
@@ -161,7 +187,62 @@ pub mod exit {
     pub const NONZERO_RETURN: i32 = 15;
     pub const WITNESS_TOO_LARGE: i32 = 16;
     pub const WALL_CLOCK: i32 = 17;
+    /// A memory growth the module's cap allowed was refused by the operating system (the host's
+    /// commit), and the module then trapped. Not the module's cap: that is [`MEMORY`].
+    pub const HOST_MEMORY: i32 = 18;
     pub const INTERNAL: i32 = 20;
+    /// Not the runner's own: Rust's exit status for a panic nothing caught (the runner sets no other
+    /// handler).
+    pub const PANIC: i32 = 101;
+}
+
+/// The builder runner's protocol with the miner: its argv and fd contract, its exit codes
+/// ([`exit`]) and its summary ([`BuilderSummary`]). Bumped whenever any of them changes. The miner
+/// serves witness jobs only with a runner that answers [`RUNNER_BUILD_ARG`] with this number and the
+/// miner's own version: a runner of another release would end runs with codes this miner reads by
+/// other rules, and every requester would be judged by them.
+///
+/// Fixed for good, so that any later miner can tell this release's runner apart: the answer's first
+/// word, and its `runner-protocol=` field.
+pub const RUNNER_PROTOCOL_VERSION: u32 = 1;
+/// Alone on argv: the runner writes [`runner_build_answer`] on stdout and exits [`exit::OK`]. It
+/// reads nothing else and runs no builder, before anything else it does.
+pub const RUNNER_BUILD_ARG: &str = "--build";
+const RUNNER_BUILD_MAGIC: &str = "zkminer-witness-builder";
+
+/// The runner's answer to [`RUNNER_BUILD_ARG`]: one line,
+/// `zkminer-witness-builder runner-protocol=N version=V`, `V` its crate's version.
+pub fn runner_build_answer(version: &str) -> String {
+    format!("{RUNNER_BUILD_MAGIC} runner-protocol={RUNNER_PROTOCOL_VERSION} version={version}\n")
+}
+
+/// What a builder runner said it is ([`runner_build_answer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerBuild {
+    pub protocol: u32,
+    pub version: String,
+}
+
+/// A runner's answer to [`RUNNER_BUILD_ARG`] read back; `None` for anything else (another program,
+/// or a runner from before the handshake, which takes the flag for a run's and fails). Fields it
+/// does not know are skipped: a later runner may add some, and its protocol number says what counts.
+pub fn parse_runner_build(answer: &str) -> Option<RunnerBuild> {
+    let mut words = answer.lines().next()?.split_whitespace();
+    if words.next()? != RUNNER_BUILD_MAGIC {
+        return None;
+    }
+    let (mut protocol, mut version) = (None, None);
+    for word in words {
+        if let Some(v) = word.strip_prefix("runner-protocol=") {
+            protocol = v.parse().ok();
+        } else if let Some(v) = word.strip_prefix("version=") {
+            version = Some(v.to_string());
+        }
+    }
+    Some(RunnerBuild {
+        protocol: protocol?,
+        version: version?,
+    })
 }
 
 /// The fixed-layout summary a builder runner writes to its summary fd before exiting.
@@ -303,10 +384,30 @@ pub enum ControlRequest {
     /// Replaces the broker's view of the host's connected prefixes and own addresses (plan §14.2),
     /// which it cannot read itself once sandboxed (no netlink). The miner sends it when interfaces
     /// change; answered by `PrefixesRefreshed`.
+    ///
+    /// A list of more than [`REFRESH_ENTRIES_PER_FRAME`] entries is sent in parts, numbered from 0,
+    /// each with `more` set but the last. The broker holds the parts and changes nothing until the
+    /// last one arrives, then applies them as one list; each earlier part is answered
+    /// `PrefixesRefreshed` with the entries held so far. Part 0 starts over (a sequence that was cut
+    /// short is dropped); a part that is not the next one, or a list above [`MAX_REFRESH_ENTRIES`],
+    /// is refused `Malformed` and dropped whole.
     RefreshPrefixes {
         prefixes: Vec<IpPrefix>,
         own_addresses: Vec<IpAddr>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        part: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
     },
+    /// The broker's [`CONTROL_VERSION`], answered by `Version`. The miner asks it first, before it
+    /// sends anything else or serves the broker's connector, and goes on only with a broker of its
+    /// own version. A broker from before it was asked cannot read it: it answers `Error{Malformed}`
+    /// under id 0, which is read as version 0.
+    Version,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// An IPv4 or IPv6 prefix on the control channel (`len` ≤ 32 or ≤ 128).
@@ -412,6 +513,9 @@ pub enum ControlResponse {
     SelfTest {
         ok: bool,
         checks: Vec<(SelfTestCheck, bool)>,
+        /// The broker's [`CONTROL_VERSION`]; 0 from a broker built before it reported one.
+        #[serde(default)]
+        control_version: u32,
     },
     Error {
         code: ControlErrorCode,
@@ -431,6 +535,10 @@ pub enum ControlResponse {
     PrefixesRefreshed {
         count: u32,
     },
+    /// The answer to `Version`: the broker's [`CONTROL_VERSION`].
+    Version {
+        control_version: u32,
+    },
 }
 
 /// The broker's self-test checks (plan §10.3): a fixed set, no broker-supplied strings.
@@ -447,8 +555,18 @@ pub enum SelfTestCheck {
     Rfc1918Denied,
     OwnAddressDenied,
     ConnectedPrefixDenied,
+    /// Every `evm-rpc` endpoint answered `eth_chainId` (asked up to three times): `false` says an
+    /// endpoint did not answer, nothing about what the floor or the sandbox let through. A wrong
+    /// answer is [`SelfTestCheck::EndpointsChainId`]'s.
     EndpointsReachable,
+    /// The artifact endpoint did not answer `eth_chainId` with another chain's id (`true` too
+    /// when it did not answer at all: that is [`SelfTestCheck::ArtifactEndpointReachable`]'s).
     ArtifactEndpointChainId,
+    /// No `evm-rpc` endpoint answered `eth_chainId` with another chain's id than its configured
+    /// one.
+    EndpointsChainId,
+    /// The artifact endpoint answered `eth_chainId` (asked up to three times).
+    ArtifactEndpointReachable,
     /// Public mode only: every prefix of every role entry the floor admits (configured or from a
     /// DNS answer) is entirely global and reaches none of the host's addresses, its connected
     /// prefixes, the deny CIDRs or a DNS server.
@@ -506,6 +624,41 @@ pub fn decode_control<T: for<'de> Deserialize<'de>>(payload: &[u8]) -> Result<T,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runner's build answer reads back as what it says, fields a later runner adds are
+    /// skipped, and nothing else passes for one (another program, a runner that took the flag for a
+    /// run's and failed with no answer, a line with no protocol number).
+    #[test]
+    fn a_runner_build_answer_reads_back_and_nothing_else_does() {
+        let answer = runner_build_answer("0.1.0");
+        assert_eq!(
+            parse_runner_build(&answer),
+            Some(RunnerBuild {
+                protocol: RUNNER_PROTOCOL_VERSION,
+                version: "0.1.0".into()
+            })
+        );
+        assert_eq!(
+            parse_runner_build(
+                "zkminer-witness-builder engine=wasmtime runner-protocol=7 version=0.2.0\nmore"
+            ),
+            Some(RunnerBuild {
+                protocol: 7,
+                version: "0.2.0".into()
+            })
+        );
+        for other in [
+            "",
+            "\n",
+            "zkminer-prove-risc0 runner-protocol=1 version=0.1.0",
+            "zkminer-witness-builder version=0.1.0",
+            "zkminer-witness-builder runner-protocol=one version=0.1.0",
+            "zkminer-witness-builder runner-protocol=1",
+            "[runner] unknown flag --build",
+        ] {
+            assert_eq!(parse_runner_build(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn frames_round_trip_and_cap_before_allocating() {
@@ -636,15 +789,56 @@ mod tests {
         let st = ControlResponse::SelfTest {
             ok: false,
             checks: vec![(SelfTestCheck::LoopbackDenied, false)],
+            control_version: CONTROL_VERSION,
         };
         assert_eq!(
             decode_control::<ControlResponse>(&encode_control(&st)).unwrap(),
             st
         );
+        // A broker from before the version was reported: its answer still decodes, as version 0,
+        // which no miner takes for its own.
+        let old = br#"{"type":"self_test","ok":true,"checks":[["loopback_denied",true]]}"#;
+        assert_eq!(
+            decode_control::<ControlResponse>(old).unwrap(),
+            ControlResponse::SelfTest {
+                ok: true,
+                checks: vec![(SelfTestCheck::LoopbackDenied, true)],
+                control_version: 0,
+            }
+        );
+        const _: () = assert!(CONTROL_VERSION != 0);
         assert!(decode_control::<ControlResponse>(
             br#"{"type":"self_test","ok":true,"checks":[["made_up",true]]}"#
         )
         .is_err());
+    }
+
+    /// A reader ends its channel on a frame over the limit, so a full `RefreshPrefixes` part must
+    /// fit whatever its addresses: each in its longest spelling, the largest id and part number.
+    #[test]
+    fn a_full_refresh_part_fits_a_control_frame() {
+        let longest: IpAddr = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
+        assert_eq!(longest.to_string().len(), 39, "no IP address prints longer");
+        for prefixes in [REFRESH_ENTRIES_PER_FRAME, REFRESH_ENTRIES_PER_FRAME / 2, 0] {
+            let m = ControlMessage {
+                id: u64::MAX,
+                body: ControlRequest::RefreshPrefixes {
+                    prefixes: vec![
+                        IpPrefix {
+                            addr: longest,
+                            len: 128,
+                        };
+                        prefixes
+                    ],
+                    own_addresses: vec![longest; REFRESH_ENTRIES_PER_FRAME - prefixes],
+                    part: u32::MAX,
+                    more: true,
+                },
+            };
+            let len = encode_control(&m).len();
+            assert!(len <= MAX_CONTROL_BYTES as usize, "{prefixes}: {len}");
+        }
+        assert_eq!(MAX_REFRESH_ENTRIES % REFRESH_ENTRIES_PER_FRAME, 0);
     }
 
     #[test]
@@ -676,11 +870,29 @@ mod tests {
                     len: 24,
                 }],
                 own_addresses: vec!["2001:db8::1".parse().unwrap()],
+                part: 0,
+                more: false,
             },
         };
         assert_eq!(
             decode_control::<ControlMessage<ControlRequest>>(&encode_control(&r)).unwrap(),
             r
+        );
+        // A refresh in one frame is written as it always was: no `part`, no `more`.
+        let text = String::from_utf8(encode_control(&r)).unwrap();
+        assert!(!text.contains("part") && !text.contains("more"), "{text}");
+        let p = ControlMessage {
+            id: 11,
+            body: ControlRequest::RefreshPrefixes {
+                prefixes: vec![],
+                own_addresses: vec![],
+                part: 3,
+                more: true,
+            },
+        };
+        assert_eq!(
+            decode_control::<ControlMessage<ControlRequest>>(&encode_control(&p)).unwrap(),
+            p
         );
         assert!(!IpPrefix {
             addr: "192.0.2.0".parse().unwrap(),

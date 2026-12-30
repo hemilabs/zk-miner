@@ -91,7 +91,8 @@ their round and are covered (the live forge test; the NAT64 caps).
   every destination (S3 included) is refused behind first hops that send no Time Exceeded (cloud
   servers such as EC2, ICMP-filtering corporate edges); a root process on a near host or an
   on-path or on-link forger can make a near destination far (as for every distance test); boxes
-  that hide hops (double NAT, a VM's NAT, a VPN, a userspace NAT64) move the limit, and policy-
+  that hide hops (double NAT, a VM's NAT that routes, a VPN, a userspace NAT64) move the limit (a
+  VM's NAT that re-creates each connection from the host makes every destination near), and policy-
   routing or VRF hairpins to a router's own addresses, transient loops and stateless per-packet
   balancers read far, as before the S3 review.
 

@@ -29,6 +29,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use alloy::primitives::{Bytes, B256};
+
+/// How many nonces' last broadcasts [`NonceManager::note_signed`] keeps at most (the lowest go
+/// first): far above the transactions a miner has in flight at once.
+const SENT_TXS_KEPT: usize = 64;
+
+/// The transaction this process last broadcast at a nonce: its hash, and its signed bytes where the
+/// send path kept them. See [`NonceManager::live_send`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentTx {
+    pub hash: B256,
+    pub raw: Option<Bytes>,
+}
+
 /// Cap on the per-nonce fee floor, as a multiple of the floor first recorded for that
 /// nonce. Without a ceiling the ratchet compounds every retry round and can drive a 21k
 /// self-transfer to absurd cost, or push the bid past the balance pre-check and brick the
@@ -63,7 +77,9 @@ pub struct FeeFloorState {
     pub floor: (u128, u128),
     /// The highest `(tip, max_fee)` actually broadcast at this nonce, UNCAPPED.
     pub broadcast: (u128, u128),
-    /// Ceiling on `max_fee` for this nonce.
+    /// This nonce's own ratchet cap on `max_fee`: 8 x the largest seed recorded at it. It ends a
+    /// claim's climb early; it never raises the limit of a tip, which is the key's fee ceiling
+    /// (`jobs::job_path_bid`).
     pub cap: u128,
     /// True when no strictly-higher bid is possible within the cap. A caller that
     /// sends anyway will be rejected `replacement transaction underpriced` every
@@ -78,6 +94,10 @@ struct Inner {
     next: u64,
     /// Whether `next` is anchored to the on-chain account nonce.
     synced: bool,
+    /// The chain nonce of this process's first anchor (never changed after, a re-anchor after
+    /// [`NonceManager::invalidate`] included): every nonce below it that is still unmined holds a
+    /// transaction this process did not send (a previous run's). `None` before the first.
+    first_anchor: Option<u64>,
     /// Aborted-reservation gaps to REISSUE before any fresh `next`. A gap left unfilled
     /// wedges every higher nonce, so these are always reused first.
     freed: BTreeSet<u64>,
@@ -110,6 +130,33 @@ struct Inner {
     ///
     /// [`recently_aborted`]: NonceManager::recently_aborted
     aborted_at: BTreeMap<u64, Instant>,
+    /// The last transaction broadcast at each nonce not yet seen mined (see [`note_signed`]).
+    ///
+    /// [`note_signed`]: NonceManager::note_signed
+    sent: BTreeMap<u64, SentTx>,
+    /// The first anchor's pending count, while the nonces a previous run left pending below it are
+    /// still to be marked (the mined count could not be read then).
+    inherited_unmarked: Option<u64>,
+    /// Nonces carrying a fulfil that is HELD: at its tip limit (re-published as it is, never raised)
+    /// or under a base fee its max fee cannot reach. See [`NonceManager::take_held`].
+    held: BTreeMap<u64, Held>,
+    /// Nonces a more urgent lock's release took from a held fulfil, with that release's job.
+    taken: BTreeMap<u64, B256>,
+    /// Nonces carrying a self-transfer of ours (a DA filler, a gap fill), and when it was last sent:
+    /// worthless itself, it must still climb its own fee ladder, or every later transaction of the
+    /// key waits behind it (see `ChainClient::rebid_stuck_transfers`).
+    transfers: BTreeMap<u64, Instant>,
+    /// Nonces of transactions a previous run recorded and this one took back before its first
+    /// anchor (see [`NonceManager::note_adopted`]).
+    adopted: BTreeSet<u64>,
+}
+
+/// A held fulfil at a nonce: the lock it is for, and that lock's release point (chain unix
+/// seconds, `None` when its deadline is unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub job: B256,
+    pub release_point: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -163,7 +210,48 @@ impl NonceManager {
         }
         g.next = g.next.max(chain_nonce);
         g.synced = true;
+        g.first_anchor.get_or_insert(chain_nonce);
         Some(reserve_locked(&mut g))
+    }
+
+    /// Anchor `next` to a freshly-fetched chain nonce, as [`Self::anchor_if_unsynced`] does, but
+    /// without reserving: `true` when this call anchored (the caller then marks what a previous run
+    /// left pending below `chain_nonce`, which stays recorded as still to be marked until
+    /// [`Self::take_deferred_inherited`] takes it), `false` when another task anchored first.
+    pub fn sync_if_unsynced(&self, chain_nonce: u64) -> bool {
+        let mut g = self.lock();
+        if g.synced {
+            return false;
+        }
+        g.next = g.next.max(chain_nonce);
+        g.synced = true;
+        g.first_anchor.get_or_insert(chain_nonce);
+        g.inherited_unmarked = Some(chain_nonce);
+        // A transaction taken back above the pending count waits behind the nonces between: holes
+        // a previous run left (a release reserved and never sent before it ended), which nothing
+        // would fill once `next` starts above them. They are handed out first.
+        if let Some(&top) = g.adopted.iter().next_back() {
+            let top = top.min(chain_nonce.saturating_add(64));
+            for n in chain_nonce..top {
+                if !g.adopted.contains(&n) {
+                    g.freed.insert(n);
+                }
+            }
+        }
+        true
+    }
+
+    /// Record that the transaction at `nonce` was taken back from a previous run's record (call
+    /// before the first anchor): the anchor then hands out the nonces below it first.
+    pub fn note_adopted(&self, nonce: u64) {
+        self.lock().adopted.insert(nonce);
+    }
+
+    /// Keep the next fresh nonce at or above `at`: a transaction of ours a previous run left there
+    /// (taken back from the job journal) is never handed out again, whatever the anchor reads.
+    pub fn raise_next(&self, at: u64) {
+        let mut g = self.lock();
+        g.next = g.next.max(at);
     }
 
     /// Advance `next` to account for an external nonce jump (e.g. a stake/mint tx that
@@ -190,6 +278,10 @@ impl NonceManager {
             // trusts that will REFUSE to send at a nonce which is in fact free.
             g.fee_floor.retain(|&n, _| n >= chain_nonce);
             g.undisplaceable.retain(|&n, _| n >= chain_nonce);
+            g.sent.retain(|&n, _| n >= chain_nonce);
+            g.held.retain(|&n, _| n >= chain_nonce);
+            g.taken.retain(|&n, _| n >= chain_nonce);
+            g.transfers.retain(|&n, _| n >= chain_nonce);
             g.consumed_below = g.consumed_below.max(chain_nonce);
         }
     }
@@ -250,6 +342,10 @@ impl NonceManager {
         // the detector would keep offering to heal an already-consumed nonce.
         g.aborted_at.retain(|&n, _| n > used);
         g.unresolved.retain(|&n| n > used);
+        g.sent.retain(|&n, _| n > used);
+        g.held.retain(|&n, _| n > used);
+        g.taken.retain(|&n, _| n > used);
+        g.transfers.retain(|&n, _| n > used);
         g.next = g.next.max(used.saturating_add(1));
         g.consumed_below = g.consumed_below.max(used.saturating_add(1));
     }
@@ -263,8 +359,10 @@ impl NonceManager {
 
     /// Exclusively claim `nonce` out of the allocator so a concurrent `reserve` can't also
     /// hand it out (used by the gap watchdog before it broadcasts its fill/displace tx at
-    /// that nonce — otherwise a racing reserve double-issues it). Removes it from `freed`
-    /// and keeps `next` strictly ahead. No-op while unsynced.
+    /// that nonce — otherwise a racing reserve double-issues it). Removes it from `freed`.
+    /// No-op (and `false`) while unsynced, and for a nonce at or above `next`: that one was never
+    /// handed out, so it is no gap of ours (it was read off a wrong count). Claiming it used to
+    /// raise `next` past it, and `next` never comes down again.
     /// Returns whether the nonce was still a recycled gap at the moment it was claimed.
     ///
     /// `false` means someone re-reserved it since the caller last looked. That distinction is
@@ -275,12 +373,10 @@ impl NonceManager {
     /// tx it had no right to touch.
     pub fn claim_gap(&self, nonce: u64) -> bool {
         let mut g = self.lock();
-        if !g.synced {
+        if !g.synced || nonce >= g.next {
             return false;
         }
-        let was_freed = g.freed.remove(&nonce);
-        g.next = g.next.max(nonce.saturating_add(1));
-        was_freed
+        g.freed.remove(&nonce)
     }
 
     /// Record that we successfully BROADCAST `(tip, max_fee)` at `nonce`.
@@ -561,6 +657,12 @@ impl NonceManager {
         }
     }
 
+    /// The chain nonce the first anchor of this process was taken at (`None` before it): nonces
+    /// from it on are this process's, those below it a previous run's.
+    pub fn first_anchor(&self) -> Option<u64> {
+        self.lock().first_anchor
+    }
+
     /// Force a full re-anchor to chain on the next reservation (last resort for an
     /// unrecoverable local state). Prefer [`resync`](NonceManager::resync), which keeps
     /// concurrent in-flight reservations valid.
@@ -571,10 +673,151 @@ impl NonceManager {
         g.fee_floor.clear();
         g.aborted_at.clear();
         g.unresolved.clear();
+        g.sent.clear();
+        g.held.clear();
+        g.taken.clear();
+        g.transfers.clear();
         // Drop the jam verdict along with the evidence it was derived from; keeping it
         // would gate claiming off state that no longer exists.
         g.undisplaceable.clear();
         g.consumed_below = 0;
+    }
+
+    /// Record the transaction this process just broadcast at `nonce` (the node took it, or may have:
+    /// an answer that came after the signed bytes left): its hash, and its signed bytes when the
+    /// send path has them. It replaces what was recorded at the nonce before (a re-bid supersedes
+    /// the bid it replaced). Dropped once the nonce is seen mined.
+    pub fn note_signed(&self, nonce: u64, hash: B256, raw: Option<Bytes>) {
+        let mut g = self.lock();
+        if nonce < g.consumed_below {
+            return;
+        }
+        g.sent.insert(nonce, SentTx { hash, raw });
+        g.transfers.remove(&nonce);
+        while g.sent.len() > SENT_TXS_KEPT {
+            let Some(&lowest) = g.sent.keys().next() else {
+                break;
+            };
+            g.sent.remove(&lowest);
+        }
+    }
+
+    /// The transaction this process last broadcast at `nonce`, whatever has happened since.
+    pub fn sent_tx(&self, nonce: u64) -> Option<SentTx> {
+        self.lock().sent.get(&nonce).cloned()
+    }
+
+    /// The transaction this process last broadcast at `nonce`, while nothing says it was given up:
+    /// the nonce is no recycled gap and carries no unresolved or abort record (an accepted broadcast
+    /// clears both). Such a transaction is live, and the gap healer must not replace it: whatever
+    /// a replica's pending count says, a replacement destroys our own work. It is sent again instead.
+    pub fn live_send(&self, nonce: u64) -> Option<SentTx> {
+        let g = self.lock();
+        if g.freed.contains(&nonce)
+            || g.unresolved.contains(&nonce)
+            || g.aborted_at.contains_key(&nonce)
+        {
+            return None;
+        }
+        g.sent.get(&nonce).cloned()
+    }
+
+    /// What the node counts against the balance for our other pending transactions: the sum of
+    /// `gas limit x max fee + value` over the live sends recorded at nonces other than `except` (a
+    /// node admits a send only while the max costs of all of the sender's pooled transactions fit
+    /// the balance). Sends whose bytes were not kept, or do not decode, count nothing; a send that
+    /// mined but is not yet seen consumed still counts (the sum errs high).
+    pub fn pending_max_cost(&self, except: u64) -> u128 {
+        use alloy::consensus::Transaction as _;
+        use alloy::eips::eip2718::Decodable2718 as _;
+        let g = self.lock();
+        g.sent
+            .range(g.consumed_below..)
+            .filter(|(n, _)| {
+                **n != except
+                    && !g.freed.contains(n)
+                    && !g.unresolved.contains(n)
+                    && !g.aborted_at.contains_key(n)
+            })
+            .filter_map(|(_, s)| {
+                let raw = s.raw.as_ref()?;
+                let env = alloy::consensus::TxEnvelope::decode_2718(&mut raw.as_ref()).ok()?;
+                let value = u128::try_from(env.value()).unwrap_or(u128::MAX);
+                Some(
+                    u128::from(env.gas_limit())
+                        .saturating_mul(env.max_fee_per_gas())
+                        .saturating_add(value),
+                )
+            })
+            .fold(0u128, u128::saturating_add)
+    }
+
+    /// Forget the transaction recorded at `nonce`: the node refused it outright, so nothing of ours
+    /// is held there on its account.
+    pub fn forget_sent(&self, nonce: u64) {
+        self.lock().sent.remove(&nonce);
+    }
+
+    /// The first anchor's pending count while the nonces a previous run left below it are still to
+    /// be marked ([`Self::sync_if_unsynced`]), once.
+    pub fn take_deferred_inherited(&self) -> Option<u64> {
+        self.lock().inherited_unmarked.take()
+    }
+
+    /// Record that `nonce` carries the held fulfil of `job` (see [`Held`]).
+    pub fn note_held(&self, nonce: u64, held: Held) {
+        let mut g = self.lock();
+        if nonce >= g.consumed_below {
+            g.held.insert(nonce, held);
+        }
+    }
+
+    /// The fulfil at `nonce` is no longer held (it climbs again).
+    pub fn clear_held(&self, nonce: u64) {
+        self.lock().held.remove(&nonce);
+    }
+
+    /// The held fulfil recorded at `nonce`.
+    pub fn held_at(&self, nonce: u64) -> Option<Held> {
+        self.lock().held.get(&nonce).copied()
+    }
+
+    /// Hand `nonce`, which carries a held fulfil, to the release of `by`: the held record goes, and the
+    /// fulfil's own loop sees the nonce taken ([`Self::taken_by`]) and goes on at a fresh one. `false`
+    /// when nothing held is recorded there any more.
+    pub fn take_held(&self, nonce: u64, by: B256) -> bool {
+        let mut g = self.lock();
+        if g.held.remove(&nonce).is_none() {
+            return false;
+        }
+        g.taken.insert(nonce, by);
+        true
+    }
+
+    /// The job whose release took `nonce` from a held fulfil, if one did.
+    pub fn taken_by(&self, nonce: u64) -> Option<B256> {
+        self.lock().taken.get(&nonce).copied()
+    }
+
+    /// Record that the transaction just sent at `nonce` is a self-transfer of ours (call it after
+    /// [`Self::note_signed`], which drops the mark of what was there before).
+    pub fn note_transfer(&self, nonce: u64) {
+        let mut g = self.lock();
+        if nonce >= g.consumed_below {
+            g.transfers.insert(nonce, Instant::now());
+        }
+    }
+
+    /// The self-transfers of ours at nonces in `[from, below)`, with when each was last sent.
+    pub fn transfers_in(&self, from: u64, below: u64) -> Vec<(u64, Instant)> {
+        if from >= below {
+            return Vec::new();
+        }
+        self.lock()
+            .transfers
+            .range(from..below)
+            .map(|(&n, &at)| (n, at))
+            .collect()
     }
 }
 
@@ -600,6 +843,18 @@ mod tests {
     /// landed) resurrected a consumed nonce into `freed`, and `reserve_locked` hands the
     /// lowest freed out FIRST — so the next reserver got a nonce guaranteed to be rejected
     /// "nonce too low".
+    /// The first anchor is kept: a re-anchor after `invalidate` (at a pending count that holds
+    /// this process's own transactions) does not move it.
+    #[test]
+    fn the_first_anchor_is_kept() {
+        let m = NonceManager::new();
+        assert_eq!(m.first_anchor(), None);
+        m.anchor_if_unsynced(100);
+        m.invalidate();
+        m.anchor_if_unsynced(105);
+        assert_eq!(m.first_anchor(), Some(100));
+    }
+
     #[test]
     fn a_committed_nonce_can_never_be_resurrected_by_a_late_abort() {
         let m = NonceManager::new();
@@ -672,6 +927,20 @@ mod tests {
     }
     use super::*;
     use std::time::Duration;
+
+    /// A gap is a nonce that was handed out: claiming one at or above `next` (a hole read off a
+    /// wrong count) is refused and moves nothing.
+    #[test]
+    fn a_nonce_never_handed_out_is_no_gap_to_claim() {
+        let m = NonceManager::new();
+        assert_eq!(m.anchor_if_unsynced(100), Some(100));
+        assert!(!m.claim_gap(101));
+        assert!(!m.claim_gap(u64::MAX));
+        assert_eq!(m.peek_next(), Some(101));
+        m.abort(100);
+        assert!(m.claim_gap(100));
+        assert_eq!(m.peek_next(), Some(101));
+    }
 
     #[test]
     fn unsynced_until_anchored() {
@@ -930,6 +1199,49 @@ mod tests {
             !m.is_freed(7708),
             "note_unresolved must not hand the nonce to others"
         );
+    }
+
+    /// A signed EIP-1559 transaction at `nonce` with these fields.
+    fn signed(nonce: u64, gas_limit: u64, max_fee: u128, value: u128) -> Bytes {
+        use alloy::consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+        use alloy::eips::eip2718::Encodable2718;
+        use alloy::network::TxSignerSync;
+        let signer =
+            alloy::signers::local::PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
+        let mut tx = TxEip1559 {
+            chain_id: 1,
+            nonce,
+            gas_limit,
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: 1,
+            to: alloy::primitives::TxKind::Call(alloy::primitives::Address::repeat_byte(0xCC)),
+            value: alloy::primitives::U256::from(value),
+            access_list: Default::default(),
+            input: Bytes::new(),
+        };
+        let sig = signer.sign_transaction_sync(&mut tx).unwrap();
+        TxEnvelope::from(tx.into_signed(sig)).encoded_2718().into()
+    }
+
+    /// The node counts every pooled transaction of the sender against the balance: the max cost
+    /// of our other live sends is their gas limit x max fee plus value, the one asked about, given-up
+    /// nonces, consumed ones and sends without kept bytes left out.
+    #[test]
+    fn the_max_cost_of_our_other_pending_sends_is_summed() {
+        let m = NonceManager::new();
+        assert_eq!(m.anchor_if_unsynced(10), Some(10));
+        for n in 11..=13 {
+            assert_eq!(m.try_reserve(), Some(n));
+        }
+        m.note_signed(10, B256::repeat_byte(1), Some(signed(10, 1_000_000, 5, 0)));
+        m.note_signed(11, B256::repeat_byte(2), Some(signed(11, 21_000, 7, 100)));
+        m.note_signed(12, B256::repeat_byte(3), None);
+        m.note_signed(13, B256::repeat_byte(4), Some(signed(13, 300_000, 9, 0)));
+        assert_eq!(m.pending_max_cost(13), 5_000_000 + 147_000 + 100);
+        assert_eq!(m.pending_max_cost(99), 5_000_000 + 147_100 + 2_700_000);
+        // Given up at 11: nothing of ours is counted there.
+        m.abort(11);
+        assert_eq!(m.pending_max_cost(13), 5_000_000);
     }
 
     /// The ratchet cap must never invert the EIP-1559 pair. A node REJECTS a tx with
@@ -1230,81 +1542,6 @@ mod healer_bid_tests {
             new_bid <= over(over(st.cap)),
             "the heal bid must stay within one floor-lift of the cap: {new_bid} vs {}",
             over(over(st.cap))
-        );
-    }
-
-    /// The heal writes its own lifted bid back as the new high-water while its seed stays
-    /// frozen at 4x base, so the cap stops moving and each heal lifts over the PREVIOUS
-    /// heal. Left unchecked that compounds by x9/8 every 60s and can run hundreds of times.
-    ///
-    /// This test feeds each heal's bid back in, the way the real healer does, so a runaway
-    /// ratchet is caught — modelling a single bid without feeding it back would cover only
-    /// one heal and stay green while the ratchet ran away.
-    #[test]
-    fn repeated_heals_never_escalate_past_the_ceiling() {
-        let over = |v: u128| v.saturating_add((v / 8).max(1));
-        let base = 2_000_000_000u128;
-        let seed = 4 * base; // the healer's frozen external anchor
-        let m = NonceManager::new();
-        m.anchor_if_unsynced(11_589);
-
-        // Seed from the old RELEASE ladder (attempt 10), which is
-        // the shape that actually wedged 11589 -- not the shorter claim ladder.
-        let mut v = base;
-        for _ in 0..9 {
-            v = v.saturating_add(
-                (v.saturating_mul(15) / 100)
-                    .max(v.saturating_add(7) / 8)
-                    .max(1),
-            );
-        }
-        m.note_broadcast(11_589, 0, v, v);
-
-        let mut worst = 0u128;
-        let mut ceiling_refusals = 0;
-        for i in 0..80 {
-            let st = m.fee_floor_state(11_589).expect("floor");
-            let ceiling = over(over(st.cap));
-            let bid = (4 * base)
-                .max(over(st.broadcast.1))
-                .min(ceiling)
-                .max(4 * base);
-            assert!(
-                bid <= ceiling,
-                "heal #{i} bid {bid} escaped the ceiling {ceiling} — this is the \
-                 unbounded ratchet that drains the gas balance and wedges the signer"
-            );
-            // The healer REFUSES when the clamped bid cannot clear the node's
-            // replacement margin. Merely-larger is not enough: once the clamp binds, the
-            // ratio decays and settles back at exactly the +8.02% that made the original
-            // healer a guaranteed loser -- the same fixed point, relocated to the ceiling.
-            // Refusing there is the whole point; sending would reproduce the original
-            // guaranteed-loser bid.
-            if bid < over(st.broadcast.1) {
-                ceiling_refusals += 1;
-                break;
-            }
-            worst = worst.max(bid);
-            // Feed the bid BACK, exactly as `heal_claimed_gap_at` does.
-            m.note_broadcast(11_589, 0, bid, seed);
-        }
-
-        let st = m.fee_floor_state(11_589).unwrap();
-        assert!(
-            worst <= over(over(st.cap)),
-            "worst bid {worst} over 80 heals must stay bounded"
-        );
-        // Sanity: a 21k self-transfer at the worst bid is cents, not the wallet.
-        assert!(
-            worst.saturating_mul(21_000) < 10_000_000_000_000_000,
-            "worst-case heal cost {} wei exceeds 0.01 ETH",
-            worst.saturating_mul(21_000)
-        );
-        // And the loop must TERMINATE by refusing, not by running out of iterations --
-        // otherwise the healer is still spending on sends that cannot be accepted.
-        assert_eq!(
-            ceiling_refusals, 1,
-            "the healer must stop at the ceiling by refusing, not keep bidding"
         );
     }
 

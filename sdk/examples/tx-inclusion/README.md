@@ -3,7 +3,10 @@
 An example witness builder (type 1, ABI v1) for the guest in `../../../reference/tx-inclusion/`:
 "the block whose hash is `B` holds transaction `h_j` at position `i_j`, for `j = 0..k`". A
 requester who knows some transactions' hashes and positions (from their receipts) has a miner prove
-that they really are in that Hemi block. The statement, the journal and `W` are documented in
+that they really are in the block whose hash is `B`. A proof says that and nothing more: not which
+chain `B` is a block of, not that it is canonical, not its number, not that a transaction succeeded
+and not who sent it. Read "What a proof means, and what a consumer contract must check" below
+before building on it. The statement, the journal and `W` are documented in
 `reference/tx-inclusion/statement/src/lib.rs`.
 
 | path | what |
@@ -29,6 +32,51 @@ the same words. A proof then exists only for exactly the requester's `B` and `(i
 static words only (`Statement::builder_params`). They bind nothing: the header does.
 
 **Capability 0** must be `evm-rpc/v1` for `chainId`, method set `state-read`.
+
+## What a proof means, and what a consumer contract must check
+
+A proof of this guest under this binding means exactly this: some bytes that hash to `B` have the
+form of a block header, and the trie under that header's `transactionsRoot` holds, at key
+`rlp(i_j)`, bytes that have the form of a transaction (legacy, type 1, 2, 3 or 4, or a deposit
+`0x7e`) and hash to `h_j`, for every pinned pair. When `B` is the hash of a block, those are that
+block's transactions at those positions. A proof does **not** mean:
+
+- **that `B` is a block of Hemi, or of any chain.** The guest knows a header by its hash alone
+  (anchor 1 of plan §8.5: the target's hash is pinned) and knows no chain. Anyone can write a header
+  over transactions of their own making and hash it, and that hash proves like a real block's: a
+  deposit carries no signature, and the signature of a signed transaction is not checked. The
+  `chainId` in `builderParams` tells the builder where to fetch; it is not in the journal.
+- **that `B` is canonical.** A block that was reorganised away proves the same way.
+- **the block's number, or its time.** The journal is the prefix, `schemeId`, `B`, `k` and the
+  `(i_j, h_j)` pairs. A contract cannot hold it against `blockhash(n)` unless it knows `n` from
+  somewhere it trusts.
+- **that the transaction succeeded.** A reverted transaction is in its block like any other. Its
+  status is in its receipt, which this statement does not read.
+- **who sent it.** The guest recovers no sender (the prelude has no sender recovery yet), and the
+  journal holds hashes only.
+
+So a contract that acts on such a proof must see to the rest itself.
+`hemiprove-abi/INTERACTION_GUIDE.md` §5 ("Callback") lists what every callback checks (the router
+as `msg.sender`, a job the contract submitted, the `programId` of the guest it audited, the proof
+system). This statement adds:
+
+1. **`B` comes from the consumer, never from a user.** `B` is whatever the requester pinned. Take
+   it from the `finalized` head of the chain you mean (on an OP Stack chain such as Hemi at least
+   `safe`, never the unsafe head), through a source the contract trusts. A consumer that lets a
+   user name `B`, or takes it from an unsafe head, attests whatever that user wrote into a header.
+2. **Inclusion is not success.** When the consumer's action depends on what the transaction did (a
+   payment made, a deposit taken), it needs the receipt too: the receipt at the same index under
+   the header's `receiptsRoot`, with its status. The prelude reads receipts and scheme 1 carries
+   their proofs, but that is another statement and another guest; this one accepts a reverted
+   transaction.
+3. **No sender is authenticated.** Do not credit or blame "the sender of `h_j`" on this proof: it
+   names none. A consumer that needs one works it out itself, from the transaction's bytes checked
+   against `h_j`, under a `B` it fixed as in item 1.
+4. **No block number.** If the height matters (a deadline, an ordering, a check against
+   `blockhash`), the consumer records it with `B` when it fixes `B`; the journal will not supply it.
+5. **The binding is the requester's own.** `journalFields` and `expectedJournalHash` from
+   `Statement`, with the journal-prefix marker, never from a prover's journal: the proof answers
+   only the question the header pins.
 
 ## What the builder does
 
