@@ -4796,20 +4796,54 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 write_message(&mut stdout, &resp)?;
             }
 
-            WorkerCommand::Execute {
-                request_id,
-                elf,
-                input_data,
-                // NOT used on the SP1 sizing path: deriving SP1's vkey needs `setup`,
-                // which is ~minutes on CPU and would blow the host's measure watchdog. The binding is
-                // enforced host-side (registry byte-binding → measure-ELF == prove-ELF) and on the
-                // prove path's vkey gate instead. See `run_execute_sp1`.
-                program_id: _,
-                // risc0's segment size; SP1 shards on its own.
-                po2: _,
-                // The depth of the pre-claim provability check the host chose (`provability`).
-                sp1_check,
-            } => {
+            // A measurement, and a deep check (protocol 26), which executes the job again with the
+            // deeper layers of the check the host sized for it: one path, but for what the check
+            // runs.
+            cmd @ (WorkerCommand::Execute { .. } | WorkerCommand::Sp1DeepCheck { .. }) => {
+                let (request_id, elf, input_data, check) = match cmd {
+                    WorkerCommand::Execute {
+                        request_id,
+                        elf,
+                        input_data,
+                        // NOT used on the SP1 sizing path: deriving SP1's vkey needs `setup`,
+                        // which is ~minutes on CPU and would blow the host's measure watchdog. The
+                        // binding is enforced host-side (registry byte-binding → measure-ELF ==
+                        // prove-ELF) and on the prove path's vkey gate instead. See
+                        // `run_execute_sp1`.
+                        program_id: _,
+                        // risc0's segment size; SP1 shards on its own.
+                        po2: _,
+                        // The measurement's layers of the pre-claim provability check
+                        // (`provability`).
+                        sp1_check,
+                    } => (
+                        request_id,
+                        elf,
+                        input_data,
+                        provability::CheckOpts::measurement(sp1_check),
+                    ),
+                    WorkerCommand::Sp1DeepCheck {
+                        request_id,
+                        elf,
+                        input_data,
+                        request,
+                    } => {
+                        tracing::info!(
+                            "Sp1DeepCheck request {request_id}: precompile check {}, full check \
+                             under {} CPU-s with {} records",
+                            request.precompile_check,
+                            request.full_check_cpu_secs,
+                            request.full_check_records
+                        );
+                        (
+                            request_id,
+                            elf,
+                            input_data,
+                            provability::CheckOpts::with_layers(request),
+                        )
+                    }
+                    _ => unreachable!("matched above"),
+                };
                 // Real cycle measurement for SP1, matching risc0's Execute arm, so the miner sizes
                 // SP1 jobs on a measured count rather than the submitter-declared `expectedCycles`.
                 // Runs on the CPU executor (no gpu-server), built once per worker: by the host's
@@ -4886,12 +4920,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 // builder above is wrapped to avoid. Contain the attacker-data path too: a caught
                 // panic is a property of the job (InvalidInput), not of this worker.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_execute_sp1(
-                        cpu,
-                        &elf,
-                        &input_data,
-                        &provability::CheckOpts::from_env(sp1_check.clone()),
-                    )
+                    run_execute_sp1(cpu, &elf, &input_data, &check)
                 }));
                 match outcome {
                     Ok(Ok((cycles, journal, duration_secs, peak_host_bytes, check))) => {
@@ -5709,8 +5738,9 @@ fn run_execute_sp1(
         context.max_cycles(limit);
     }
     // The pre-claim provability check, in this same execution: the shape pass at every tier a card
-    // of this host may step down to, completeness, the final-state memory check, the precompile
-    // check and the full check at the depth and caps the host chose (`provability`).
+    // of this host may step down to, completeness and the final-state memory check; in a deep check
+    // also the precompile check and the full check at the depth and caps the host chose
+    // (`provability`).
     provability::request_check(&mut context, check);
     let context = context.build();
     let runtime = sizing_runtime()?;
@@ -8955,7 +8985,7 @@ mod pk_cache_tests {
             cpu,
             elf,
             &input,
-            &super::provability::CheckOpts::from_env(None),
+            &super::provability::CheckOpts::measurement(None),
         )
         .expect("executing a valid guest must succeed and yield a cycle count");
         assert!(
@@ -8990,7 +9020,7 @@ mod pk_cache_tests {
             cpu,
             super::FIBONACCI_SP1_GUEST_ELF,
             &1000u32.to_le_bytes(),
-            &super::provability::CheckOpts::from_env(None),
+            &super::provability::CheckOpts::measurement(None),
         )
         .unwrap();
     }
@@ -9019,9 +9049,57 @@ mod pk_cache_tests {
                 cpu,
                 elf,
                 &input.to_le_bytes(),
-                &super::provability::CheckOpts::from_env(None),
+                &super::provability::CheckOpts::measurement(None),
             ) {
                 panic!("{name}({input}) was refused: {e:#}");
+            }
+        }
+    }
+
+    /// The deep check (protocol 26) passes the embedded guests too: the precompile layer on every
+    /// one, and the full check on the guests whose precompile calls the prover cuts into shards of
+    /// their own (sha256, keccak, bigint), whose records the fork builds in the async runtime: given
+    /// a thread count it built them on a pool of its own, where they panicked, and every such job
+    /// that reached the full check was refused as unprovable (`CheckOpts::provability_opts`).
+    #[test]
+    fn the_deep_check_passes_the_embedded_guests() {
+        if super::FIBONACCI_SP1_GUEST_ELF.is_empty() {
+            eprintln!("skipping: the guest ELFs are stubbed (SP1_SKIP_PROGRAM_BUILD)");
+            return;
+        }
+        use zkminer_prover_protocol::sp1_check::Sp1DeepCheckRequest;
+        let cpu = test_cpu_prover();
+        let deep = |full: bool| {
+            super::provability::CheckOpts::with_layers(Sp1DeepCheckRequest {
+                precompile_check: !full,
+                full_check_cpu_secs: if full { 100_000 } else { 0 },
+                full_check_records: 2,
+                threads: 4,
+                ..Default::default()
+            })
+        };
+        for (name, elf, input, full) in [
+            (
+                "sha256-chain",
+                super::SHA256_CHAIN_SP1_GUEST_ELF,
+                10u32,
+                true,
+            ),
+            ("zkop-mix", super::ZKOP_MIX_SP1_GUEST_ELF, 2, true),
+            ("bigint-mul", super::BIGINT_MUL_SP1_GUEST_ELF, 64, false),
+            ("ecdsa-verify", super::ECDSA_VERIFY_SP1_GUEST_ELF, 8, false),
+            ("zkop-mix", super::ZKOP_MIX_SP1_GUEST_ELF, 20, false),
+        ] {
+            match super::run_execute_sp1(cpu, elf, &input.to_le_bytes(), &deep(full)) {
+                Ok((_, _, _, _, s)) => {
+                    assert!(s.deep.is_none(), "{name}: a deep check prices nothing");
+                    if full {
+                        assert!(s.fully_checked(), "{name}({input}): {s:?}");
+                    } else {
+                        assert!(s.precompile_checked, "{name}({input}): {s:?}");
+                    }
+                }
+                Err(e) => panic!("{name}({input}) was refused by the deep check: {e:#}"),
             }
         }
     }
@@ -9064,7 +9142,7 @@ mod pk_cache_tests {
             cpu,
             &interleave,
             &300u32.to_le_bytes(),
-            &super::provability::CheckOpts::from_env(None),
+            &super::provability::CheckOpts::measurement(None),
         )
         .unwrap();
         assert_eq!(measured, super::sp1_proving_cost(&precompiles));
@@ -9176,7 +9254,7 @@ mod pk_cache_tests {
             test_cpu_prover(),
             super::FIBONACCI_SP1_GUEST_ELF,
             &[],
-            &super::provability::CheckOpts::from_env(None),
+            &super::provability::CheckOpts::measurement(None),
         )
         .expect_err("a guest that panicked was measured clean");
         assert!(

@@ -615,11 +615,12 @@ mod execute {
         }
         // The pre-claim provability check, as on the measure path (`run_execute_sp1`), at the tiers
         // this process was started with (every tier, when the launcher passed none): the notes,
-        // completeness, the shape pass, the final-state memory check and the precompile check up
-        // to a cap this sandbox holds. The full check is the measure path's: its records do not fit
-        // beside a guest in this sandbox.
-        let check = crate::provability::CheckOpts::from_env(Some(
-            zkminer_prover_protocol::sp1_check::Sp1CheckRequest {
+        // completeness, the shape pass, the final-state memory check, and the precompile check
+        // (on the measure path a deep check's) in this same execution, up to a cap this sandbox
+        // holds. No full check: its records do not fit beside a guest in this sandbox.
+        let check = crate::provability::CheckOpts::with_layers(
+            zkminer_prover_protocol::sp1_check::Sp1DeepCheckRequest {
+                precompile_check: true,
                 precompile_event_cap: zkminer_prover_protocol::sp1_check::precompile_event_cap(
                     PRECOMPILE_CHECK_CPU_SECS,
                     PRECOMPILE_CHECK_BYTES,
@@ -629,7 +630,7 @@ mod execute {
                 full_check_cpu_secs: 0,
                 ..Default::default()
             },
-        ));
+        );
         crate::provability::request_check(&mut context, &check);
         let started = std::time::Instant::now();
         let context = context.build();

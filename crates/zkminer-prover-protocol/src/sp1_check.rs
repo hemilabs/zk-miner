@@ -8,9 +8,12 @@
 //!   of this host can step down to, not only the tier it starts at. The measure workers are
 //!   server-less and do not know the cards, so the dispatcher hands them the union over its SP1
 //!   cards ([`SP1_CHECK_TIERS_ENV`]).
-//! - **The depth of the check and what it found** ([`Sp1CheckRequest`], [`Sp1CheckSummary`]): the
-//!   host sizes each job's check by predicted CPU and memory (never by gas), and reads back whether
-//!   the full check ran, so its claim decision knows what was checked.
+//! - **The check's two phases and what they found** ([`Sp1CheckRequest`], [`Sp1DeepCheckRequest`],
+//!   [`Sp1CheckSummary`]): every measurement runs the cheap layers, whose memory is small and fixed,
+//!   and prices the deeper ones from its shape plan ([`DeepPrediction`]); the host runs those, for
+//!   the jobs its gating policy routes to them, in a deep check of their own whose memory, CPU and
+//!   wall time it sizes from that price (never from gas), and reads back what ran, so its claim
+//!   decision knows what was checked.
 //! - **The typed failure cause** an SP1 server reports for a failed proof (`failure-cause-v1`): a
 //!   closed table of `(cause, stage)`, matched by whole-string equality only. The prove worker maps
 //!   a cause to an [`ErrorKind`] ([`error_kind_for`]); nothing classifies a proof failure by
@@ -109,14 +112,15 @@ pub fn parse_tiers(raw: Option<&str>) -> Vec<u64> {
     }
 }
 
-/// The CPU-seconds the precompile layer spends per precompile event at most: the emulated memory
-/// rows of each event, not the precompile's own rows, are its cost (about 1.4-1.7 CPU-ms an event
-/// for the U256, BLS12-381 and secp256k1 codes, measured at the release flags). Gas does not price
-/// it: a few million gas of precompile calls can cost minutes of CPU here.
+/// The CPU-seconds the precompile layer spends per checked precompile event at most: the emulated
+/// memory rows of each event, not the precompile's own rows, are its cost (about 1.4-1.7 CPU-ms an
+/// event for the U256, BLS12-381 and secp256k1 codes, measured at the release flags). Gas does not
+/// price it: a few million gas of precompile calls can cost minutes of CPU here.
 pub const PRECOMPILE_CHECK_CPU_SECS_PER_EVENT: f64 = 1.7e-3;
 
-/// The memory the precompile layer holds per precompile event at most (its pending record: about
-/// 57-64 KB an event, measured).
+/// The memory the precompile layer holds per checked precompile event at most (its pending record:
+/// about 57-64 KB an event, measured). The fork flushes the pending record only every 2^20 rows of
+/// the codes' own chips, so below that the whole run's checked events are held at once.
 pub const PRECOMPILE_CHECK_BYTES_PER_EVENT: u64 = 64 * 1024;
 
 /// The precompile event cap that keeps the precompile layer within `cpu_secs` of CPU and
@@ -133,45 +137,42 @@ pub fn precompile_event_cap(cpu_secs: u32, max_bytes: u64, hard_cap: u64) -> u64
     }
 }
 
-/// What the full check holds beside its records: the program, the precompile artifacts, the
-/// shape plan (about 1.5 GB, measured at 402M).
+/// What the full check holds beside its records: the second execution, the precompile artifacts,
+/// the shape plan (about 1.5 GB, measured at 402M).
 pub const FULL_CHECK_BASE_BYTES: u64 = 3 * 512 * 1024 * 1024;
 
-/// The most the full check holds at once with `records` shard records in flight at element
-/// threshold `tier`: each record and its traces take about 12 bytes a cell, and no shard exceeds
-/// the tier. A bound by the tier alone, known before the job runs.
-pub fn full_check_peak_bytes(records: u8, tier: u64) -> u64 {
-    FULL_CHECK_BASE_BYTES.saturating_add(
-        u64::from(records.max(1))
-            .saturating_mul(tier)
-            .saturating_mul(12),
-    )
+/// What one shard record of the full check holds with its traces, at most, at element threshold
+/// `tier`: about 12 bytes a cell (the fork's `predict`), and no shard exceeds the tier. A bound by
+/// the tier alone, for a job whose plan is not known.
+pub fn full_check_record_bytes_at(tier: u64) -> u64 {
+    tier.saturating_mul(12)
 }
 
-/// What an SP1 measurement's provability check runs: the host's per-job choice
-/// (`WorkerCommand::Execute::sp1_check`, v25), from its gating policy (`[prover.sp1_preclaim]`).
-/// Every SP1 measurement runs the executor's notes, completeness, the shape pass at
-/// [`SP1_CHECK_TIERS_ENV`]'s tiers and the final-state memory check whatever this says.
+/// The most the full check holds at once with `records` shard records in flight, each holding at
+/// most `record_bytes` ([`DeepPrediction::full_check_record_bytes`], or
+/// [`full_check_record_bytes_at`] of a tier).
+pub fn full_check_peak_bytes(records: u8, record_bytes: u64) -> u64 {
+    FULL_CHECK_BASE_BYTES.saturating_add(u64::from(records.max(1)).saturating_mul(record_bytes))
+}
+
+/// What an SP1 measurement's provability check runs (`WorkerCommand::Execute::sp1_check`): the
+/// measurement's layers, which every SP1 measurement runs whatever this says, in its one execution:
+/// the executor's notes, completeness, the shape pass at [`SP1_CHECK_TIERS_ENV`]'s tiers and the
+/// final-state memory check. They hold little beside the guest, a fixed amount the host charges
+/// every measurement. The deeper layers (the precompile check, the full check) do not run here:
+/// the measurement prices them from its shape plan ([`DeepPrediction`]), and the host runs them,
+/// when its gating policy routes the job to them, in a deep check of their own
+/// ([`Sp1DeepCheckRequest`]) under a reservation sized from that price (protocol 26).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Sp1CheckRequest {
-    /// Check every precompile code, the hash codes (SHA-256, Keccak, Poseidon2) too; else only the
-    /// field-arithmetic ones (the executor's notes range-check the hashes' words exactly).
+    /// The precompile codes a deep check would check, the hash codes (SHA-256, Keccak, Poseidon2)
+    /// too; else only the field-arithmetic ones (the executor's notes range-check the hashes' words
+    /// exactly). What the prediction counts.
     pub all_precompile_codes: bool,
-    /// Count the checked precompile events' local interactions too.
-    pub interactions: bool,
-    /// Stop the precompile layer past this many events (0: no cap); see [`precompile_event_cap`].
-    pub precompile_event_cap: u64,
     /// The shape pass's cap on core shards per tier (a refusal above it).
     pub max_core_shards: u32,
-    /// Threads the check's replays and its full check may use; 0: every logical CPU.
+    /// Threads the check's replays may use; 0: every logical CPU.
     pub threads: u32,
-    /// Run the full check (every chip of every planned shard, traced on the CPU and checked against
-    /// the whole AIR, the LogUp balance and the chain across shards) when its predicted cost is at
-    /// most this many CPU-seconds; 0: do not run it. Above the cap it does not run, and the summary
-    /// says so ([`FullCheckOutcome::OverCap`]).
-    pub full_check_cpu_secs: u32,
-    /// Shard records the full check holds at once (memory against wall time).
-    pub full_check_records: u8,
 }
 
 /// The standard depth's precompile event cap when the host names none.
@@ -184,6 +185,46 @@ impl Default for Sp1CheckRequest {
     fn default() -> Self {
         Self {
             all_precompile_codes: false,
+            max_core_shards: SP1_CHECK_SHARD_CAP,
+            threads: 0,
+        }
+    }
+}
+
+/// What an SP1 deep check runs (`WorkerCommand::Sp1DeepCheck`, protocol 26): the job executed again
+/// with the measurement's layers, and the deeper ones this asks for, under a reservation the host
+/// sized from the measurement's [`DeepPrediction`] ([`Self::peak_bytes`]). A layer it asks for that
+/// does not run refuses the job, as in the measurement.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Sp1DeepCheckRequest {
+    /// Run the precompile check.
+    pub precompile_check: bool,
+    /// Check every precompile code, the hash codes too; else only the field-arithmetic ones.
+    pub all_precompile_codes: bool,
+    /// Count the checked precompile events' local interactions too.
+    pub interactions: bool,
+    /// Stop the precompile layer past this many events of the codes it checks (0: no cap); see
+    /// [`precompile_event_cap`]. A deep check sets it to the events the measurement saw, so a run
+    /// that makes more than its reservation was sized for stops instead of growing past it.
+    pub precompile_event_cap: u64,
+    /// The shape pass's cap on core shards per tier (a refusal above it).
+    pub max_core_shards: u32,
+    /// Threads the replays and the full check may use; 0: every logical CPU.
+    pub threads: u32,
+    /// Run the full check (every chip of every planned shard, traced on the CPU and checked against
+    /// the whole AIR, the LogUp balance and the chain across shards) when its predicted cost is at
+    /// most this many CPU-seconds; 0: do not run it. Above the cap it does not run, and the summary
+    /// says so ([`FullCheckOutcome::OverCap`]).
+    pub full_check_cpu_secs: u32,
+    /// Shard records the full check holds at once (memory against wall time).
+    pub full_check_records: u8,
+}
+
+impl Default for Sp1DeepCheckRequest {
+    fn default() -> Self {
+        Self {
+            precompile_check: false,
+            all_precompile_codes: false,
             interactions: false,
             precompile_event_cap: SP1_CHECK_EVENT_CAP,
             max_core_shards: SP1_CHECK_SHARD_CAP,
@@ -194,23 +235,65 @@ impl Default for Sp1CheckRequest {
     }
 }
 
-impl Sp1CheckRequest {
-    /// The most memory this check may add to its measurement, on a host whose largest checked tier
-    /// is `largest_tier`: the precompile layer's at its event cap, or the full check's, whichever is
-    /// more (the full check starts after the precompile layer has ended).
-    pub fn peak_bytes(&self, largest_tier: u64) -> u64 {
-        let precompile = if self.precompile_event_cap == 0 {
-            SP1_CHECK_EVENT_CAP
+impl Sp1DeepCheckRequest {
+    /// Whether it asks for any layer the measurement does not run.
+    pub fn asks_deep_layers(&self) -> bool {
+        self.precompile_check || self.full_check_cpu_secs > 0
+    }
+
+    /// The most this check may hold beyond the measurement's layers, for a job the measurement
+    /// priced as `prediction`: the precompile layer's at the events it checks, or the full check's,
+    /// whichever is more (the full check runs on a second execution, after the precompile layer has
+    /// ended).
+    pub fn peak_bytes(&self, prediction: &DeepPrediction) -> u64 {
+        let precompile = if self.precompile_check {
+            prediction.precompile_peak_bytes()
         } else {
-            self.precompile_event_cap
-        }
-        .saturating_mul(PRECOMPILE_CHECK_BYTES_PER_EVENT);
+            0
+        };
         let full = if self.full_check_cpu_secs > 0 {
-            full_check_peak_bytes(self.full_check_records, largest_tier)
+            prediction.full_check_peak_bytes(self.full_check_records)
         } else {
             0
         };
         precompile.max(full)
+    }
+}
+
+/// What a measurement predicts the deeper layers of the check cost for its job, from its shape plan
+/// at the tier the full check runs at (the largest checked) and the fork's cost model: what the host
+/// sizes a deep check's reservation, CPU budget and wall time from.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeepPrediction {
+    /// Precompile events the run makes, every code.
+    pub precompile_events: u64,
+    /// Of them, the events of the codes a deep check checks
+    /// ([`Sp1CheckRequest::all_precompile_codes`]): what the precompile layer holds, costs and
+    /// counts against its cap.
+    pub checked_precompile_events: u64,
+    /// The element threshold the full check would run at.
+    pub full_check_tier: u64,
+    /// The full check's predicted CPU-seconds.
+    pub full_check_cpu_secs: f64,
+    /// What one shard record of the full check would hold with its traces.
+    pub full_check_record_bytes: u64,
+}
+
+impl DeepPrediction {
+    /// The precompile layer's predicted CPU-seconds.
+    pub fn precompile_cpu_secs(&self) -> f64 {
+        self.checked_precompile_events as f64 * PRECOMPILE_CHECK_CPU_SECS_PER_EVENT
+    }
+
+    /// What the precompile layer would hold at most.
+    pub fn precompile_peak_bytes(&self) -> u64 {
+        self.checked_precompile_events
+            .saturating_mul(PRECOMPILE_CHECK_BYTES_PER_EVENT)
+    }
+
+    /// What the full check would hold at most with `records` shard records in flight.
+    pub fn full_check_peak_bytes(&self, records: u8) -> u64 {
+        full_check_peak_bytes(records, self.full_check_record_bytes)
     }
 }
 
@@ -238,13 +321,14 @@ pub struct TierArea {
     pub area: u64,
 }
 
-/// What an SP1 measurement's provability check found, beside its verdict (a refusal is an error
-/// of the measurement; a summary comes only with a measurement that passed every layer that ran).
+/// What an SP1 check found, beside its verdict (a refusal is an error of the measurement or of the
+/// deep check; a summary comes only with a run that passed every layer that ran).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Sp1CheckSummary {
     /// What a verdict of this check holds for: the worker's build (the crate's version and the
     /// SP1 fork commit, which fixes the executor's notes and the precondition table they are kept
-    /// in step with) and a digest of the check's options. Empty: not to be cached.
+    /// in step with) and a digest of the check's options. The same for a measurement and a deep
+    /// check of the same options. Empty: not to be cached.
     pub identity: String,
     /// The precompile layer stopped at its event cap: the events past it were not checked.
     pub precompile_capped: bool,
@@ -260,6 +344,10 @@ pub struct Sp1CheckSummary {
     pub full_check_secs: f64,
     /// The threads it was given.
     pub threads: u32,
+    /// The precompile layer ran over every event the run made and passed.
+    pub precompile_checked: bool,
+    /// A measurement's price of the deeper layers (protocol 26); `None` from a deep check.
+    pub deep: Option<DeepPrediction>,
 }
 
 impl Sp1CheckSummary {
@@ -614,26 +702,58 @@ mod tests {
         assert_eq!(precompile_event_cap(0, 0, 0), 1);
     }
 
+    fn prediction(checked: u64, record_bytes: u64) -> DeepPrediction {
+        DeepPrediction {
+            precompile_events: checked * 2,
+            checked_precompile_events: checked,
+            full_check_tier: 402_653_184,
+            full_check_cpu_secs: 100.0,
+            full_check_record_bytes: record_bytes,
+        }
+    }
+
     #[test]
-    fn a_requests_memory_is_bounded_by_its_caps_and_tier() {
-        let standard = Sp1CheckRequest {
-            precompile_event_cap: 100_000,
+    fn a_deep_checks_memory_is_sized_from_the_measurements_prediction() {
+        let p = prediction(100_000, full_check_record_bytes_at(402_653_184));
+        // Nothing asked: nothing beyond the measurement's layers.
+        let none = Sp1DeepCheckRequest::default();
+        assert!(!none.asks_deep_layers());
+        assert_eq!(none.peak_bytes(&p), 0);
+        // The precompile layer: its checked events, not every event.
+        let pre = Sp1DeepCheckRequest {
+            precompile_check: true,
             ..Default::default()
         };
+        assert!(pre.asks_deep_layers());
         assert_eq!(
-            standard.peak_bytes(402_653_184),
+            pre.peak_bytes(&p),
             100_000 * PRECOMPILE_CHECK_BYTES_PER_EVENT
         );
-        let full = Sp1CheckRequest {
-            precompile_event_cap: 1_000,
+        assert!((p.precompile_cpu_secs() - 170.0).abs() < 1e-6);
+        // The full check: the base and each record in flight; two at 402M about 11.2 GB, one about
+        // 6.3 GB, both under the 12 GiB the check was once charged on every measurement.
+        let full = |records| Sp1DeepCheckRequest {
             full_check_cpu_secs: 150,
-            full_check_records: 2,
+            full_check_records: records,
             ..Default::default()
         };
-        // Two records at 402M: about 9.7 GB, and the base.
-        let bytes = full.peak_bytes(402_653_184);
-        assert_eq!(bytes, FULL_CHECK_BASE_BYTES + 2 * 402_653_184 * 12);
-        assert!(bytes < 12 * GIB, "{bytes}");
+        let two = full(2).peak_bytes(&p);
+        assert_eq!(two, FULL_CHECK_BASE_BYTES + 2 * 402_653_184 * 12);
+        assert!(two < 12 * GIB, "{two}");
+        let one = full(1).peak_bytes(&p);
+        assert_eq!(one, FULL_CHECK_BASE_BYTES + 402_653_184 * 12);
+        // A small job's records are its own shards' size, not the tier's.
+        let small = prediction(0, 50_000_000 * 12);
+        assert_eq!(
+            full(2).peak_bytes(&small),
+            FULL_CHECK_BASE_BYTES + 2 * 50_000_000 * 12
+        );
+        // Both asked: the larger, as they do not overlap.
+        let both = Sp1DeepCheckRequest {
+            precompile_check: true,
+            ..full(2)
+        };
+        assert_eq!(both.peak_bytes(&p), two.max(pre.peak_bytes(&p)));
     }
 
     #[test]
@@ -660,6 +780,8 @@ mod tests {
             check_secs: 2.0,
             full_check_secs: 0.0,
             threads: 16,
+            precompile_checked: false,
+            deep: Some(prediction(0, 1)),
         };
         assert!(!s.fully_checked());
         assert!(s.worst_tier_ratio() > 50.0);

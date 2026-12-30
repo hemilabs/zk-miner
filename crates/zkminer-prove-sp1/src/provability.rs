@@ -1,11 +1,14 @@
 //! The SP1 fork's pre-claim provability check and its typed proof failures, as this worker uses
 //! them (`sp1_sdk::provability`).
 //!
-//! **The check** rides the measurement's own execution (`SP1ContextBuilder::provability_check`):
-//! the executor's notes, completeness, the shape pass at every tier a card of this host may prove
-//! the job at ([`SP1_CHECK_TIERS_ENV`]), the final-state memory check, the precompile check at the
-//! depth and event cap the host chose, and the full check of every shard when its predicted cost
-//! is under the host's cap. [`read_report`] turns the fork's report into this worker's verdict:
+//! **The check** comes in two phases. The measurement's own execution
+//! (`SP1ContextBuilder::provability_check`) runs the cheap layers: the executor's notes,
+//! completeness, the shape pass at every tier a card of this host may prove the job at
+//! ([`SP1_CHECK_TIERS_ENV`]) and the final-state memory check, whose memory beside the guest is
+//! small and fixed; and it prices the deeper layers from its shape plan (`DeepPrediction`). A deep
+//! check (`WorkerCommand::Sp1DeepCheck`) executes the job again with the deeper layers the host
+//! asked for: the precompile check, and the full check of every shard when its predicted cost is
+//! under the host's cap. [`read_report`] turns the fork's report into this worker's verdict:
 //! - any refusal of a layer is a refusal of the job, before any claim, with the layer's typed
 //!   reason; so is a layer that was asked for and did not run, and a report that is missing (the
 //!   check fails closed: what was not checked does not pass);
@@ -27,56 +30,97 @@ use std::sync::Mutex;
 
 use sp1_sdk::provability as fork;
 use zkminer_prover_protocol::sp1_check::{
-    parse_tiers, proving_settings, settings_outside_check, FailureCause, FailureStage,
-    FullCheckOutcome, ProvingFailure, Sp1CheckRequest, Sp1CheckSummary, TierArea,
-    FAILURE_CAUSE_CAPABILITY, SP1_CHECK_TIERS_ENV,
+    parse_tiers, proving_settings, settings_outside_check, DeepPrediction, FailureCause,
+    FailureStage, FullCheckOutcome, ProvingFailure, Sp1CheckRequest, Sp1CheckSummary,
+    Sp1DeepCheckRequest, TierArea, FAILURE_CAUSE_CAPABILITY, SP1_CHECK_TIERS_ENV,
 };
 
-/// What one measurement asks the fork's provability check to run.
+/// What one execution asks the fork's provability check to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CheckOpts {
     /// Element thresholds the shape pass replays the splicer at: every tier a card of this host
     /// may prove the job at, step-downs included ([`SP1_CHECK_TIERS_ENV`]).
     pub tiers: Vec<u64>,
-    /// The depth and bounds the host chose for this job (`Execute::sp1_check`), or the standard
-    /// depth when it named none.
-    pub request: Sp1CheckRequest,
+    /// The layers beyond the measurement's that run, and their bounds: none in a measurement, the
+    /// host's choice in a deep check (`WorkerCommand::Sp1DeepCheck`).
+    pub depth: Sp1DeepCheckRequest,
+    /// A measurement: it prices the deeper layers for the host (`Sp1CheckSummary::deep`).
+    pub measurement: bool,
 }
 
 impl CheckOpts {
-    /// The tiers this worker was started with, at `request`'s depth (the standard one for `None`).
-    pub(crate) fn from_env(request: Option<Sp1CheckRequest>) -> Self {
+    /// A measurement's check (`Execute::sp1_check`; `None`: the standard one) at the tiers this
+    /// worker was started with: the measurement's layers only, the precompile check and the full
+    /// check left to a deep check.
+    pub(crate) fn measurement(request: Option<Sp1CheckRequest>) -> Self {
+        let r = request.unwrap_or_default();
         Self {
             tiers: parse_tiers(std::env::var(SP1_CHECK_TIERS_ENV).ok().as_deref()),
-            request: request.unwrap_or_default(),
+            depth: Sp1DeepCheckRequest {
+                precompile_check: false,
+                all_precompile_codes: r.all_precompile_codes,
+                interactions: false,
+                precompile_event_cap: 0,
+                max_core_shards: r.max_core_shards,
+                threads: r.threads,
+                full_check_cpu_secs: 0,
+                full_check_records: Sp1DeepCheckRequest::default().full_check_records,
+            },
+            measurement: true,
+        }
+    }
+
+    /// A check with the deeper layers `depth` asks for beside the measurement's, at the tiers this
+    /// worker was started with: a deep check's, or the witness execute's (whose sandbox holds the
+    /// precompile layer up to a cap of its own).
+    pub(crate) fn with_layers(depth: Sp1DeepCheckRequest) -> Self {
+        Self {
+            tiers: parse_tiers(std::env::var(SP1_CHECK_TIERS_ENV).ok().as_deref()),
+            depth,
+            measurement: false,
         }
     }
 
     /// The threads the check runs on: the request's, else every logical CPU.
     pub(crate) fn threads(&self) -> usize {
-        match self.request.threads {
+        match self.depth.threads {
             0 => std::thread::available_parallelism().map_or(4, |n| n.get()),
             n => n as usize,
         }
     }
 
+    /// The precompile check a run of these codes and interactions does when it runs.
+    fn precompile_check_when_run(&self) -> fork::PrecompileCheck {
+        if self.depth.interactions {
+            fork::PrecompileCheck::ConstraintsAndInteractions
+        } else {
+            fork::PrecompileCheck::Constraints
+        }
+    }
+
+    /// The precompile codes it checks.
+    fn codes(&self) -> fork::PrecompileCodes {
+        if self.depth.all_precompile_codes {
+            fork::PrecompileCodes::All
+        } else {
+            fork::PrecompileCodes::FieldArithmetic
+        }
+    }
+
     /// The fork's options for this check.
     pub(crate) fn provability_opts(&self) -> fork::ProvabilityOpts {
-        let r = &self.request;
+        let r = &self.depth;
         fork::ProvabilityOpts {
             tiers: self.tiers.clone(),
             max_core_shards: u64::from(r.max_core_shards.max(1)),
-            precompile_check: if r.interactions {
-                fork::PrecompileCheck::ConstraintsAndInteractions
+            precompile_check: if r.precompile_check {
+                self.precompile_check_when_run()
             } else {
-                fork::PrecompileCheck::Constraints
+                fork::PrecompileCheck::Off
             },
-            precompile_codes: if r.all_precompile_codes {
-                fork::PrecompileCodes::All
-            } else {
-                fork::PrecompileCodes::FieldArithmetic
-            },
-            precompile_event_cap: (r.precompile_event_cap > 0).then_some(r.precompile_event_cap),
+            precompile_codes: self.codes(),
+            precompile_event_cap: (r.precompile_check && r.precompile_event_cap > 0)
+                .then_some(r.precompile_event_cap),
             notes: true,
             full_constraints: r.full_check_cpu_secs > 0,
             full_check: fork::FullCheckSetting {
@@ -88,23 +132,31 @@ impl CheckOpts {
                 dependencies_in_trace: true,
                 records_in_flight: usize::from(r.full_check_records.max(1)),
             },
-            threads: Some(self.threads()),
+            // Not with the full check: given a thread count, the fork builds each shard's record on
+            // a pool of its own, outside the async runtime its in-memory artifact client needs, and
+            // a precompile shard's record then panics ("no reactor running"), which reads as a
+            // refusal of a provable job. Without one it builds them where the runtime is, and
+            // traces on the process's pool, every logical CPU (the measure worker's whole process
+            // runs below the proofs' priority).
+            threads: (r.full_check_cpu_secs == 0).then(|| self.threads()),
             ..Default::default()
         }
     }
 
     /// What a verdict of this check holds for (`Sp1CheckSummary::identity`): this worker's build
     /// (its version and the SP1 fork commit) and a digest of the fork's options that decide what a
-    /// layer checks (the tiers, the codes, the layers' settings). Left out: the threads, and the
-    /// caps and the full check's switch, which decide whether a layer runs, which the summary says
-    /// itself. Empty when the build does not know its fork commit: such a verdict is not to be
-    /// cached.
+    /// layer checks when it runs (the tiers, the codes, the layers' settings). Left out: the
+    /// threads, and the switches and caps that decide whether a layer runs, which the summary says
+    /// itself; so a measurement and a deep check of the same work and options share it, and the
+    /// host keeps a deep check's verdict under the key its measurement looks up. Empty when the
+    /// build does not know its fork commit: such a verdict is not to be cached.
     pub(crate) fn identity(&self) -> String {
         if crate::WORKER_VERSION.ends_with("unknown") {
             return String::new();
         }
         let mut opts = self.provability_opts();
         opts.threads = None;
+        opts.precompile_check = self.precompile_check_when_run();
         opts.precompile_event_cap = None;
         opts.full_constraints = false;
         opts.full_check.cpu_secs_cap = None;
@@ -116,6 +168,40 @@ impl CheckOpts {
         let digest = sha2::Sha256::digest(&bytes);
         let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
         format!("{}/{hex}", crate::WORKER_VERSION)
+    }
+
+    /// What the deeper layers would cost for the job `report` planned: its precompile events (every
+    /// code, and the codes these options check) and the fork's price of the full check at the
+    /// largest planned tier, with one record in flight. `None` without a plan at that tier, which
+    /// the host reads as nothing known (not checked).
+    fn predict(&self, report: &fork::ProvabilityReport) -> Option<DeepPrediction> {
+        let plan = report
+            .tier_plans
+            .iter()
+            .filter(|p| p.error.is_none())
+            .max_by_key(|p| p.element_threshold)?;
+        let codes = self.codes();
+        let (all, checked) =
+            plan.precompiles
+                .iter()
+                .fold((0u64, 0u64), |(all, checked), (code, events, _)| {
+                    (
+                        all.saturating_add(*events),
+                        if codes.checks(*code) {
+                            checked.saturating_add(*events)
+                        } else {
+                            checked
+                        },
+                    )
+                });
+        let full = fork::predict(plan, &fork::CostModel::default(), 1);
+        Some(DeepPrediction {
+            precompile_events: all,
+            checked_precompile_events: checked,
+            full_check_tier: plan.element_threshold,
+            full_check_cpu_secs: full.cpu_secs.max(0.0),
+            full_check_record_bytes: full.peak_bytes,
+        })
     }
 }
 
@@ -204,6 +290,13 @@ pub(crate) fn read_report(
     let full_check_secs = report
         .layer(fork::Layer::FullCheck)
         .map_or(0.0, |l| l.micros as f64 / 1e6);
+    // The precompile layer ran over every event and refused nothing (the loop above returned on
+    // any refusal but its cap).
+    let precompile_checked = fork_opts.requests(fork::Layer::Precompiles)
+        && !precompile_capped
+        && report
+            .layer(fork::Layer::Precompiles)
+            .is_some_and(|l| l.ran && l.refusal.is_none());
     Ok(Sp1CheckSummary {
         identity: opts.identity(),
         precompile_capped,
@@ -213,6 +306,12 @@ pub(crate) fn read_report(
         check_secs,
         full_check_secs,
         threads: opts.threads() as u32,
+        precompile_checked,
+        deep: if opts.measurement {
+            opts.predict(report)
+        } else {
+            None
+        },
     })
 }
 
@@ -471,14 +570,28 @@ mod tests {
         r
     }
 
+    /// A deep check with the precompile layer and, for `full` > 0, the full check under that cap.
     fn opts(full: u32) -> CheckOpts {
         CheckOpts {
             tiers: SP1_ALL_TIERS.to_vec(),
-            request: Sp1CheckRequest {
+            depth: Sp1DeepCheckRequest {
+                precompile_check: true,
                 full_check_cpu_secs: full,
                 threads: 8,
                 ..Default::default()
             },
+            measurement: false,
+        }
+    }
+
+    /// A measurement's check.
+    fn measurement() -> CheckOpts {
+        CheckOpts {
+            tiers: SP1_ALL_TIERS.to_vec(),
+            ..CheckOpts::measurement(Some(Sp1CheckRequest {
+                threads: 8,
+                ..Default::default()
+            }))
         }
     }
 
@@ -489,14 +602,16 @@ mod tests {
         assert!(o.full_constraints && o.notes && o.final_state_balance);
         assert_eq!(o.full_check.cpu_secs_cap, Some(150));
         assert!(o.full_check.dependencies_in_trace);
-        assert_eq!(o.threads, Some(8));
+        // The full check runs without a thread count (see `provability_opts`).
+        assert_eq!(o.threads, None);
+        assert_eq!(opts(0).provability_opts().threads, Some(8));
         assert_eq!(o.precompile_event_cap, Some(300_000));
         assert_eq!(o.precompile_codes, fork::PrecompileCodes::FieldArithmetic);
         let o = opts(0).provability_opts();
         assert!(!o.full_constraints);
         // No thread count named: every logical CPU, not a fixed few.
         let all = CheckOpts {
-            request: Sp1CheckRequest::default(),
+            depth: Sp1DeepCheckRequest::default(),
             ..opts(0)
         };
         assert_eq!(
@@ -608,7 +723,7 @@ mod tests {
             ),
         );
         let s = read_report(Some(&r), &o, 1.0).unwrap();
-        assert!(s.precompile_capped);
+        assert!(s.precompile_capped && !s.precompile_checked);
         assert_eq!(s.full_check, FullCheckOutcome::NotRun);
         // But the full check not running without a cap before it is a refusal.
         let r = with(
@@ -623,13 +738,80 @@ mod tests {
         assert!(read_report(Some(&r), &o, 1.0).is_err());
     }
 
+    /// The measurement runs the cheap layers only: no precompile check, no full check, whatever
+    /// the host's request; a report without them is complete, and its summary prices them.
+    #[test]
+    fn a_measurement_runs_the_cheap_layers_and_prices_the_deep_ones() {
+        let m = measurement();
+        let f = m.provability_opts();
+        assert_eq!(f.precompile_check, fork::PrecompileCheck::Off);
+        assert_eq!(f.precompile_event_cap, None);
+        assert!(!f.full_constraints && f.notes && f.final_state_balance);
+        assert_eq!(f.tiers, SP1_ALL_TIERS.to_vec());
+        assert_eq!(
+            layers_asked(&f),
+            vec![
+                fork::Layer::Notes,
+                fork::Layer::Completeness,
+                fork::Layer::ShapePlan,
+                fork::Layer::FinalStateBalance
+            ]
+        );
+        let mut r = passing(&m);
+        use sp1_core_executor::SyscallCode as S;
+        let plan = |threshold, core_area_max, precompiles| fork::TierPlan {
+            element_threshold: threshold,
+            core_shards: 2,
+            core_area: 2 * core_area_max,
+            core_area_max,
+            precompiles,
+            ..Default::default()
+        };
+        r.tier_plans = vec![
+            plan(134_217_728, 100_000_000, vec![(S::SECP256K1_ADD, 7, 1)]),
+            plan(
+                402_653_184,
+                300_000_000,
+                vec![(S::SECP256K1_ADD, 7, 1), (S::KECCAK_PERMUTE, 5, 1)],
+            ),
+        ];
+        let s = read_report(Some(&r), &m, 1.0).unwrap();
+        assert_eq!(s.full_check, FullCheckOutcome::NotAsked);
+        assert!(!s.precompile_checked && !s.precompile_capped);
+        let d = s.deep.expect("a measurement prices the deep layers");
+        // At the largest tier: every code's events, and the field codes' (Keccak is a hash).
+        assert_eq!((d.precompile_events, d.checked_precompile_events), (12, 7));
+        assert_eq!(d.full_check_tier, 402_653_184);
+        // One record: a shard as large as the tier, the job's area being more than one tier's, at
+        // 12 bytes a cell (the fork's `predict`).
+        assert_eq!(d.full_check_record_bytes, 402_653_184 * 12);
+        assert!(d.full_check_cpu_secs > 0.0);
+        // The hashes are checked when the host asks for every code.
+        let all = CheckOpts {
+            tiers: SP1_ALL_TIERS.to_vec(),
+            ..CheckOpts::measurement(Some(Sp1CheckRequest {
+                all_precompile_codes: true,
+                ..Default::default()
+            }))
+        };
+        let d = read_report(Some(&r), &all, 1.0).unwrap().deep.unwrap();
+        assert_eq!(d.checked_precompile_events, 12);
+        // No plan: nothing predicted, which the host reads as nothing known.
+        r.tier_plans.clear();
+        assert_eq!(read_report(Some(&r), &m, 1.0).unwrap().deep, None);
+        // A deep check prices nothing, and says its precompile layer ran over every event.
+        let o = opts(0);
+        let s = read_report(Some(&passing(&o)), &o, 1.0).unwrap();
+        assert!(s.deep.is_none() && s.precompile_checked);
+    }
+
     #[test]
     fn the_identity_changes_with_the_options_not_the_threads() {
         let a = opts(150);
         let b = CheckOpts {
-            request: Sp1CheckRequest {
+            depth: Sp1DeepCheckRequest {
                 threads: 2,
-                ..a.request.clone()
+                ..a.depth.clone()
             },
             ..a.clone()
         };
@@ -637,12 +819,23 @@ mod tests {
         // The full check's cap says whether it runs, which the summary says: the same identity.
         assert_eq!(a.identity(), opts(0).identity());
         let all_codes = CheckOpts {
-            request: Sp1CheckRequest {
+            depth: Sp1DeepCheckRequest {
                 all_precompile_codes: true,
-                ..a.request.clone()
+                ..a.depth.clone()
             },
             ..a.clone()
         };
+        // A measurement of the same work and options keeps its verdict under the same key as a
+        // deep check: whether a layer ran is the summary's to say.
+        assert_eq!(measurement().identity(), a.identity());
+        let interactions = CheckOpts {
+            depth: Sp1DeepCheckRequest {
+                interactions: true,
+                ..a.depth.clone()
+            },
+            ..a.clone()
+        };
+        assert_ne!(a.identity(), interactions.identity());
         assert_ne!(a.identity(), all_codes.identity());
         let fewer = CheckOpts {
             tiers: vec![134_217_728],
@@ -749,9 +942,13 @@ mod tests {
     fn the_check_covers_every_tier_when_the_host_named_none() {
         // Read under the test's environment, which the dispatcher has not set.
         if std::env::var_os(SP1_CHECK_TIERS_ENV).is_none() {
-            let opts = CheckOpts::from_env(None);
+            let opts = CheckOpts::measurement(None);
             assert_eq!(opts.tiers, SP1_ALL_TIERS.to_vec());
-            assert_eq!(opts.request, Sp1CheckRequest::default());
+            assert!(opts.measurement && !opts.depth.asks_deep_layers());
+            assert_eq!(
+                opts.depth.max_core_shards,
+                Sp1CheckRequest::default().max_core_shards
+            );
         }
     }
 }

@@ -133,7 +133,14 @@ use serde::{Deserialize, Serialize};
 /// cause ([`crate::sp1_check::FAILURE_CAUSE_CAPABILITY`]) reports a guest-deterministic one as
 /// `JobUnprovable` and one its server puts on the device as `CardFault`. A v24 host can read none of
 /// these, so the handshake refuses it.
-pub const PROTOCOL_VERSION: u32 = 25;
+/// 26: SP1's check in two phases. `Execute::sp1_check` ([`crate::sp1_check::Sp1CheckRequest`]) now
+/// asks only for the measurement's layers, whose memory is small and fixed, and its summary prices
+/// the deeper ones (`Sp1CheckSummary::deep`); the precompile check and the full check run only in
+/// [`WorkerCommand::Sp1DeepCheck`], appended last and answered with `ExecuteResult`, under a
+/// reservation the host sized from that price. A v25 worker runs the precompile layer inside every
+/// measurement, beyond what the host now charges one, and cannot read the deep check, so the
+/// handshake refuses it.
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// What a risc0 job proof must end in (`WorkerCommand::Prove::output`, protocol 20).
 ///
@@ -460,6 +467,19 @@ pub enum WorkerCommand {
     /// ([`GPU_PCI_BUS_ID_ENV`]) right after its handshake, before anything else is sent, and
     /// refuses one that does not see its slot's card alone. Appended last.
     Devices,
+    /// An SP1 measure worker only (protocol 26): execute `elf` on `input_data` again, as `Execute`
+    /// does, with the deeper layers of the pre-claim provability check that `request` asks for
+    /// (the precompile check, the full check) beside the measurement's, and answer `ExecuteResult`
+    /// with what they found (`sp1_check`), or `Error` as `Execute` does (a refusal is a refusal of
+    /// the job). The host sends it only for a job its gating policy routes to these layers, after
+    /// a clean `Execute`, with a reservation sized from that measurement's prediction
+    /// (`Sp1CheckSummary::deep`). Other workers answer `Error`. Appended last.
+    Sp1DeepCheck {
+        request_id: u64,
+        elf: Vec<u8>,
+        input_data: Vec<u8>,
+        request: crate::sp1_check::Sp1DeepCheckRequest,
+    },
 }
 
 /// The most of an error message a worker sends, or the miner keeps of one it is sent, in bytes
