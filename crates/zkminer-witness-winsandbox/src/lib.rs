@@ -178,13 +178,18 @@ impl Role {
     /// kernel memory that no job limit or process quota counts (its kernel stack), so the memory cap
     /// alone would leave the kernel holding most of a cap more for a process that started threads
     /// until its cap refused one (about 30 KiB of commit each: measured). Linux bounds the same with
-    /// the cgroup's `pids.max`: 4 for the runner and the risc0 execute worker, 8 for the SP1 one,
+    /// the cgroup's `pids.max`: 4 for the runner and the risc0 execute worker, 32 for the SP1 one
+    /// (whose pre-claim provability check runs on up to
+    /// [`zkminer_prover_protocol::WITNESS_SP1_CHECK_THREADS_MAX`] threads, and a pool of as many),
     /// 32 for the broker; these leave room for the threads Windows adds. An honest runner ran at
-    /// most 7, an execute worker 7 (SP1's), a broker 11 (measured on the real binaries).
+    /// most 7, an execute worker 7 before the check (SP1's), a broker 11 (measured on the real
+    /// binaries).
     pub const fn max_threads(self) -> u32 {
         match self {
             Role::BuilderRunner => 16,
-            Role::ExecuteWorker => 24,
+            Role::ExecuteWorker => {
+                24 + 3 * zkminer_prover_protocol::WITNESS_SP1_CHECK_THREADS_MAX as u32
+            }
             Role::Broker => 64,
         }
     }

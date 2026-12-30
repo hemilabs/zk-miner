@@ -101,6 +101,7 @@ impl Worker {
             input_data: 10u32.to_le_bytes().to_vec(),
             program_id: Some(*program_id),
             po2: Some(20),
+            sp1_check: None,
         });
         self.recv()
     }

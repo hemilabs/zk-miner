@@ -752,7 +752,15 @@ fn preempting_an_sp1_measurement_unlinks_what_it_staged() {
     let measurer = {
         let pool = Arc::clone(&pool);
         std::thread::spawn(move || {
-            pool.execute_cycles("sp1", &[], &[], Some(Duration::from_secs(120)), None, None)
+            pool.execute_cycles(
+                "sp1",
+                &[],
+                &[],
+                Some(Duration::from_secs(120)),
+                None,
+                None,
+                None,
+            )
         })
     };
     // The mock names the file only once it is mapped, which is how the kill will find it.
@@ -835,6 +843,7 @@ fn preempting_a_real_sp1_measurement_frees_what_it_staged() {
                 &elf,
                 &input,
                 Some(Duration::from_secs(300)),
+                None,
                 None,
                 None,
             )
@@ -1142,7 +1151,15 @@ fn cycle_measurement_skips_a_recycled_slot() {
             "the other worker is idle and live"
         );
         let m = pool
-            .execute_cycles("mock", &[], &[], Some(Duration::from_secs(10)), None, None)
+            .execute_cycles(
+                "mock",
+                &[],
+                &[],
+                Some(Duration::from_secs(10)),
+                None,
+                None,
+                None,
+            )
             .expect("measurement must move on to the live worker");
         assert_eq!(m.cycles, 1000);
         // Bring it back for the next round.
@@ -1206,7 +1223,15 @@ fn a_warmup_after_a_guest_runs_on_a_fresh_worker() {
 
     // A measurement on the prove slot (a backend with no measure pool) runs the job's guest there.
     let m = pool
-        .execute_cycles("mock", &[], &[], Some(Duration::from_secs(10)), None, None)
+        .execute_cycles(
+            "mock",
+            &[],
+            &[],
+            Some(Duration::from_secs(10)),
+            None,
+            None,
+            None,
+        )
         .unwrap();
     assert_eq!(m.cycles, 1000);
     assert_eq!(pool.test_pid("mock:generic"), Some(first));
@@ -1314,7 +1339,15 @@ fn a_committed_proof_preempts_an_inflight_measurement_end_to_end() {
         let pool = Arc::clone(&pool);
         std::thread::spawn(move || {
             // A generous watchdog budget that we never reach — the preemption kills it first.
-            pool.execute_cycles("mock", &[], &[], Some(Duration::from_secs(120)), None, None)
+            pool.execute_cycles(
+                "mock",
+                &[],
+                &[],
+                Some(Duration::from_secs(120)),
+                None,
+                None,
+                None,
+            )
         })
     };
 
@@ -1378,6 +1411,7 @@ fn the_segment_size_reaches_the_worker() {
             Some(Duration::from_secs(10)),
             None,
             Some(18),
+            None,
         )
         .expect("measurement should succeed");
     assert_eq!(m.cycles, 1018);
@@ -1421,7 +1455,15 @@ fn a_normal_measurement_leaves_no_inflight_registration() {
         .expect("failed to spawn mock worker");
 
     let m = pool
-        .execute_cycles("mock", &[], &[], Some(Duration::from_secs(10)), None, None)
+        .execute_cycles(
+            "mock",
+            &[],
+            &[],
+            Some(Duration::from_secs(10)),
+            None,
+            None,
+            None,
+        )
         .expect("measurement should succeed");
     assert_eq!(m.cycles, 1000);
     // The mock commits nothing: an empty journal, reported whole.
@@ -2384,6 +2426,7 @@ fn an_exit_as_declined_under_a_measurement_is_a_death_like_any_other() {
             Some(Duration::from_secs(30)),
             None,
             None,
+            None,
         )
         .expect_err("its worker died");
     assert!(err.downcast_ref::<WorkerDeclined>().is_none(), "{err:#}");
@@ -2414,6 +2457,7 @@ fn a_measure_worker_that_declines_in_its_set_up_is_declined() {
             b"elf",
             b"input",
             Some(Duration::from_secs(30)),
+            None,
             None,
             None,
         )
@@ -2464,6 +2508,7 @@ fn a_measure_worker_answers_for_one_guest_only() {
                 Some(Duration::from_secs(30)),
                 None,
                 None,
+                None,
             )
             .expect("measured");
         assert_eq!(
@@ -2509,6 +2554,7 @@ fn a_used_measure_worker_is_replaced_before_the_next_request() {
             Some(Duration::from_secs(30)),
             None,
             None,
+            None,
         )
         .expect("measured")
     };
@@ -2545,6 +2591,7 @@ fn a_replaced_sp1_measure_worker_is_set_up_before_the_next_request() {
             b"elf",
             b"input",
             Some(Duration::from_secs(30)),
+            None,
             None,
             None,
         )
@@ -2589,7 +2636,7 @@ fn a_measurement_is_told_what_it_cost_the_measure_pool() {
         .expect("failed to spawn mock worker");
     let bound = Some(Duration::from_secs(30));
     let execute =
-        |pool: &WorkerPool| pool.execute_cycles("sp1", b"elf", b"input", bound, None, None);
+        |pool: &WorkerPool| pool.execute_cycles("sp1", b"elf", b"input", bound, None, None, None);
     let _ = take_measure_cost();
 
     // A fresh worker is set up inside the first request: a second of it the request waited for.
@@ -2711,18 +2758,32 @@ fn running_provers(pool: &WorkerPool) -> Vec<u32> {
         .collect()
 }
 
-/// A host of `TOTAL` bytes on which an SP1 measurement's charge is half a GiB short of fitting
-/// while all of the workers `hogs` run, and fits once one of them is gone and its pages are back
-/// (a moment after the process is): runs `f` on it.
+/// A host of `TOTAL` bytes on which an SP1 measurement's charge (`check`: with its pre-claim
+/// check's, as an `Execute` is charged; a derivation is not) is half a GiB short of fitting while
+/// all of the workers `hogs` run, and fits once one of them is gone and its pages are back (a
+/// moment after the process is): runs `f` on it.
 #[cfg(not(target_os = "macos"))]
-fn on_a_host_short_of_an_sp1_measurement<R>(hogs: Vec<u32>, f: impl FnOnce() -> R) -> R {
+fn on_a_host_short_of_an_sp1_measurement<R>(
+    hogs: Vec<u32>,
+    check: bool,
+    f: impl FnOnce() -> R,
+) -> R {
     use zkminer_prover::memory;
     const GIB: u64 = 1 << 30;
     const TOTAL: u64 = 64 * GIB;
     let want = memory::with_test_host_memory(
         TOTAL,
         || TOTAL,
-        || memory::sp1_measure_charge_bytes(TOTAL, false),
+        || {
+            let guest = memory::sp1_measure_charge_bytes(TOTAL, false);
+            if check {
+                guest
+                    .saturating_add(memory::sp1_check_charge_bytes(None))
+                    .min(memory::max_admissible_budget(TOTAL).max(guest))
+            } else {
+                guest
+            }
+        },
     );
     let short = want + memory::DEFAULT_HOST_RESERVE_BYTES - GIB / 2;
     let gone_at = std::cell::Cell::new(None::<Instant>);
@@ -2750,14 +2811,15 @@ fn an_sp1_set_up_makes_host_memory_room_as_a_measurement_does() {
         let what = if derive { "derivation" } else { "measurement" };
         let pool = sp1_measure_pool_beside_idle_provers(1);
         let bound = Some(Duration::from_secs(30));
-        let answered = on_a_host_short_of_an_sp1_measurement(running_provers(&pool), || {
-            if derive {
-                pool.derive_program_id("sp1", b"elf", bound).map(|_| ())
-            } else {
-                pool.execute_cycles("sp1", b"elf", b"input", bound, None, None)
-                    .map(|_| ())
-            }
-        });
+        let answered =
+            on_a_host_short_of_an_sp1_measurement(running_provers(&pool), !derive, || {
+                if derive {
+                    pool.derive_program_id("sp1", b"elf", bound).map(|_| ())
+                } else {
+                    pool.execute_cycles("sp1", b"elf", b"input", bound, None, None, None)
+                        .map(|_| ())
+                }
+            });
         if let Err(e) = answered {
             panic!("the {what} found no room, with an idle prove worker holding it: {e:#}");
         }
@@ -2785,13 +2847,13 @@ fn an_sp1_set_up_recycles_an_idle_prover_under_the_measurements_cooldown() {
     use zkminer_prover_protocol::types::HostMemoryShortage;
     let pool = sp1_measure_pool_beside_idle_provers(2);
     let bound = Some(Duration::from_secs(30));
-    on_a_host_short_of_an_sp1_measurement(running_provers(&pool), || {
+    on_a_host_short_of_an_sp1_measurement(running_provers(&pool), false, || {
         pool.derive_program_id("sp1", b"elf", bound)
             .expect("the first derivation makes room");
     });
     let left = running_provers(&pool);
     assert_eq!(left.len(), 1, "one idle prove worker was enough: {left:?}");
-    let err = on_a_host_short_of_an_sp1_measurement(left.clone(), || {
+    let err = on_a_host_short_of_an_sp1_measurement(left.clone(), false, || {
         pool.derive_program_id("sp1", b"elf2", bound)
             .expect_err("inside the cooldown nothing is recycled")
     });
@@ -3140,6 +3202,7 @@ fn a_worker_that_stops_reading_is_ended_at_its_requests_bound() {
             &large_elf(),
             b"input",
             Some(Duration::from_secs(3)),
+            None,
             None,
             None,
         )

@@ -250,10 +250,31 @@ pub fn measure_job_commit_limit(backend: &str, total: u64) -> u64 {
         crate::sp1_metal_sizing::WORKER_BYTES
             .saturating_add(crate::sp1_metal_sizing::CPU_PROVER_BYTES)
             .saturating_add(sp1_measure_cap_bytes(total))
+            .saturating_add(SP1_CHECK_PEAK_BYTES)
     } else {
         RISC0_EXECUTE_PEAK_BYTES.min(max_admissible_budget(total))
     };
     guest.saturating_add(WINDOWS_MEASURE_COMMIT_SLACK_BYTES)
+}
+
+/// The most an SP1 measurement's pre-claim provability check holds beside its guest: its
+/// precompile layer at its event cap, or its full check's records ([`sp1_check_charge_bytes`]).
+/// The miner's gating policy sizes each check within it; an SP1 measure worker's job limit leaves
+/// room for it.
+pub const SP1_CHECK_PEAK_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+
+/// What an SP1 measurement's check (`request`; `None`: the standard depth) is charged beside its
+/// guest: what it may hold at the largest tier any card proves at, at most
+/// [`SP1_CHECK_PEAK_BYTES`].
+pub fn sp1_check_charge_bytes(
+    request: Option<&zkminer_prover_protocol::sp1_check::Sp1CheckRequest>,
+) -> u64 {
+    let largest = zkminer_prover_protocol::sp1_check::SP1_ALL_TIERS[4];
+    request
+        .cloned()
+        .unwrap_or_default()
+        .peak_bytes(largest)
+        .min(SP1_CHECK_PEAK_BYTES)
 }
 
 /// The SP1 execute peak the claim gate weighs (`WorkerPool::sp1_execute_provable_beside_server`)
@@ -3815,7 +3836,8 @@ mod tests {
     }
 
     /// Windows: a measure worker's job may commit what an honest measurement holds (for SP1 the
-    /// worker, its CPU prover and the guest's pages up to the cap the executor enforces; for risc0
+    /// worker, its CPU prover, the guest's pages up to the cap the executor enforces and the
+    /// pre-claim check's records, `SP1_CHECK_PEAK_BYTES`; for risc0
     /// its measure charge, which its own guard enforces) and the slack, and no more: a bound far under
     /// the host's commit, and never below what the executor itself lets a guest have.
     #[test]
@@ -3826,7 +3848,8 @@ mod tests {
             let sp1 = measure_job_commit_limit(zkminer_prover_protocol::BACKEND_SP1, total);
             let honest = crate::sp1_metal_sizing::WORKER_BYTES
                 + crate::sp1_metal_sizing::CPU_PROVER_BYTES
-                + sp1_measure_cap_bytes(total);
+                + sp1_measure_cap_bytes(total)
+                + SP1_CHECK_PEAK_BYTES;
             assert_eq!(
                 sp1,
                 honest + WINDOWS_MEASURE_COMMIT_SLACK_BYTES,
@@ -3841,10 +3864,10 @@ mod tests {
                 "at {t} GiB"
             );
         }
-        // The SP1 limit on a 64 GiB host: 39.5 GiB, a fixed figure, not the host's commit.
+        // The SP1 limit on a 64 GiB host: 51.5 GiB, a fixed figure, not the host's commit.
         assert_eq!(
             measure_job_commit_limit(zkminer_prover_protocol::BACKEND_SP1, 64 * GIB),
-            sp1_measure_cap_bytes(64 * GIB) + 31 * GIB / 2
+            sp1_measure_cap_bytes(64 * GIB) + 31 * GIB / 2 + 12 * GIB
         );
     }
 

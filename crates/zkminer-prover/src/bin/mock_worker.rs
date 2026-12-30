@@ -682,6 +682,7 @@ fn main() {
                     },
                     user_cycles: Some(1000),
                     keccak_cycles: Some(0),
+                    sp1_check: None,
                 };
                 write_message(&mut stdout, &resp).unwrap();
             }

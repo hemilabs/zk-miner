@@ -866,6 +866,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 input_data,
                 program_id,
                 po2,
+                sp1_check: _,
             } => {
                 if let Err(refused) = guest_may_run(request_id) {
                     write_message(&mut stdout, &refused)?;
@@ -917,6 +918,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             host_entropy_reads,
                             user_cycles: Some(user_cycles),
                             keccak_cycles: Some(keccak_cycles),
+                            sp1_check: None,
                         };
                         write_message(&mut stdout, &resp)?;
                     }
