@@ -728,15 +728,50 @@ pub struct ProverConfig {
     #[serde(default = "default_max_locked_stake_fraction")]
     pub max_locked_stake_fraction: f64,
     /// The most of the total stake that this miner's own release penalties may come to in any 24
-    /// hours, from 0 up to 1 (default 0.1: a tenth). Every penalised release counts (a proof that
-    /// failed after the claim, a lack of GPU or host memory, a stage after the proof, a crash loop,
-    /// a stop that releases); at the budget no new job is claimed until the penalties of the last
-    /// 24 hours fall under it again, or until `zkminer resume-claims`. Locks already held are still
-    /// proven, fulfilled or released. A requester can make proofs fail after the claim, each such
-    /// release costing up to 2.5% of the stake at the default collateral caps; this bounds what that
-    /// costs in a day. `0` stops claiming at the first penalised release; `1` sets no bound.
+    /// hours, from 0 up to 1 (default 0.05). Every penalised release counts (a proof that failed
+    /// after the claim, a lack of GPU or host memory, a stage after the proof, a crash loop, a stop
+    /// that releases); once one is counted, the penalties every lock still held would cost count
+    /// too. At the budget no new job is claimed until the penalties of the last 24 hours fall under
+    /// it again, or until `zkminer resume-claims`. Locks already held are still proven, fulfilled or
+    /// released. The budget is never under three releases at the deployment's floor collateral,
+    /// and grows with what this miner earns (`daily_penalty_budget_revenue_share`), within
+    /// `daily_penalty_budget_cap_fraction`. `0` stops claiming at the first penalised release; `1`
+    /// sets no bound.
     #[serde(default = "default_daily_penalty_budget_fraction")]
     pub daily_penalty_budget_fraction: f64,
+    /// The share of this miner's average daily payout over the last 7 days that the daily penalty
+    /// budget may also come to (default 0.25), so a busy miner is not stopped by the releases its
+    /// volume brings. Not written when the default.
+    #[serde(
+        default = "default_daily_penalty_budget_revenue_share",
+        skip_serializing_if = "is_default_daily_penalty_budget_revenue_share"
+    )]
+    pub daily_penalty_budget_revenue_share: f64,
+    /// The most of the total stake the payout term of the daily penalty budget may bring it to
+    /// (default 0.15). Not written when the default.
+    #[serde(
+        default = "default_daily_penalty_budget_cap_fraction",
+        skip_serializing_if = "is_default_daily_penalty_budget_cap_fraction"
+    )]
+    pub daily_penalty_budget_cap_fraction: f64,
+    /// The most of the total stake that this miner's own release penalties may come to in any 7
+    /// days (default 0.1; never under six releases at the floor collateral, more with the payout
+    /// term, within `weekly_penalty_budget_cap_fraction`). Penalties on jobs of submitters with no
+    /// paid history are left out: their own pool bounds them (`[prover.strangers]`). At the budget
+    /// claiming stops until `zkminer resume-claims`. `1` sets no bound. Not written when the
+    /// default.
+    #[serde(
+        default = "default_weekly_penalty_budget_fraction",
+        skip_serializing_if = "is_default_weekly_penalty_budget_fraction"
+    )]
+    pub weekly_penalty_budget_fraction: f64,
+    /// The most of the total stake the payout term of the weekly penalty budget may bring it to
+    /// (default 0.3). Not written when the default.
+    #[serde(
+        default = "default_weekly_penalty_budget_cap_fraction",
+        skip_serializing_if = "is_default_weekly_penalty_budget_cap_fraction"
+    )]
+    pub weekly_penalty_budget_cap_fraction: f64,
     /// After the daily penalty budget was reached on this many days in a row (UTC days), claiming
     /// stops until `zkminer resume-claims` instead of lifting by itself (default 3; 0: never, the
     /// budget then only bounds each day). A requester that forces releases every day otherwise takes
@@ -770,6 +805,20 @@ pub struct ProverConfig {
     /// backend found. Not written when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
+    /// `[prover.sp1_preclaim]`: the gating policy of SP1's pre-claim provability check (see
+    /// [`crate::preclaim::Sp1PreclaimConfig`]). Not written when the default.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::preclaim::Sp1PreclaimConfig::is_default"
+    )]
+    pub sp1_preclaim: crate::preclaim::Sp1PreclaimConfig,
+    /// `[prover.strangers]`: the collateral caps and penalty pool of submitters with no paid
+    /// history (see [`crate::preclaim::StrangerConfig`]). Not written when the default.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::preclaim::StrangerConfig::is_default"
+    )]
+    pub strangers: crate::preclaim::StrangerConfig,
     /// The Keccak STARK ids' `pq_*` keys: their pricing and claim gate, and the session uploader
     /// (see [`crate::pq::PqConfig`]).
     #[serde(flatten)]
@@ -786,7 +835,39 @@ fn default_max_locked_stake_fraction() -> f64 {
 }
 
 fn default_daily_penalty_budget_fraction() -> f64 {
+    0.05
+}
+
+fn default_daily_penalty_budget_revenue_share() -> f64 {
+    0.25
+}
+
+fn is_default_daily_penalty_budget_revenue_share(v: &f64) -> bool {
+    *v == default_daily_penalty_budget_revenue_share()
+}
+
+fn default_daily_penalty_budget_cap_fraction() -> f64 {
+    0.15
+}
+
+fn is_default_daily_penalty_budget_cap_fraction(v: &f64) -> bool {
+    *v == default_daily_penalty_budget_cap_fraction()
+}
+
+fn default_weekly_penalty_budget_fraction() -> f64 {
     0.1
+}
+
+fn is_default_weekly_penalty_budget_fraction(v: &f64) -> bool {
+    *v == default_weekly_penalty_budget_fraction()
+}
+
+fn default_weekly_penalty_budget_cap_fraction() -> f64 {
+    0.3
+}
+
+fn is_default_weekly_penalty_budget_cap_fraction(v: &f64) -> bool {
+    *v == default_weekly_penalty_budget_cap_fraction()
 }
 
 fn default_penalty_budget_days_before_stop() -> u32 {
@@ -907,12 +988,18 @@ impl Default for ProverConfig {
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
             daily_penalty_budget_fraction: default_daily_penalty_budget_fraction(),
+            daily_penalty_budget_revenue_share: default_daily_penalty_budget_revenue_share(),
+            daily_penalty_budget_cap_fraction: default_daily_penalty_budget_cap_fraction(),
+            weekly_penalty_budget_fraction: default_weekly_penalty_budget_fraction(),
+            weekly_penalty_budget_cap_fraction: default_weekly_penalty_budget_cap_fraction(),
             penalty_budget_days_before_stop: default_penalty_budget_days_before_stop(),
             refuse_nonactive_programs: false,
             status_line_secs: default_status_line_secs(),
             devices: Vec::new(),
             exclude_devices: Vec::new(),
             backends: Vec::new(),
+            sp1_preclaim: Default::default(),
+            strangers: Default::default(),
             pq: crate::pq::PqConfig::default(),
             unknown: BTreeMap::new(),
         }
@@ -973,6 +1060,14 @@ fn closed_tables() -> Vec<(Vec<&'static str>, Vec<&'static str>)> {
         (
             vec!["retention"],
             struct_fields::<crate::witness::RetentionConfig>(),
+        ),
+        (
+            vec!["prover", "sp1_preclaim"],
+            struct_fields::<crate::preclaim::Sp1PreclaimConfig>(),
+        ),
+        (
+            vec!["prover", "strangers"],
+            struct_fields::<crate::preclaim::StrangerConfig>(),
         ),
         (
             vec!["broker"],
@@ -1082,12 +1177,18 @@ const PROVER_KEYS: &[&str] = &[
     "sp1_metal",
     "max_locked_stake_fraction",
     "daily_penalty_budget_fraction",
+    "daily_penalty_budget_revenue_share",
+    "daily_penalty_budget_cap_fraction",
+    "weekly_penalty_budget_fraction",
+    "weekly_penalty_budget_cap_fraction",
     "penalty_budget_days_before_stop",
     "refuse_nonactive_programs",
     "status_line_secs",
     "devices",
     "exclude_devices",
     "backends",
+    "sp1_preclaim",
+    "strangers",
 ];
 
 /// `value` serialized to a TOML table (what the file would hold).
@@ -2065,10 +2166,34 @@ impl ZkMinerConfig {
             anyhow::bail!(
                 "prover.daily_penalty_budget_fraction must be from 0 to 1 (got {b}): the share of the \
                  stake this miner's release penalties may come to in 24 hours before it stops \
-                 claiming; omit it for the default 0.1"
+                 claiming; omit it for the default 0.05"
             );
         }
+        for (name, v) in [
+            (
+                "daily_penalty_budget_revenue_share",
+                self.prover.daily_penalty_budget_revenue_share,
+            ),
+            (
+                "daily_penalty_budget_cap_fraction",
+                self.prover.daily_penalty_budget_cap_fraction,
+            ),
+            (
+                "weekly_penalty_budget_fraction",
+                self.prover.weekly_penalty_budget_fraction,
+            ),
+            (
+                "weekly_penalty_budget_cap_fraction",
+                self.prover.weekly_penalty_budget_cap_fraction,
+            ),
+        ] {
+            if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                anyhow::bail!("prover.{name} must be from 0 to 1 (got {v})");
+            }
+        }
         self.prover.pq.validate()?;
+        self.prover.sp1_preclaim.validate()?;
+        self.prover.strangers.validate()?;
         // At least 1: under it the deadline check shrinks the estimate and claims jobs that cannot
         // finish. Finite and bounded: it multiplies a duration (`Duration::from_secs_f64` panics on a
         // negative, NaN or overflowing product).
@@ -2829,13 +2954,29 @@ mod validation_tests {
         ));
     }
 
-    /// The share of the stake a day's release penalties may come to: a tenth unless set, and only
-    /// from 0 up to 1.
+    /// The share of the stake a day's release penalties may come to: 5% unless set, and only
+    /// from 0 up to 1; the payout term and the weekly budget likewise.
     #[test]
-    fn daily_penalty_budget_fraction_defaults_to_a_tenth_and_is_held_to_its_range() {
+    fn daily_penalty_budget_fraction_defaults_to_a_twentieth_and_is_held_to_its_range() {
         let default = |c: ZkMinerConfig| c.prover.daily_penalty_budget_fraction;
-        assert_eq!(default(ZkMinerConfig::default()), 0.1);
-        assert_eq!(default(parse("[prover]\n").unwrap()), 0.1);
+        assert_eq!(default(ZkMinerConfig::default()), 0.05);
+        assert_eq!(default(parse("[prover]\n").unwrap()), 0.05);
+        let p = parse("[prover]\n").unwrap().prover;
+        assert_eq!(
+            (
+                p.daily_penalty_budget_revenue_share,
+                p.daily_penalty_budget_cap_fraction,
+                p.weekly_penalty_budget_fraction,
+                p.weekly_penalty_budget_cap_fraction
+            ),
+            (0.25, 0.15, 0.1, 0.3)
+        );
+        let mut c = ZkMinerConfig::default();
+        c.prover.weekly_penalty_budget_fraction = 1.5;
+        assert!(c
+            .validate_for_chain()
+            .err()
+            .is_some_and(|e| e.to_string().contains("weekly_penalty_budget_fraction")));
         assert_eq!(
             ZkMinerConfig::default()
                 .prover
