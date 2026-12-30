@@ -54,6 +54,17 @@ mod measure_share;
 /// The slash latch: after a slash, no new claims until `zkminer resume-claims` (review r6 M6-1).
 pub(crate) mod slash_latch;
 
+/// Who a submitter is to this miner (listed, paying, stranger), the strangers' penalty pool and the
+/// payers' ledgers.
+pub(crate) mod standing;
+
+/// What follows a failed SP1 prove attempt, by the worker's typed kind, and the tuples a typed
+/// guest-deterministic failure blocks.
+mod attempt_class;
+
+/// SP1's pre-claim gating policy: check depth, CPU bands and budgets, routing, the verdict cache.
+mod sp1_preclaim;
+
 /// Pages when the chain is lost while locks are held (review r6 D2), and on Windows recycles the
 /// workers when that lasts (G-1).
 mod chain_watch;
@@ -3831,12 +3842,32 @@ fn program_vkey_mismatched_for(
 /// work, so a job assigned to this prover is claimed only from a submitter the operator listed
 /// (`[chain] assigned_job_callers`, none by default): otherwise whoever names this prover would
 /// still have it measure, lock collateral for and prove their jobs, again after every reopen.
+///
+/// And a submitter with no paid history here is not served unbound jobs even then: a stranger's
+/// NONE job is refused (`standing`). A job whose proof fails for a reason of its own is released
+/// after one attempt, so this and the strangers' caps, not proving time, bound how fast such
+/// releases come.
 fn assigned_job_admitted(
     claim_predicate_jobs: bool,
     assigned_job_callers: &[alloy::primitives::Address],
     submitter: alloy::primitives::Address,
 ) -> bool {
-    claim_predicate_jobs || assigned_job_callers.contains(&submitter)
+    assigned_job_admitted_for(
+        claim_predicate_jobs,
+        assigned_job_callers,
+        submitter,
+        !standing::is_stranger(submitter),
+    )
+}
+
+/// [`assigned_job_admitted`], with whether `submitter` has paid this miner in 90 days (`paying`).
+fn assigned_job_admitted_for(
+    claim_predicate_jobs: bool,
+    assigned_job_callers: &[alloy::primitives::Address],
+    submitter: alloy::primitives::Address,
+    paying: bool,
+) -> bool {
+    assigned_job_callers.contains(&submitter) || (claim_predicate_jobs && paying)
 }
 
 /// What is said of a job `claim_predicate_jobs = false` holds back.
@@ -7779,6 +7810,26 @@ pub async fn run(
     zkminer_chain::rpc_path::listener::set_worker_pids(zkminer_prover::netwatch::worker_job_pids);
     let queue_horizon_secs = config.prover.queue_horizon_secs;
     collateral::set_stake_fraction(config.prover.max_locked_stake_fraction);
+    // Who has paid here (a file that cannot be read fails closed: everyone a stranger) and the
+    // strangers' caps, the SP1 pre-claim policy and the tuples a typed failure blocked, before any
+    // claim decides.
+    standing::load(
+        standing::path(),
+        config.chain.assigned_job_callers.clone(),
+        config.prover.strangers.clone(),
+    );
+    sp1_preclaim::set_config(config.prover.sp1_preclaim.clone());
+    attempt_class::load(attempt_class::path());
+    slash_latch::set_budget_rules(
+        config.prover.daily_penalty_budget_revenue_share,
+        config.prover.daily_penalty_budget_cap_fraction,
+        config.prover.weekly_penalty_budget_fraction,
+        config.prover.weekly_penalty_budget_cap_fraction,
+        standing::payouts_7d,
+        collateral::held_release_penalties,
+        collateral::floor_release_penalty,
+        standing::is_stranger_job,
+    );
     slash_latch::set_budget_fraction(config.prover.daily_penalty_budget_fraction);
     slash_latch::set_budget_days_before_stop(config.prover.penalty_budget_days_before_stop);
     let client = match watch {
@@ -16198,6 +16249,69 @@ async fn miner_brain(
                 declines.note(jid, COULD_NOT_BE_MEASURED);
                 continue;
             }
+            // A (program, ELF, input) whose proof failed for a guest-deterministic reason (the
+            // server's typed `job/*` cause, `attempt_class`) is not claimed again on this build:
+            // every card fails it alike. Its submitter can only re-post it to have it set aside.
+            // And an SP1 job's measured check decides how it may be claimed (`sp1_preclaim`): one
+            // whose full check did not fit its band, or whose precompile events passed the check's
+            // cap, is claimed with less collateral or not at all; the check's CPU is charged
+            // against its price; and its proof is sized at the worst tier its cards may step down
+            // to.
+            let mut sp1_collateral_fraction: Option<f64> = None;
+            let mut sp1_check_cost_wei: u128 = 0;
+            let mut sp1_tier_ratio = 1.0f64;
+            if let (Some(backend), Some(elf_keccak), Some(input_hash)) = (
+                backend_opt,
+                snapshot.measured_registry_elf_hash,
+                desc_input_hash
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&snapshot.descriptor_hash).map(|i| i.input_hash)),
+            ) {
+                let tuple = attempt_class::Tuple {
+                    backend: backend.to_string(),
+                    program: job.info.program_id,
+                    elf_keccak,
+                    input_hash,
+                    build: sp1_preclaim::current_build(),
+                };
+                if attempt_class::blocked(&tuple) {
+                    set_job_aside(
+                        jid,
+                        attempt_class::UNPROVABLE_TTL,
+                        attempt_class::BLOCKED_TUPLE,
+                    );
+                    declines.note(jid, attempt_class::BLOCKED_TUPLE);
+                    continue;
+                }
+                if backend == zkminer_prover_protocol::BACKEND_SP1 && measured_for_job.is_some() {
+                    let cfg = sp1_preclaim::config();
+                    let record =
+                        sp1_preclaim::record_for(job.info.program_id, elf_keccak, input_hash);
+                    let route = sp1_preclaim::claim_route(
+                        &cfg,
+                        standing::standing(job.info.caller),
+                        record.as_ref(),
+                        slash_latch::preclaim_breaker(&sp1_preclaim::current_build()),
+                    );
+                    match route {
+                        sp1_preclaim::ClaimRoute::Claim => {}
+                        sp1_preclaim::ClaimRoute::Reduced { fraction } => {
+                            sp1_collateral_fraction = Some(fraction);
+                        }
+                        sp1_preclaim::ClaimRoute::Refuse(why) => {
+                            tracing::debug!("job {}: {why}", short_id(jid));
+                            set_job_aside(jid, DETERMINISTIC_SKIP_TTL, why);
+                            declines.note(jid, why);
+                            continue;
+                        }
+                    }
+                    if let Some(r) = record {
+                        sp1_check_cost_wei = sp1_preclaim::check_cost_wei(&cfg, r.cpu_secs);
+                        sp1_tier_ratio = r.worst_tier_ratio;
+                    }
+                }
+            }
             // The proof executes the guest again, which its cycles do not size: out of the window,
             // into the watchdog gate and the planner's backlog below.
             let execute_allowance =
@@ -16688,6 +16802,15 @@ async fn miner_brain(
                 (declared, Some(c)) => declared.max(c),
                 (declared, None) => declared.max(FALLBACK_ESTIMATED_CYCLES),
             };
+            // SP1: sized at the smallest tier a card may step down to after running out of memory,
+            // where the same job can be many times the work (`Sp1CheckSummary::worst_tier_ratio`).
+            let estimated_cycles = if sp1_tier_ratio > 1.0 && estimated_cycles < UNMEASURABLE_CYCLES
+            {
+                ((estimated_cycles as f64) * sp1_tier_ratio).min(UNMEASURABLE_CYCLES as f64 - 1.0)
+                    as u64
+            } else {
+                estimated_cycles
+            };
 
             // Required collateral: compute from the auction formula, with the job's OWN terms as
             // the router snapshotted them at submit (`getJobSnapshots`: the resolved collateralBps —
@@ -16736,7 +16859,17 @@ async fn miner_brain(
             // or submitter held here with it, nor every lock held here with it more than theirs
             // (`collateral`). One whose terms alone ask for more is set aside: they are fixed while it
             // is Open. One over a share waits for the locks in it to settle.
-            let cap_verdict = collateral::check(jid, &exposure, collateral_caps);
+            let mut cap_verdict = collateral::check(jid, &exposure, collateral_caps);
+            // An SP1 job whose full check did not fit its band: within its lower share.
+            if let Some(fraction) = sp1_collateral_fraction {
+                let cap = slash_latch::budget_of(total_staked, fraction).max(job_min_collateral);
+                if required_collateral > cap && cap_verdict.describe().is_none() {
+                    cap_verdict = collateral::CapVerdict::OverUnchecked {
+                        required: required_collateral,
+                        cap,
+                    };
+                }
+            }
             // A share cap that holds it back for now is applied once the job is evaluated (below,
             // before it is measured or planned): only a job the miner would claim is reported as
             // held back by the cap; another is declined for its own reason.
@@ -16805,7 +16938,11 @@ async fn miner_brain(
                 // throughput above. `evaluate_job` composes CPU + card + overhead; passing
                 // `cost_params` through unmodified would charge the overhead term alone.
                 device_watts: None,
-                onchain_cost: pq_terms.as_ref().map_or(0, |t| t.cost.hemi_wei),
+                // And SP1's pre-claim check, at its CPU's price (`sp1_preclaim::check_cost_wei`).
+                onchain_cost: pq_terms
+                    .as_ref()
+                    .map_or(0, |t| t.cost.hemi_wei)
+                    .saturating_add(sp1_check_cost_wei),
             };
             let mut eval = evaluate_job(
                 &benchmarks,
@@ -20106,6 +20243,9 @@ async fn process_job_lifecycle(
     // Counted once a worker accepts the proof (its `Started`), until the proof ends, however it
     // ends.
     let prove_start = ProveStart::new(journal, job_id);
+    // A proof runs on this host from here: SP1's pre-claim checks are sized for half the CPU
+    // meanwhile (`sp1_preclaim::wall_cpu_secs`).
+    let proving_now = sp1_preclaim::ProvingNow::start();
     // A start whose save failed is saved again on a clock too, not only on the worker's progress
     // reports: an execute sends none for minutes.
     ProveStart::save_again_every(&prove_start, PROVE_START_SAVE_RETRY);
@@ -20113,6 +20253,15 @@ async fn process_job_lifecycle(
     let pool = zkminer_prover::engine::worker_pool()
         .ok_or_else(|| anyhow::anyhow!("no worker pool available"))?;
     let input_bytes: Vec<u8> = descriptor.inputData.to_vec();
+    // The (program, ELF, input) a typed guest-deterministic failure blocks on this build
+    // (`attempt_class`).
+    let job_tuple = attempt_class::Tuple {
+        backend: backend.to_string(),
+        program: program_id,
+        elf_keccak: alloy::primitives::keccak256(&elf[..]),
+        input_hash: alloy::primitives::keccak256(&input_bytes),
+        build: sp1_preclaim::current_build(),
+    };
 
     // Pre-PROVE predicate breaker (closes the recovery bypass of the pre-claim gate at the
     // `!is_recovery` step-0 check). A recovered predicate job reaches here with is_recovery=true,
@@ -20425,6 +20574,11 @@ async fn process_job_lifecycle(
         let mut retrying = false;
         // Whether the pass before this one was a failed attempt (not a wait or a refund).
         let mut failed_last = false;
+        // SP1 attempts that failed ambiguously (the guest's or the card's): two cards, then a
+        // release (`attempt_class`).
+        let mut ambiguous_failures = 0u32;
+        // A device failure being settled on its card (`attempt_class::CardCheck`).
+        let mut card_check = attempt_class::CardCheck::default();
         loop {
             attempt += 1;
             // Between attempts the job is not proving: back to Queued until a worker takes it again,
@@ -21060,6 +21214,13 @@ async fn process_job_lifecycle(
             );
             match proof_result {
                 Ok(p) => {
+                    // A device failure that did not repeat on the card that then proved the job:
+                    // the card's (`attempt_class::CardCheck`).
+                    if let Some(attempt_class::CardVerdict::Strike(slot, why)) =
+                        card_check.after_success(used_slot.as_deref())
+                    {
+                        pool.strike_slot(&slot, why);
+                    }
                     proved_on = used_slot;
                     break p;
                 }
@@ -21714,6 +21875,142 @@ async fn process_job_lifecycle(
                             short_id(program_id)
                         );
                     }
+                    // SP1's typed failure classes (v25; `attempt_class`), from the worker's kind
+                    // alone. A guest-deterministic failure (`job/*`: completeness, memory
+                    // boundary, splice, a shard self-check over CPU traces) fails on every card:
+                    // release after this one attempt, mark the submitter, block the tuple, and
+                    // hold nothing against the card (the dispatcher ended the worker without a
+                    // strike). An ambiguous one gets one other card, then a release. A device's
+                    // own failure is proven again on the same card before anything counts against
+                    // it (`attempt_class::CardCheck`).
+                    let mut class = attempt_class::class_of(backend, worker_err);
+                    match card_check.after_failure(used_slot.as_deref(), class) {
+                        Some(attempt_class::CardVerdict::ReproveHere(slot))
+                            if attempt < MAX_PROVE_ATTEMPTS =>
+                        {
+                            tracing::warn!(
+                                "{}: {slot}'s device failed the proof ({msg_log}); proving it \
+                                 again on the same card before anything counts against it",
+                                short_id(job_id)
+                            );
+                            retry_card = Some((
+                                slot.clone(),
+                                zkminer_prover::dispatcher::WorkerPool::benchmark_device_id(&slot),
+                            ));
+                            failed_last = true;
+                            continue;
+                        }
+                        Some(attempt_class::CardVerdict::Repeated(slot)) => {
+                            let canary_pool = pool;
+                            let canary_slot = slot.clone();
+                            let passed = tokio::task::spawn_blocking(move || {
+                                canary_pool.canary_slot(&canary_slot).is_ok()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            match attempt_class::CardCheck::after_canary(&slot, passed) {
+                                Some(attempt_class::CardVerdict::Strike(slot, why)) => {
+                                    pool.strike_slot(&slot, why);
+                                }
+                                _ => {
+                                    // The backend's on this job, not the card's: released and
+                                    // blocked, nothing held against the card.
+                                    tracing::error!(
+                                        "PAGE: BACKEND-DIVERGENCE — {} ({backend}) on {slot}: {}; \
+                                         released, and its (program, ELF, input) is not claimed \
+                                         again on this build: {msg_log}",
+                                        short_id(job_id),
+                                        attempt_class::BACKEND_DIVERGENCE
+                                    );
+                                    attempt_class::block(job_tuple.clone());
+                                    note_post_claim_divergence(
+                                        program_id,
+                                        backend,
+                                        submitter,
+                                        "the same device failure twice on a sound card",
+                                    );
+                                    standing::note_release(
+                                        job_id,
+                                        submitter,
+                                        collateral::held_collateral(job_id).unwrap_or(0),
+                                    );
+                                    return Err(anyhow::anyhow!(
+                                        "proving stopped for {}: {}: {msg}",
+                                        short_id(job_id),
+                                        attempt_class::BACKEND_DIVERGENCE
+                                    ));
+                                }
+                            }
+                        }
+                        Some(attempt_class::CardVerdict::Strike(slot, why)) => {
+                            pool.strike_slot(&slot, why);
+                        }
+                        Some(attempt_class::CardVerdict::NotComparable) => {
+                            // The device failure could not be compared on its card: it counts as
+                            // an ambiguous one.
+                            ambiguous_failures += 1;
+                        }
+                        // A device failure with no attempt left to prove it again: an ambiguous
+                        // one, nothing against the card.
+                        Some(attempt_class::CardVerdict::ReproveHere(_)) => {
+                            class = attempt_class::AttemptClass::Ambiguous;
+                        }
+                        None => {}
+                    }
+                    if class == attempt_class::AttemptClass::Ambiguous {
+                        ambiguous_failures += 1;
+                    }
+                    match attempt_class::next_step(class, ambiguous_failures) {
+                        attempt_class::NextStep::ReleaseNow => {
+                            attempt_class::block(job_tuple.clone());
+                            if rode_measurement && backend == zkminer_prover_protocol::BACKEND_SP1 {
+                                // The pre-claim check passed this tuple and the prover's own
+                                // check refused it: a check missed something.
+                                slash_latch::note_preclaim_miss(
+                                    job_id,
+                                    standing::is_stranger(submitter),
+                                    &job_tuple.build,
+                                );
+                            }
+                            note_post_claim_divergence(
+                                program_id,
+                                backend,
+                                submitter,
+                                "a proof failure of the job's own (typed)",
+                            );
+                            standing::note_release(
+                                job_id,
+                                submitter,
+                                collateral::held_collateral(job_id).unwrap_or(0),
+                            );
+                            return Err(anyhow::anyhow!(
+                                "proving stopped for {}: the proof failed for a reason of the job's \
+                                 own, which every card fails alike (its (program, ELF, input) is \
+                                 not claimed again on this build): {msg}",
+                                short_id(job_id)
+                            ));
+                        }
+                        attempt_class::NextStep::ReleaseAmbiguous => {
+                            if rode_measurement {
+                                note_post_claim_divergence(
+                                    program_id,
+                                    backend,
+                                    submitter,
+                                    "failed on two cards",
+                                );
+                            }
+                            standing::note_release(
+                                job_id,
+                                submitter,
+                                collateral::held_collateral(job_id).unwrap_or(0),
+                            );
+                            return Err(anyhow::anyhow!(
+                                "proving failed on two cards for reasons that may be the job's \
+                                 or the cards' ({ambiguous_failures} attempts): {msg}"
+                            ));
+                        }
+                        attempt_class::NextStep::Continue => {}
+                    }
                     // A worker that DIED has no typed error, and its message carries its last
                     // lines of output (`WorkerHandle::death_note`), which can be a job's guest
                     // program's: never classified by text. It is a health failure.
@@ -21928,6 +22225,15 @@ async fn process_job_lifecycle(
                             "all prove attempts failed",
                         );
                     }
+                    // A release on a stranger's job counts in the strangers' pool, a payer's against
+                    // their ledger (`standing`).
+                    if !env_declined && !disk_short {
+                        standing::note_release(
+                            job_id,
+                            submitter,
+                            collateral::held_collateral(job_id).unwrap_or(0),
+                        );
+                    }
                     // What the mark above leaves out is this host's: paged.
                     if disk_short {
                         page_host_release(HostCause::SegmentDisk, job_id);
@@ -21943,6 +22249,7 @@ async fn process_job_lifecycle(
     };
     prove_start.completed();
     drop(prove_start);
+    drop(proving_now);
 
     card.release();
     if let Some(slot) = &proved_on {
@@ -22628,6 +22935,8 @@ async fn process_job_lifecycle(
         let mut s = state.write().await;
         // Into the Jobs page's history, with the time (bounded there).
         let payout = fulfil_payout(job_id);
+        // The paid ledger (`standing`): this submitter pays, for 90 days.
+        standing::note_paid(submitter, payout);
         s.record_finished(job_id, MinerJobStatus::Fulfilled { payout });
         s.add_log(
             LogLevel::Success,
@@ -24000,6 +24309,62 @@ async fn measure_cycles(
             }
         }
     }
+    // SP1's pre-claim provability check rides this execute (`sp1_preclaim`): its depth, the full
+    // check's CPU cap (the submitter's band, within the wall bound and what is left of its hourly
+    // allowance; none for work a full check of this build passed already), and the hourly CPU
+    // budget of its submitter and of every submitter with no paid history together. A submitter
+    // over it is measured later, with no strike.
+    let sp1_check = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        let cfg = sp1_preclaim::config();
+        let standing = standing::standing(submitter);
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as u32);
+        let threads = if cfg.check_threads == 0 {
+            cores
+        } else {
+            cfg.check_threads
+        };
+        let now = std::time::Instant::now();
+        let full_checked = registry_elf_hash
+            .and_then(|elf| sp1_preclaim::record_for(program_id, elf, input_hash))
+            .is_some_and(|r| r.fully_checked);
+        let left = sp1_preclaim::budget().left(&cfg, submitter, standing, now);
+        let plan = sp1_preclaim::plan_request(
+            &cfg,
+            sp1_preclaim::band(&cfg, standing, threads),
+            threads,
+            sp1_preclaim::proving_now(),
+            left,
+            full_checked,
+        );
+        let pool_cpu_per_hour = f64::from(threads) * 3600.0;
+        if let Err(over) = sp1_preclaim::budget().admit(
+            &cfg,
+            submitter,
+            standing,
+            f64::from(plan.band_cpu_secs),
+            pool_cpu_per_hour,
+            now,
+        ) {
+            let (wait, why) = match over {
+                sp1_preclaim::BudgetRefusal::Submitter(w) => {
+                    (w, sp1_preclaim::OVER_SUBMITTER_BUDGET)
+                }
+                sp1_preclaim::BudgetRefusal::UnpaidShare(w) => (w, sp1_preclaim::OVER_UNPAID_SHARE),
+            };
+            tracing::debug!(
+                "measure {} (sp1): {why}; again in {}s",
+                short_id(program_id),
+                wait.as_secs()
+            );
+            if paces_claims {
+                note_job_retry_after(job_id, wait.max(Duration::from_secs(30)), why);
+            }
+            return;
+        }
+        Some((plan, standing, threads))
+    } else {
+        None
+    };
     let input = std::sync::Arc::new(input);
     // One execute per missing size, side by side (the brain admitted as many as had free workers; the
     // rest race for one): blocking, since the worker protocol is synchronous, and each bounded by the
@@ -24011,6 +24376,12 @@ async fn measure_cycles(
         .map(|&po2| {
             let (backend_owned, elf, input) = (backend.to_string(), elf.clone(), input.clone());
             let size = (backend == zkminer_prover_protocol::BACKEND_RISC0).then_some(po2);
+            let check = sp1_check.as_ref().map(|(p, ..)| p.request.clone());
+            // The check's own work on top of the execute's bound.
+            let timeout = MEASURE_TIMEOUT
+                + sp1_check
+                    .as_ref()
+                    .map_or(Duration::ZERO, |(p, ..)| p.extra_timeout);
             let run = tokio::task::spawn_blocking(move || {
                 let _ = zkminer_prover::dispatcher::take_measure_cost();
                 let started = std::time::Instant::now();
@@ -24018,9 +24389,10 @@ async fn measure_cycles(
                     &backend_owned,
                     &elf,
                     &input,
-                    Some(MEASURE_TIMEOUT),
+                    Some(timeout),
                     program_id_bytes,
                     size,
+                    check,
                 );
                 let cost = zkminer_prover::dispatcher::take_measure_cost();
                 // The worker's own time on it: a set-up it waited for is not the guest's.
@@ -24042,6 +24414,15 @@ async fn measure_cycles(
             ran = took;
             (out, elf_keccak)
         });
+        // What the check took, charged to its submitter's budget: its wall time on the threads it
+        // was given (an upper bound of its CPU time).
+        if let Some((_, standing, threads)) = &sp1_check {
+            sp1_preclaim::budget().settle(
+                submitter,
+                *standing,
+                ran.as_secs_f64() * f64::from(*threads),
+            );
+        }
         // risc0 bytes reach the on-disk cache only once the worker has image-id-verified them: an
         // unverified download (a squatted id, a mirror's error page) cached here would be served to
         // every later measurement of the program, across restarts.
@@ -24077,9 +24458,29 @@ async fn measure_cycles(
                     host_entropy_reads: _,
                     user_cycles: _,
                     keccak_cycles: _,
+                    sp1_check: check_summary,
                 } = measurement;
                 if paces_claims {
                     clear_preclaim_strikes(job_id);
+                }
+                // What its pre-claim check found, for the claim decision (`sp1_preclaim`).
+                if let (Some(summary), Some(elf)) = (check_summary.as_ref(), registry_elf_hash) {
+                    sp1_preclaim::note_summary(program_id, elf, input_hash, summary);
+                    tracing::info!(
+                        "measure {} (sp1): pre-claim check {:?}{}, {:.1}s on {} threads",
+                        short_id(program_id),
+                        summary.full_check,
+                        if summary.precompile_capped {
+                            format!(
+                                ", {} precompile events past the check's cap",
+                                summary.precompile_events
+                            )
+                        } else {
+                            String::new()
+                        },
+                        summary.check_secs,
+                        summary.threads
+                    );
                 }
                 note_measure_run((input_key.0, po2, program_id, input_hash));
                 // The guest committed `journal_len` bytes. fulfillJob re-encodes the journal
@@ -28597,6 +28998,7 @@ mod tests {
             job: Some(100),
             stake: None,
             chain: None,
+            stranger: None,
         };
         segment_disk::reserve(jid, 1 << 30);
         assert_eq!(
@@ -29918,14 +30320,21 @@ mod tests {
     fn an_assigned_job_is_claimed_with_bound_jobs_off_only_from_a_listed_submitter() {
         use alloy::primitives::Address;
         let (listed, stranger) = (Address::repeat_byte(1), Address::repeat_byte(2));
-        // The default: every submitter, whatever the list.
-        assert!(assigned_job_admitted(true, &[], stranger));
-        assert!(assigned_job_admitted(true, &[listed], stranger));
+        let payer = Address::repeat_byte(3);
+        // The default: every submitter who paid here in 90 days, and the listed (a stranger's
+        // unbound job is refused).
+        assert!(!assigned_job_admitted_for(true, &[], stranger, false));
+        assert!(!assigned_job_admitted_for(true, &[listed], stranger, false));
+        assert!(assigned_job_admitted_for(true, &[], payer, true));
+        assert!(assigned_job_admitted_for(true, &[listed], listed, false));
+        // An unknown submitter is a stranger (fail closed).
+        assert!(!assigned_job_admitted(true, &[], stranger));
         // Bound jobs off: nobody by default, and then only the listed.
         assert!(!assigned_job_admitted(false, &[], stranger));
         assert!(!assigned_job_admitted(false, &[], listed));
         assert!(!assigned_job_admitted(false, &[listed], stranger));
         assert!(assigned_job_admitted(false, &[listed], listed));
+        assert!(!assigned_job_admitted_for(false, &[], payer, true));
 
         let src = include_str!("run.rs");
         let job = body(src, "\nasync fn process_job_lifecycle(");

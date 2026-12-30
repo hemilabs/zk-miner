@@ -1395,6 +1395,7 @@ impl Simulator {
                 Some(timeout),
                 Some(program_id.0),
                 size,
+                None,
             )
         })
         .await;
@@ -1427,6 +1428,7 @@ impl Simulator {
                                 Some(timeout),
                                 Some(program_id.0),
                                 Some(po2),
+                                None,
                             )
                         })
                         .await
@@ -2382,6 +2384,7 @@ mod tests {
             host_entropy_reads: Some(0),
             user_cycles: Some(user),
             keccak_cycles: Some(0),
+            sp1_check: None,
         }
     }
 
