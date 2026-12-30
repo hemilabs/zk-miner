@@ -232,6 +232,11 @@ fn says_server_lost(sdk_error_text: &str) -> bool {
 /// An SDK error as this worker reports it: [`ServerLost`] if it is that, so callers can tell by
 /// type, and otherwise its text.
 fn sdk_error(e: SdkError) -> anyhow::Error {
+    // A server that names its failures' causes (`failure-cause-v1`) and named one: carried by type,
+    // so the answer's kind comes from the cause and not from the text (`provability`).
+    if let Some(failure) = provability::typed_failure(&e) {
+        return anyhow::Error::new(provability::ServerProofFailed { failure });
+    }
     let detail = e.to_string();
     if says_server_lost(&detail) {
         anyhow::Error::new(ServerLost { detail })
@@ -444,6 +449,7 @@ mod sp1_metal_adapt;
 #[path = "../../zkminer-prover/src/sp1_metal_coexist.rs"]
 mod sp1_metal_coexist;
 
+mod provability;
 /// The name of the server's pipe on Windows, new at every server start.
 #[cfg(any(windows, test))]
 mod server_pipe;
@@ -2213,7 +2219,7 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
         // tell: unsettled is a no here.
         #[cfg(target_os = "linux")]
         _ => match server_capability(&server, PROBE_TIMEOUT) {
-            Capability::Present => Ok(()),
+            Capability::Present => proving_settings_ok(),
             Capability::Absent(why) => Err(format!(
                 "{}: {why}",
                 zkminer_prover_protocol::types::WORKER_DECLINED
@@ -2230,7 +2236,7 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
         // probe would fail a proof that a good server makes.
         #[cfg(windows)]
         _ => match server_capability(&server, PROBE_TIMEOUT) {
-            Capability::Present => Ok(()),
+            Capability::Present => proving_settings_ok(),
             Capability::Absent(why) => Err(format!(
                 "{}: {why}",
                 zkminer_prover_protocol::types::WORKER_DECLINED
@@ -2247,7 +2253,7 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
         // On a Mac, that it is the Metal build, likewise (SP1 Metal port ZS1).
         #[cfg(target_os = "macos")]
         _ => match server_capability(&server, PROBE_TIMEOUT) {
-            Capability::Present => Ok(()),
+            Capability::Present => proving_settings_ok(),
             Capability::Absent(why) => Err(format!(
                 "{}: {why}",
                 zkminer_prover_protocol::types::WORKER_DECLINED
@@ -2260,6 +2266,19 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
         },
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         _ => Ok(()),
+    }
+}
+
+/// Whether the server's reported proving settings are ones the pre-claim provability check ran
+/// under (`provability::settings_refusal`): a server that would cut or check a proof otherwise is
+/// declined, as one without a capability is, rather than prove jobs the check did not cover.
+fn proving_settings_ok() -> std::result::Result<(), String> {
+    match provability::settings_refusal() {
+        Some(why) => Err(format!(
+            "{}: {why}",
+            zkminer_prover_protocol::types::WORKER_DECLINED
+        )),
+        None => Ok(()),
     }
 }
 
@@ -3228,6 +3247,11 @@ fn server_capability(server: &std::path::Path, timeout: Duration) -> Capability 
         timeout,
         PROBE_STDERR_CAP,
     );
+    // Whether it names its failures' causes, for reading them, and the proving settings it would
+    // prove under (`provability`): an optional capability, never a reason to decline by itself.
+    if matches!(outcome, Outcome::Ran { success: true, .. }) {
+        provability::note_server_capabilities(&stdout);
+    }
     capability_of(server, outcome, &stdout, SERVER_NEEDS)
 }
 
@@ -4703,11 +4727,14 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                                 ),
                             }
                         } else {
+                            // Ambiguous, not the job's: a panic in the prove path can be the
+                            // card's or the client's as well as the guest's, so it gets a second
+                            // card before anyone is blamed.
                             WorkerResponse::Error {
                                 request_id,
-                                kind: ErrorKind::InvalidInput,
+                                kind: ErrorKind::ProofFailed,
                                 message: "SP1 prover panicked on this ELF (malformed or hostile \
-                                          program)"
+                                          program, or a fault of this card)"
                                     .to_string(),
                             }
                         };
@@ -4736,6 +4763,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             environment_fault_or_decline(&*prover_for_proof, &msg);
                         }
                         let kind = prove_error_kind(&msg);
+                        // The server named the cause (`failure-cause-v1`): its kind, by type.
+                        let kind = typed_failure_kind(&e).unwrap_or(kind);
                         let resp = WorkerResponse::Error {
                             request_id,
                             kind,
@@ -4767,18 +4796,54 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 write_message(&mut stdout, &resp)?;
             }
 
-            WorkerCommand::Execute {
-                request_id,
-                elf,
-                input_data,
-                // NOT used on the SP1 sizing path: deriving SP1's vkey needs `setup`,
-                // which is ~minutes on CPU and would blow the host's measure watchdog. The binding is
-                // enforced host-side (registry byte-binding → measure-ELF == prove-ELF) and on the
-                // prove path's vkey gate instead. See `run_execute_sp1`.
-                program_id: _,
-                // risc0's segment size; SP1 shards on its own.
-                po2: _,
-            } => {
+            // A measurement, and a deep check (protocol 26), which executes the job again with the
+            // deeper layers of the check the host sized for it: one path, but for what the check
+            // runs.
+            cmd @ (WorkerCommand::Execute { .. } | WorkerCommand::Sp1DeepCheck { .. }) => {
+                let (request_id, elf, input_data, check) = match cmd {
+                    WorkerCommand::Execute {
+                        request_id,
+                        elf,
+                        input_data,
+                        // NOT used on the SP1 sizing path: deriving SP1's vkey needs `setup`,
+                        // which is ~minutes on CPU and would blow the host's measure watchdog. The
+                        // binding is enforced host-side (registry byte-binding → measure-ELF ==
+                        // prove-ELF) and on the prove path's vkey gate instead. See
+                        // `run_execute_sp1`.
+                        program_id: _,
+                        // risc0's segment size; SP1 shards on its own.
+                        po2: _,
+                        // The measurement's layers of the pre-claim provability check
+                        // (`provability`).
+                        sp1_check,
+                    } => (
+                        request_id,
+                        elf,
+                        input_data,
+                        provability::CheckOpts::measurement(sp1_check),
+                    ),
+                    WorkerCommand::Sp1DeepCheck {
+                        request_id,
+                        elf,
+                        input_data,
+                        request,
+                    } => {
+                        tracing::info!(
+                            "Sp1DeepCheck request {request_id}: precompile check {}, full check \
+                             under {} CPU-s with {} records",
+                            request.precompile_check,
+                            request.full_check_cpu_secs,
+                            request.full_check_records
+                        );
+                        (
+                            request_id,
+                            elf,
+                            input_data,
+                            provability::CheckOpts::with_layers(request),
+                        )
+                    }
+                    _ => unreachable!("matched above"),
+                };
                 // Real cycle measurement for SP1, matching risc0's Execute arm, so the miner sizes
                 // SP1 jobs on a measured count rather than the submitter-declared `expectedCycles`.
                 // Runs on the CPU executor (no gpu-server), built once per worker: by the host's
@@ -4855,10 +4920,10 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 // builder above is wrapped to avoid. Contain the attacker-data path too: a caught
                 // panic is a property of the job (InvalidInput), not of this worker.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_execute_sp1(cpu, &elf, &input_data)
+                    run_execute_sp1(cpu, &elf, &input_data, &check)
                 }));
                 match outcome {
-                    Ok(Ok((cycles, journal, duration_secs, peak_host_bytes))) => {
+                    Ok(Ok((cycles, journal, duration_secs, peak_host_bytes, check))) => {
                         tracing::info!(
                             "Execute {request_id}: {cycles} cycles in {duration_secs:.2}s, peak \
                              host {} MiB",
@@ -4882,6 +4947,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             // SP1 runs once: it has no segment size for a guest to steer on.
                             user_cycles: None,
                             keccak_cycles: None,
+                            sp1_check: Some(check),
                         };
                         write_message(&mut stdout, &resp)?;
                     }
@@ -5643,10 +5709,22 @@ fn run_execute_sp1(
     cpu: &sp1_sdk::blocking::CpuProver,
     elf: &[u8],
     input_data: &[u8],
-) -> anyhow::Result<(u64, Vec<u8>, f64, u64)> {
+    check: &provability::CheckOpts,
+) -> anyhow::Result<(
+    u64,
+    Vec<u8>,
+    f64,
+    u64,
+    zkminer_prover_protocol::sp1_check::Sp1CheckSummary,
+)> {
     use sp1_sdk::blocking::{Prover, SP1Stdin};
 
     refuse_oversized_elf(elf)?;
+    // A measure worker measures one guest and is replaced: below the proofs' priority for all of
+    // it, its threads and the check's. (A prove worker that measures keeps its priority.)
+    if std::env::var_os(zkminer_prover_protocol::types::SP1_MEASURE_ONLY_ENV).is_some() {
+        provability::lower_priority();
+    }
     let started = Instant::now();
 
     let mut stdin = SP1Stdin::new();
@@ -5659,6 +5737,11 @@ fn run_execute_sp1(
     if let Some(limit) = sp1_execute_cycle_limit() {
         context.max_cycles(limit);
     }
+    // The pre-claim provability check, in this same execution: the shape pass at every tier a card
+    // of this host may step down to, completeness and the final-state memory check; in a deep check
+    // also the precompile check and the full check at the depth and caps the host chose
+    // (`provability`).
+    provability::request_check(&mut context, check);
     let context = context.build();
     let runtime = sizing_runtime()?;
     // Gas calculation MUST stay enabled (the builder default). With `.calculate_gas(false)`
@@ -5675,7 +5758,16 @@ fn run_execute_sp1(
     refuse_unprovable_exit(report.exit_code)?;
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
-    refuse_unprovable(&report)?;
+    provability::log_report(report.provability_report.as_ref());
+    // Its verdict: a refusal of any layer, or a layer asked for that did not run, refuses the job
+    // before any claim; a cap is reported for the host to route (`provability::read_report`). Not
+    // `refuse_unprovable`, which also refuses at a cap.
+    let summary = provability::read_report(
+        report.provability_report.as_ref(),
+        check,
+        started.elapsed().as_secs_f64(),
+    )
+    .map_err(|why| anyhow::anyhow!("{UNPROVABLE}: {why}"))?;
     // The public values the guest commits here are byte-identical to the journal the
     // later Groth16 proof carries (both are a deterministic function of (ELF, input), and the host's
     // elf_hash gate makes measure-ELF == prove-ELF). The host checks the job's journal binding
@@ -5687,6 +5779,7 @@ fn run_execute_sp1(
         public_values.to_vec(),
         started.elapsed().as_secs_f64(),
         peak_host_bytes,
+        summary,
     ))
 }
 
@@ -5817,6 +5910,16 @@ fn prove_error_kind(msg: &str) -> ErrorKind {
     } else {
         ErrorKind::ProofFailed
     }
+}
+
+/// The kind a failed proof is answered with when its server named the cause (`failure-cause-v1`):
+/// `job` releases after this attempt, `ambiguous` gets another card, `resource` takes the
+/// out-of-memory path, `hardware` has the host prove the job again on the same card before it
+/// counts against the card (`sp1_check::error_kind_for`). `None`: no typed cause, and
+/// [`prove_error_kind`]'s reading of this binary's own phrases stands.
+fn typed_failure_kind(e: &anyhow::Error) -> Option<ErrorKind> {
+    e.downcast_ref::<provability::ServerProofFailed>()
+        .map(|t| zkminer_prover_protocol::sp1_check::error_kind_for(t.failure.cause))
 }
 
 /// The runtime the measurement's execution runs on (`run_execute_sp1`), made on first use: the SDK's
@@ -8878,8 +8981,13 @@ mod pk_cache_tests {
 
         // Gas calculation left at its default (enabled) → a real guest returns a POSITIVE instruction
         // count. `.calculate_gas(false)` would make this return Err for every guest.
-        let (cycles, _journal, _dur, _peak) = super::run_execute_sp1(cpu, elf, &input)
-            .expect("executing a valid guest must succeed and yield a cycle count");
+        let (cycles, _journal, _dur, _peak, _check) = super::run_execute_sp1(
+            cpu,
+            elf,
+            &input,
+            &super::provability::CheckOpts::measurement(None),
+        )
+        .expect("executing a valid guest must succeed and yield a cycle count");
         assert!(
             cycles > 0,
             "measured cycle count must be positive, got {cycles}"
@@ -8908,8 +9016,13 @@ mod pk_cache_tests {
             .unwrap();
         assert!(super::refuse_non_sha256_commitment(&public_values, &digest).is_ok());
         // And the measurement itself takes it.
-        super::run_execute_sp1(cpu, super::FIBONACCI_SP1_GUEST_ELF, &1000u32.to_le_bytes())
-            .unwrap();
+        super::run_execute_sp1(
+            cpu,
+            super::FIBONACCI_SP1_GUEST_ELF,
+            &1000u32.to_le_bytes(),
+            &super::provability::CheckOpts::measurement(None),
+        )
+        .unwrap();
     }
 
     /// Every embedded guest, with the inputs the benchmarks and integration tests give it, is
@@ -8932,8 +9045,61 @@ mod pk_cache_tests {
             ("memory-merkle", super::MEMORY_MERKLE_SP1_GUEST_ELF, 64),
             ("zkop-mix", super::ZKOP_MIX_SP1_GUEST_ELF, 20),
         ] {
-            if let Err(e) = super::run_execute_sp1(cpu, elf, &input.to_le_bytes()) {
+            if let Err(e) = super::run_execute_sp1(
+                cpu,
+                elf,
+                &input.to_le_bytes(),
+                &super::provability::CheckOpts::measurement(None),
+            ) {
                 panic!("{name}({input}) was refused: {e:#}");
+            }
+        }
+    }
+
+    /// The deep check (protocol 26) passes the embedded guests too: the precompile layer on every
+    /// one, and the full check on the guests whose precompile calls the prover cuts into shards of
+    /// their own (sha256, keccak, bigint), whose records the fork builds in the async runtime: given
+    /// a thread count it built them on a pool of its own, where they panicked, and every such job
+    /// that reached the full check was refused as unprovable (`CheckOpts::provability_opts`).
+    #[test]
+    fn the_deep_check_passes_the_embedded_guests() {
+        if super::FIBONACCI_SP1_GUEST_ELF.is_empty() {
+            eprintln!("skipping: the guest ELFs are stubbed (SP1_SKIP_PROGRAM_BUILD)");
+            return;
+        }
+        use zkminer_prover_protocol::sp1_check::Sp1DeepCheckRequest;
+        let cpu = test_cpu_prover();
+        let deep = |full: bool| {
+            super::provability::CheckOpts::with_layers(Sp1DeepCheckRequest {
+                precompile_check: !full,
+                full_check_cpu_secs: if full { 100_000 } else { 0 },
+                full_check_records: 2,
+                threads: 4,
+                ..Default::default()
+            })
+        };
+        for (name, elf, input, full) in [
+            (
+                "sha256-chain",
+                super::SHA256_CHAIN_SP1_GUEST_ELF,
+                10u32,
+                true,
+            ),
+            ("zkop-mix", super::ZKOP_MIX_SP1_GUEST_ELF, 2, true),
+            ("bigint-mul", super::BIGINT_MUL_SP1_GUEST_ELF, 64, false),
+            ("ecdsa-verify", super::ECDSA_VERIFY_SP1_GUEST_ELF, 8, false),
+            ("zkop-mix", super::ZKOP_MIX_SP1_GUEST_ELF, 20, false),
+        ] {
+            match super::run_execute_sp1(cpu, elf, &input.to_le_bytes(), &deep(full)) {
+                Ok((_, _, _, _, s)) => {
+                    assert!(s.deep.is_none(), "{name}: a deep check prices nothing");
+                    if full {
+                        assert!(s.fully_checked(), "{name}({input}): {s:?}");
+                    } else {
+                        assert!(s.precompile_checked, "{name}({input}): {s:?}");
+                    }
+                }
+                Err(e) => panic!("{name}({input}) was refused by the deep check: {e:#}"),
             }
         }
     }
@@ -8972,8 +9138,13 @@ mod pk_cache_tests {
             ratio(&plain)
         );
         // What the measurement reports, for the host to size the job by.
-        let (measured, ..) =
-            super::run_execute_sp1(cpu, &interleave, &300u32.to_le_bytes()).unwrap();
+        let (measured, ..) = super::run_execute_sp1(
+            cpu,
+            &interleave,
+            &300u32.to_le_bytes(),
+            &super::provability::CheckOpts::measurement(None),
+        )
+        .unwrap();
         assert_eq!(measured, super::sp1_proving_cost(&precompiles));
         assert!(measured > precompiles.total_instruction_count());
         assert_eq!(
@@ -9079,8 +9250,13 @@ mod pk_cache_tests {
             eprintln!("skipping: fibonacci guest ELF is stubbed (SP1_SKIP_PROGRAM_BUILD)");
             return;
         }
-        let err = super::run_execute_sp1(test_cpu_prover(), super::FIBONACCI_SP1_GUEST_ELF, &[])
-            .expect_err("a guest that panicked was measured clean");
+        let err = super::run_execute_sp1(
+            test_cpu_prover(),
+            super::FIBONACCI_SP1_GUEST_ELF,
+            &[],
+            &super::provability::CheckOpts::measurement(None),
+        )
+        .expect_err("a guest that panicked was measured clean");
         assert!(
             err.to_string().contains("exit code"),
             "refused for another reason: {err:#}"

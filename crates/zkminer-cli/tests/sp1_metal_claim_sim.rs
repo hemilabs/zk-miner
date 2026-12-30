@@ -352,6 +352,7 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
                 Some(Duration::from_secs(300)),
                 Some(program_id.0),
                 None,
+                None,
             ) {
                 Ok(m) => break m,
                 Err(e)

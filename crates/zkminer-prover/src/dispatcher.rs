@@ -336,6 +336,33 @@ pub enum BenchmarkProgressKind {
     Finished { succeeded: bool },
 }
 
+/// The RAM an SP1 request on a measure slot is charged on a host with `total` bytes (`set_up`: its
+/// worker has built its CPU prover): the guest's charge and the measurement's check
+/// (`check_bytes` less `deep_bytes`), within what the host may admit at all, and a deep check's
+/// `deep_bytes` on top, never lowered to fit.
+fn sp1_measure_ram_want(total: u64, set_up: bool, check_bytes: u64, deep_bytes: u64) -> u64 {
+    let guest = crate::memory::sp1_measure_charge_bytes(total, set_up);
+    guest
+        .saturating_add(check_bytes.saturating_sub(deep_bytes))
+        .min(crate::memory::max_admissible_budget(total).max(guest))
+        .saturating_add(deep_bytes)
+}
+
+/// What a request on a measure slot runs (`WorkerPool::measure_on_slot`).
+enum MeasureCommand {
+    /// A measurement (`WorkerCommand::Execute`).
+    Execute {
+        program_id: Option<[u8; 32]>,
+        po2: Option<u8>,
+        sp1_check: Option<zkminer_prover_protocol::sp1_check::Sp1CheckRequest>,
+    },
+    /// SP1's deep check (`WorkerCommand::Sp1DeepCheck`), charged `deep_bytes` beyond a measurement.
+    Sp1Deep {
+        request: zkminer_prover_protocol::sp1_check::Sp1DeepCheckRequest,
+        deep_bytes: u64,
+    },
+}
+
 /// What a pre-claim `Execute` measured (see [`WorkerPool::execute_cycles`]).
 #[derive(Debug, Clone)]
 pub struct ExecuteMeasurement {
@@ -357,6 +384,9 @@ pub struct ExecuteMeasurement {
     pub user_cycles: Option<u64>,
     /// The keccak proof charges inside `cycles`; `None` as for `user_cycles`.
     pub keccak_cycles: Option<u64>,
+    /// SP1: what the measurement's provability check found beside its verdict
+    /// (`sp1_check::Sp1CheckSummary`); `None` from another backend.
+    pub sp1_check: Option<zkminer_prover_protocol::sp1_check::Sp1CheckSummary>,
 }
 
 impl ExecuteMeasurement {
@@ -2942,6 +2972,30 @@ fn spawn_refusal(
         }
     }
     None
+}
+
+/// The element threshold the operator fixed by hand for SP1 (`SP1_GPU_ELEMENT_THRESHOLD`), which a
+/// worker then proves at as is: checked by every measurement too.
+fn operator_sp1_threshold() -> Option<u64> {
+    std::env::var(zkminer_prover_protocol::types::SP1_ELEMENT_THRESHOLD_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// An SP1 card as the measurement's tier list counts it ([`sp1_check::sp1_check_tiers`]): its kind
+/// and total VRAM. A card of another kind (the Apple GPU's Metal server, whose tiers are its own)
+/// counts as one of unknown VRAM, which checks every tier.
+///
+/// [`sp1_check::sp1_check_tiers`]: zkminer_prover_protocol::sp1_check::sp1_check_tiers
+fn sp1_check_card(
+    gpu_tag: &str,
+    vram_bytes: Option<u64>,
+) -> (zkminer_prover_protocol::types::Sp1Gpu, Option<u64>) {
+    let gpu = zkminer_prover_protocol::types::Sp1Gpu::from_gpu_tag(gpu_tag);
+    match gpu_tag {
+        "cuda" | "rocm" | "intel" => (gpu, vram_bytes),
+        _ => (gpu, None),
+    }
 }
 
 fn gpu_vram_bytes(
@@ -7716,6 +7770,21 @@ impl WorkerPool {
                     );
                     env.insert("GAS_TRACE_CHUNK_SLOTS".into(), "2".into());
                     env.insert("TRACE_CHUNK_SLOTS".into(), "2".into());
+                    // The tiers this card may prove at, which the measurements' pre-claim check
+                    // covers (their union over the host's cards): the worker declines a server
+                    // that reports a threshold outside them.
+                    let (gpu, vram) =
+                        sp1_check_card(gpu_tag, gpu_vram_bytes(gpu_tag, device_index, pci_bus_id));
+                    env.insert(
+                        zkminer_prover_protocol::sp1_check::SP1_CHECK_TIERS_ENV.into(),
+                        zkminer_prover_protocol::sp1_check::format_tiers(
+                            &zkminer_prover_protocol::sp1_check::sp1_step_down_ladder(
+                                gpu,
+                                vram,
+                                operator_sp1_threshold(),
+                            ),
+                        ),
+                    );
                 }
                 if let Some(i) = device_index {
                     // Occupancy is settled by the slot key; the PIN is a separate question, and for
@@ -8124,6 +8193,10 @@ impl WorkerPool {
         // never touched: it is a cheap, CPU-only, server-less process whose in-process RSS self-guard
         // `exit(101)` on a ballooning guest kills only the throwaway worker, never the warm prover.
         let mut risc0_measure_path: Option<PathBuf> = None;
+        // This host's SP1 cards (kind, total VRAM), for the tiers its measurements check jobs at
+        // (`sp1_check::sp1_check_tiers`): every tier a card may prove a claimed job at, step-downs
+        // after an out-of-memory included. None known (measure-only): every tier.
+        let mut sp1_cards: Vec<(zkminer_prover_protocol::types::Sp1Gpu, Option<u64>)> = Vec::new();
 
         for DiscoveredWorker {
             backend,
@@ -8159,6 +8232,9 @@ impl WorkerPool {
             };
 
             let vram_bytes = gpu_vram_bytes(&gpu_tag, device_index, pci_bus_id.as_deref());
+            if backend == zkminer_prover_protocol::BACKEND_SP1 {
+                sp1_cards.push(sp1_check_card(&gpu_tag, vram_bytes));
+            }
             let check = |outcome| SlotCheck {
                 backend: backend.clone(),
                 gpu_tag: gpu_tag.clone(),
@@ -8496,6 +8572,18 @@ impl WorkerPool {
                 // (overrides any inherited value) and carried in `spawn_env` across respawns. Inert on
                 // the portable executor.
                 menv.insert("GAS_TRACE_CHUNK_SLOTS".to_string(), "2".to_string());
+                // The tiers its provability check replays the splicer at: every one a card of this
+                // host may prove a claimed job at, the step-down ladder's floor included. Carried
+                // across respawns in `spawn_env`.
+                menv.insert(
+                    zkminer_prover_protocol::sp1_check::SP1_CHECK_TIERS_ENV.to_string(),
+                    zkminer_prover_protocol::sp1_check::format_tiers(
+                        &zkminer_prover_protocol::sp1_check::sp1_check_tiers(
+                            &sp1_cards,
+                            operator_sp1_threshold(),
+                        ),
+                    ),
+                );
                 // Layer-A enforced cap (locked #1/#2). SP1 reads `MEMORY_LIMIT` (bytes) and SIGKILLs the
                 // guest at that RSS via a 100 ms monitor, surfacing an in-band `TooMuchMemory` — the
                 // IMAGE balloon that is the real SIGBUS/OOM driver is bounded HERE. Explicit and
@@ -11656,6 +11744,7 @@ impl WorkerPool {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_cycles(
         &self,
         backend: &str,
@@ -11669,7 +11758,113 @@ impl WorkerPool {
         // The segment size to execute at (risc0): the size of a card that may prove the job, since a
         // guest can tell the size it runs at. `None` = the worker's default.
         po2: Option<u8>,
+        // SP1: the measurement's layers of the pre-claim provability check
+        // (`sp1_check::Sp1CheckRequest`); `None` = the standard ones. Other backends ignore it.
+        sp1_check: Option<zkminer_prover_protocol::sp1_check::Sp1CheckRequest>,
     ) -> anyhow::Result<ExecuteMeasurement> {
+        self.measure_on_slot(
+            backend,
+            elf,
+            input_data,
+            timeout,
+            MeasureCommand::Execute {
+                program_id,
+                po2,
+                sp1_check,
+            },
+        )
+    }
+
+    /// SP1's deep check (`WorkerCommand::Sp1DeepCheck`, protocol 26): `elf` executed again on
+    /// `input_data` on a measure worker, with the deeper layers of the pre-claim provability check
+    /// that `request` asks for, for a job the gating policy routed to them after a clean
+    /// measurement. Run exactly as a measurement is ([`Self::execute_cycles`]: a free measure slot,
+    /// the same charge, watchdog, preemption and typed outcomes), and charged `deep_bytes` more,
+    /// RAM and (Windows) commit, which the caller sized from the measurement's prediction
+    /// (`memory::sp1_deep_check_bytes`): reserved for this request only, never up front. On
+    /// Windows its worker's job limit is raised by as much just before the request is sent (the
+    /// worker answers it and is ended); a limit that cannot be raised runs nothing. A shortage is
+    /// the typed `HostMemoryShortage` with nothing run, which the caller may retry with fewer
+    /// records in flight. The answer is the measurement's (`ExecuteMeasurement`), its `sp1_check`
+    /// what the deeper layers found; a refusal is an error, as for a measurement.
+    pub fn sp1_deep_check(
+        &self,
+        elf: &[u8],
+        input_data: &[u8],
+        timeout: Option<Duration>,
+        request: zkminer_prover_protocol::sp1_check::Sp1DeepCheckRequest,
+        deep_bytes: u64,
+    ) -> anyhow::Result<ExecuteMeasurement> {
+        self.measure_on_slot(
+            zkminer_prover_protocol::BACKEND_SP1,
+            elf,
+            input_data,
+            timeout,
+            MeasureCommand::Sp1Deep {
+                request,
+                deep_bytes,
+            },
+        )
+    }
+
+    /// Whether a deep check charged `deep_bytes` beyond a measurement could ever be admitted on
+    /// this host, with nothing else running: its RAM within the host's less the reserve, and on
+    /// Windows its commit within the host's; never on macOS. One that never could is not tried
+    /// (`sp1_preclaim::run_deep`), and the job is routed as not deep-checked.
+    pub fn sp1_deep_check_ever_fits(&self, deep_bytes: u64) -> bool {
+        // macOS: never. A measure worker's footprint guard is set when it is spawned
+        // (`memory::sp1_metal_measure_ceiling_bytes`, room for a measurement) and is not raised
+        // for one request, so a deep check would end itself at it, counted against the job.
+        if cfg!(target_os = "macos") {
+            return false;
+        }
+        let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
+        let ram = sp1_measure_ram_want(
+            total,
+            true,
+            crate::memory::SP1_MEASURE_CHECK_BYTES.saturating_add(deep_bytes),
+            deep_bytes,
+        );
+        if ram.saturating_add(crate::memory::DEFAULT_HOST_RESERVE_BYTES) > total {
+            return false;
+        }
+        match crate::memory::commit_figures() {
+            Some(c) => !crate::memory::commit_never_admitted(
+                crate::memory::measure_commit_charge(
+                    zkminer_prover_protocol::BACKEND_SP1,
+                    total,
+                    true,
+                )
+                .saturating_add(deep_bytes),
+                c.total,
+            ),
+            None => true,
+        }
+    }
+
+    /// One request that runs a requester's guest on a measure slot: a measurement
+    /// ([`Self::execute_cycles`]) or SP1's deep check ([`Self::sp1_deep_check`]).
+    fn measure_on_slot(
+        &self,
+        backend: &str,
+        elf: &[u8],
+        input_data: &[u8],
+        timeout: Option<Duration>,
+        command: MeasureCommand,
+    ) -> anyhow::Result<ExecuteMeasurement> {
+        // A deep check is SP1's, on its dedicated measure workers only: never on a prove worker,
+        // whose warm server a watchdog kill would take with it.
+        if matches!(command, MeasureCommand::Sp1Deep { .. })
+            && !(backend == zkminer_prover_protocol::BACKEND_SP1
+                && self.measure_workers.contains_key(backend))
+        {
+            anyhow::bail!("the SP1 deep check runs on a dedicated SP1 measure worker only");
+        }
+        // What the request holds beyond a measurement (SP1's deep check), charged with it.
+        let deep_bytes = match &command {
+            MeasureCommand::Sp1Deep { deep_bytes, .. } => *deep_bytes,
+            MeasureCommand::Execute { .. } => 0,
+        };
         // A free measure slot (see `measure_slot`): typed `MeasureSlotsBusy` when none is.
         let (key, entry, mut slot) = self.measure_slot(backend)?;
         let key = key.as_str();
@@ -11721,7 +11916,16 @@ impl WorkerPool {
                     .handle
                     .as_ref()
                     .is_some_and(|h| self.measure_slot_set_up(key, h));
-            let (charge, commit) = self.reserve_measure_charge(key, backend, total, set_up)?;
+            // What the measurement's layers of the pre-claim provability check hold beside the
+            // guest (`memory::SP1_MEASURE_CHECK_BYTES`), and a deep check's deeper layers, charged
+            // with it.
+            let check_bytes = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+                crate::memory::SP1_MEASURE_CHECK_BYTES.saturating_add(deep_bytes)
+            } else {
+                0
+            };
+            let (charge, commit) =
+                self.reserve_measure_charge(key, backend, total, set_up, check_bytes, deep_bytes)?;
             (Some(charge), commit)
         } else if matches!(backend, "risc0" | "openvm") {
             // FALLBACK: risc0/openvm with NO dedicated measure pool provisioned (its binary was not
@@ -11853,12 +12057,46 @@ impl WorkerPool {
                 ))),
             )
         });
-        let sent = handle.send(&WorkerCommand::Execute {
-            request_id,
-            elf: elf.to_vec(),
-            input_data: input_data.to_vec(),
-            program_id,
-            po2,
+        // Windows: a deep check's worker may commit what it was reserved beyond a measurement. Its
+        // job's limit is raised by as much now, before it has the guest; the worker answers this
+        // one request and is ended (`end_used_measure_worker`), so the limit is never lowered.
+        #[cfg(windows)]
+        if deep_bytes > 0 {
+            if let Err(e) = handle.raise_job_commit_limit(deep_bytes) {
+                return Err(anyhow::Error::new(
+                    zkminer_prover_protocol::types::HostMemoryShortage {
+                        kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                        attempted: false,
+                        slot_key: key.to_string(),
+                        needed: deep_bytes,
+                        reserved: self.reserved_host_memory(),
+                        available: crate::memory::mem_available_bytes().unwrap_or(0),
+                    },
+                )
+                .context(format!(
+                    "the measure worker's job limit could not be raised for the deep check: {e}"
+                )));
+            }
+        }
+        let sent = handle.send(&match command {
+            MeasureCommand::Execute {
+                program_id,
+                po2,
+                sp1_check,
+            } => WorkerCommand::Execute {
+                request_id,
+                elf: elf.to_vec(),
+                input_data: input_data.to_vec(),
+                program_id,
+                po2,
+                sp1_check,
+            },
+            MeasureCommand::Sp1Deep { request, .. } => WorkerCommand::Sp1DeepCheck {
+                request_id,
+                elf: elf.to_vec(),
+                input_data: input_data.to_vec(),
+                request,
+            },
         });
         if sent.is_ok() && self.measure_workers.contains_key(backend) {
             // Sent: this worker answers for this guest and no other, and is replaced.
@@ -12045,6 +12283,7 @@ impl WorkerPool {
                 host_entropy_reads,
                 user_cycles,
                 keccak_cycles,
+                sp1_check,
                 ..
             } => {
                 Self::note_guest_ran(&mut slot, key);
@@ -12079,6 +12318,7 @@ impl WorkerPool {
                     host_entropy_reads,
                     user_cycles,
                     keccak_cycles,
+                    sp1_check,
                 })
             }
             WorkerResponse::Error { kind, message, .. } => {
@@ -16090,14 +16330,24 @@ impl WorkerPool {
         backend: &str,
         total: u64,
         set_up: bool,
+        // What the measurement's pre-claim check may hold beside the guest (SP1), charged with it,
+        // within what the host may admit at all.
+        check_bytes: u64,
+        // What the request holds beyond a measurement (SP1's deep check: part of `check_bytes`),
+        // RAM and on Windows commit (its worker's job limit is raised by as much). Never lowered
+        // to fit: what it was sized from is what it may take.
+        deep_bytes: u64,
     ) -> anyhow::Result<(crate::memory::MemoryReservation<'_>, u64)> {
         let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
-            crate::memory::sp1_measure_charge_bytes(total, set_up)
+            sp1_measure_ram_want(total, set_up, check_bytes, deep_bytes)
         } else {
             crate::memory::RISC0_EXECUTE_PEAK_BYTES.min(crate::memory::max_admissible_budget(total))
         };
         let commit_want = if crate::memory::commit_figures().is_some() {
-            crate::memory::measure_commit_charge(backend, total, set_up)
+            // Its job's limit leaves room for the measurement's layers of the check
+            // (`SP1_MEASURE_CHECK_BYTES`), so the commit it may take is charged whole already; a
+            // deep check's limit is raised by `deep_bytes`, charged too.
+            crate::memory::measure_commit_charge(backend, total, set_up).saturating_add(deep_bytes)
         } else {
             0
         };
@@ -20123,8 +20373,13 @@ impl WorkerPool {
                 } else {
                     // Whatever else it says went wrong: not counted against the slot (a program
                     // that cannot be proved fails the same way on a healthy worker), and its
-                    // worker answers no later job (`end_unproven_worker`). For SP1 the fresh
-                    // worker brings a fresh GPU server, which may be what could no longer prove.
+                    // worker answers no later job (`end_unproven_worker`). That includes
+                    // `JobUnprovable` (v25), the server's typed word that the job fails on every
+                    // card, and `CardFault` (v25), its word that the failure was the device's: a
+                    // guest can reach a fault that one vendor's device code alone has, which reads
+                    // the same, so the host proves the job again here before it counts anything
+                    // against the card (`strike_slot`). For SP1 the fresh worker brings a fresh GPU
+                    // server, which may be what could no longer prove.
                     Self::end_unproven_worker(&mut slot, entry, key);
                     if let Some(declined) =
                         self.sp1_server_declined(&mut slot, entry, key, &kind, &message)
@@ -20235,6 +20490,32 @@ impl WorkerPool {
             }
         }
         Ok(())
+    }
+
+    /// Counts a failure against slot `key` that the host settled on the card: its device failed a
+    /// proof where the same job then proved on it, or failed differently, or a known-good proof
+    /// (`canary_slot`) then failed there. The worker is ended, as for any failure counted against a
+    /// slot, and the slot's respawn backoff applies.
+    pub fn strike_slot(&self, key: &str, why: &str) {
+        let Some(entry) = self.workers.get(key) else {
+            return;
+        };
+        let mut slot = entry.slot.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::error!("Worker {key}: counted against the card: {why}");
+        entry.clear_pid();
+        if let Some(h) = slot.handle.as_mut() {
+            h.kill();
+        }
+        Self::mark_slot_failed(&mut slot, entry);
+        Self::note_death_mid_proof(&mut slot, key);
+    }
+
+    /// A known-good proof on slot `key`: its benchmark guest, proven as a benchmark is (its GPU
+    /// guard, its memory reservation, its timeout), and its rows thrown away. `Ok` when it proved.
+    /// What the host runs on a card whose device failed a job's proof the same way twice: a card
+    /// that proves this passes, and the failure was the job's on that backend.
+    pub fn canary_slot(&self, key: &str) -> Result<()> {
+        self.benchmark_slot(key).map(|_| ())
     }
 
     /// Mark a worker slot as failed: clear handle, zero PID, increment failure counter.
@@ -26125,10 +26406,13 @@ mod tests {
                 .unwrap_or(after.len());
             &after[..end]
         };
-        // `execute_cycles` charges through `reserve_measure_charge`.
-        assert!(body("pub fn execute_cycles(").contains("self.reserve_measure_charge("));
+        // `execute_cycles` (and the deep check) charge through `reserve_measure_charge`.
+        assert!(body("pub fn execute_cycles(").contains("self.measure_on_slot("));
+        assert!(body("pub fn sp1_deep_check(").contains("self.measure_on_slot("));
+        assert!(body("fn measure_on_slot(").contains("self.reserve_measure_charge("));
+        assert!(body("fn reserve_measure_charge(").contains("sp1_measure_ram_want("));
         for f in [
-            "fn reserve_measure_charge(",
+            "fn sp1_measure_ram_want(",
             "pub fn derive_program_id(",
             "pub fn warm_measure_worker(",
         ] {
@@ -26231,7 +26515,15 @@ mod tests {
         assert!(!pool.has_idle_or_revivable_worker("sp1"));
 
         let err = pool
-            .execute_cycles("risc0", &[], &[], Some(Duration::from_secs(1)), None, None)
+            .execute_cycles(
+                "risc0",
+                &[],
+                &[],
+                Some(Duration::from_secs(1)),
+                None,
+                None,
+                None,
+            )
             .expect_err("respawn of /dev/null fails, so nothing can measure");
         assert!(
             format!("{err:#}").contains("down and not revivable"),
@@ -28982,7 +29274,8 @@ mod preemption_tests {
         let pool = empty_pool();
         let total = crate::memory::mem_total_bytes().unwrap();
         let key = "risc0:measure:0";
-        let Ok((charge, commit)) = pool.reserve_measure_charge(key, "risc0", total, false) else {
+        let Ok((charge, commit)) = pool.reserve_measure_charge(key, "risc0", total, false, 0, 0)
+        else {
             eprintln!("skipped: no room on this host for a measurement now");
             return;
         };
@@ -29019,7 +29312,7 @@ mod preemption_tests {
             commit_peak: peak,
         }];
         let err = pool
-            .reserve_measure_charge(key, "risc0", total, false)
+            .reserve_measure_charge(key, "risc0", total, false, 0, 0)
             .err()
             .expect("held for the claimed proof's commit");
         assert!(err
@@ -30924,7 +31217,7 @@ mod learned_host_peak_tests {
     #[test]
     fn a_measurement_that_took_commit_itself_is_never_the_hosts() {
         let src = include_str!("dispatcher.rs");
-        let exec = &src[src.find("    pub fn execute_cycles(").unwrap()..];
+        let exec = &src[src.find("    fn measure_on_slot(").unwrap()..];
         let exec = &exec[..exec.find("\n    pub fn ").unwrap_or(exec.len())];
         let death = exec
             .find("&& crate::memory::measure_death_is_the_hosts(")

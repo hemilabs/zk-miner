@@ -120,6 +120,7 @@ fn measure(
             input_data: 300u32.to_le_bytes().to_vec(),
             program_id: None,
             po2: None,
+            sp1_check: None,
         }
     };
     write_message(&mut stdin, &request).unwrap();

@@ -682,6 +682,55 @@ fn main() {
                     },
                     user_cycles: Some(1000),
                     keccak_cycles: Some(0),
+                    sp1_check: None,
+                };
+                write_message(&mut stdout, &resp).unwrap();
+            }
+
+            // SP1's deep check (protocol 26), as a measurement of 1,000 cycles whose deeper layers
+            // passed: the full check when it was asked for, the precompile layer otherwise. Crashes
+            // and hangs as `Execute` does.
+            WorkerCommand::Sp1DeepCheck {
+                request_id,
+                request,
+                ..
+            } => {
+                if (crash_on == "execute" || crash_on == "both") && crash_due() {
+                    std::process::exit(crash_code);
+                }
+                set_up();
+                if hang_on == "execute" || hang_on == "both" {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    }
+                }
+                use zkminer_prover_protocol::sp1_check::{FullCheckOutcome, Sp1CheckSummary};
+                let resp = WorkerResponse::ExecuteResult {
+                    request_id,
+                    cycles: 1000,
+                    duration_secs: 0.01,
+                    journal_len: journal.len() as u64,
+                    peak_host_bytes: 0,
+                    journal: Some(journal.clone()),
+                    host_entropy_reads: Some(0),
+                    user_cycles: Some(1000),
+                    keccak_cycles: Some(0),
+                    sp1_check: Some(Sp1CheckSummary {
+                        identity: "mock/deep".to_string(),
+                        precompile_capped: false,
+                        precompile_events: 0,
+                        full_check: if request.full_check_cpu_secs > 0 {
+                            FullCheckOutcome::Passed
+                        } else {
+                            FullCheckOutcome::NotAsked
+                        },
+                        tiers: Vec::new(),
+                        check_secs: 0.01,
+                        full_check_secs: 0.0,
+                        threads: 1,
+                        precompile_checked: request.precompile_check,
+                        deep: None,
+                    }),
                 };
                 write_message(&mut stdout, &resp).unwrap();
             }

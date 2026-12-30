@@ -186,6 +186,7 @@ fn a_confined_gpu_worker_proves() {
         input_data: input.clone(),
         program_id: Some(image_id),
         po2: Some(po2),
+        sp1_check: None,
     }) {
         WorkerResponse::ExecuteResult {
             cycles, journal, ..

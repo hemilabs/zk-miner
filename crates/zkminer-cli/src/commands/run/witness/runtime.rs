@@ -8783,7 +8783,9 @@ fn failure_class(e: &anyhow::Error) -> PostLockFailureClass {
         match w.kind {
             _ if w.is_gpu_oom() => PostLockFailureClass::ResourceLimit,
             ErrorKind::ResourceExhausted => PostLockFailureClass::ResourceLimit,
-            ErrorKind::ProofFailed => PostLockFailureClass::Gpu,
+            // A device's failure (v25) is the device's too. (`JobUnprovable` stays a prover crash
+            // here: it has no witness class of its own yet.)
+            ErrorKind::ProofFailed | ErrorKind::CardFault => PostLockFailureClass::Gpu,
             ErrorKind::InputMismatch => PostLockFailureClass::BundleLoss,
             _ => PostLockFailureClass::ProverCrash,
         }

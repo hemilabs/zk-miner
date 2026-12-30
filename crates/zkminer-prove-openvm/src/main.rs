@@ -142,6 +142,16 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 write_message(&mut stdout, &resp)?;
             }
 
+            // SP1's deep check (protocol 26): not this backend's.
+            WorkerCommand::Sp1DeepCheck { request_id, .. } => {
+                let resp = WorkerResponse::Error {
+                    request_id,
+                    kind: ErrorKind::Internal,
+                    message: "the SP1 deep check is not supported by this worker".to_string(),
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
             WorkerCommand::Capabilities => {
                 let resp = WorkerResponse::CapabilitiesReport {
                     backend: BACKEND_OPENVM.to_string(),

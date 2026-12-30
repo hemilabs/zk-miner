@@ -98,13 +98,17 @@ impl ExecFlavour {
     /// The `pids.max` of the worker's cgroup (Linux; a Windows job is held to one process, whatever
     /// its threads). risc0: two tasks (the main thread and the executor's segment thread) and slack.
     /// SP1: the main thread (which runs the gas pass's workers), at most four blocking threads of
-    /// its runtime (the executor, and deferred-proof checks), and rayon's one (the ELF decoder's),
-    /// and slack. The worker cannot fork or exec under its seccomp profile either way; this bounds
-    /// what a hostile ELF could make the executor spawn.
+    /// its runtime (the executor, and deferred-proof checks), the pre-claim provability check's
+    /// threads (a planner per tier and its feeder, the precompile layer's collector and up to
+    /// [`WITNESS_SP1_CHECK_THREADS_MAX`] replays, and rayon's pool of as many), and slack. The worker
+    /// cannot fork or exec under its seccomp profile either way; this bounds what a hostile ELF
+    /// could make the executor spawn.
+    ///
+    /// [`WITNESS_SP1_CHECK_THREADS_MAX`]: zkminer_prover_protocol::WITNESS_SP1_CHECK_THREADS_MAX
     pub const fn pids_max(self) -> u32 {
         match self {
             Self::Risc0 => 4,
-            Self::Sp1 => 8,
+            Self::Sp1 => 16 + 2 * zkminer_prover_protocol::WITNESS_SP1_CHECK_THREADS_MAX as u32,
         }
     }
 

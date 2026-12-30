@@ -278,6 +278,7 @@ pub(crate) fn caps(total_staked: u128) -> Caps {
         job: policy().cap(total_staked),
         stake: stake_policy().cap(total_staked),
         chain: None,
+        stranger: super::standing::stranger_caps(total_staked, floor().unwrap_or(0)),
     }
 }
 
@@ -326,6 +327,35 @@ pub(crate) struct Caps {
     /// What every lock of this prover comes to on chain, from a fresh stake read; `None` when the
     /// read is stale or missing, and the stake-wide sum is then the registry's alone.
     pub chain: Option<ChainLocked>,
+    /// The caps on jobs of submitters with no paid history (`standing`); `None`: none apply (the
+    /// stake is not known yet).
+    pub stranger: Option<StrangerCaps>,
+}
+
+/// The caps on jobs by submitter standing (`[prover.strangers]`, `standing`): a job whose proof
+/// fails for a reason of its own is released after one attempt, in seconds, so these, not proving
+/// time, bound what a submitter with no paid history can cost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StrangerCaps {
+    /// What one stranger job may lock: `max(floor, job_collateral_fraction × stake)`.
+    pub job: u128,
+    /// What every stranger lock held here may come to: `max(2 × floor, locks_fraction × stake)`.
+    pub all: u128,
+    /// The strangers' penalty pool is spent: no stranger job is claimed until it rolls.
+    pub pool_spent: bool,
+    /// A paying submitter's job may lock at most this many times what they paid in 90 days, or
+    /// [`StrangerCaps::job`] if that is more (`payer_collateral_multiple`).
+    pub payer_multiple: f64,
+}
+
+// The multiple is validated finite (`StrangerConfig::validate`), so equality is total.
+impl Eq for StrangerCaps {}
+
+impl StrangerCaps {
+    /// What one job of a payer who paid `paid_wei` in 90 days may lock.
+    pub(crate) fn payer_job(&self, paid_wei: u128) -> u128 {
+        (((paid_wei as f64) * self.payer_multiple.max(0.0)) as u128).max(self.job)
+    }
 }
 
 /// The chain's figure for every lock of this prover (`stake_info.locked_collateral`) and the block it
@@ -379,6 +409,32 @@ pub(crate) enum CapVerdict {
         required: u128,
         cap: u128,
     },
+    /// Its submitter has no paid history, and the job alone would lock more than a stranger's job
+    /// may: set aside (its terms are fixed while it is Open).
+    OverStrangerJob {
+        required: u128,
+        cap: u128,
+    },
+    /// With every stranger lock held here (`held`), it would lock more than they may together.
+    OverStrangers {
+        held: u128,
+        required: u128,
+        cap: u128,
+    },
+    /// Its submitter has no paid history, and the strangers' penalty pool is spent.
+    StrangerPoolSpent,
+    /// Its submitter pays this miner, but has paid too little in 90 days for what it would lock.
+    OverPayerHistory {
+        required: u128,
+        cap: u128,
+    },
+    /// A listed or paying submitter's job whose full pre-claim check did not fit its band: it may
+    /// lock at most this share of the stake (`[prover.sp1_preclaim]
+    /// unchecked_collateral_fraction`).
+    OverUnchecked {
+        required: u128,
+        cap: u128,
+    },
     /// With every lock of this prover not settled (`held`: those held here, or the chain's figure and
     /// the claims it does not show yet, whichever is more), it would take more of the stake than all
     /// of them may lock together: not now, while they are (and never, when it alone is over).
@@ -393,8 +449,13 @@ impl CapVerdict {
     /// Whether the job stays over the cap for as long as it is Open (not only while others are held).
     pub(crate) fn is_final(&self) -> bool {
         match *self {
-            CapVerdict::OverJob { .. } => true,
+            CapVerdict::OverJob { .. }
+            | CapVerdict::OverStrangerJob { .. }
+            | CapVerdict::OverPayerHistory { .. }
+            | CapVerdict::OverUnchecked { .. }
+            | CapVerdict::StrangerPoolSpent => true,
             CapVerdict::OverStake { required, cap, .. } => required > cap,
+            CapVerdict::OverStrangers { required, cap, .. } => required > cap,
             _ => false,
         }
     }
@@ -420,6 +481,37 @@ impl CapVerdict {
                 "its submitter's unsettled jobs here lock {} HEMI: with its {} HEMI that is over the {} HEMI \
                  one submitter may lock ({FRACTION_ENV})",
                 fmt_hemi(held),
+                fmt_hemi(required),
+                fmt_hemi(cap)
+            )),
+            CapVerdict::OverStrangerJob { required, cap } => Some(format!(
+                "its submitter has no paid history here, and it would lock up to {} HEMI, over the \
+                 {} HEMI one such job may lock ([prover.strangers] job_collateral_fraction)",
+                fmt_hemi(required),
+                fmt_hemi(cap)
+            )),
+            CapVerdict::OverStrangers { held, required, cap } => Some(format!(
+                "jobs of submitters with no paid history lock {} HEMI here: with its {} HEMI that \
+                 is over the {} HEMI they may lock together ([prover.strangers] locks_fraction)",
+                fmt_hemi(held),
+                fmt_hemi(required),
+                fmt_hemi(cap)
+            )),
+            CapVerdict::StrangerPoolSpent => Some(
+                "its submitter has no paid history here, and release penalties on such jobs \
+                 have spent their pool ([prover.strangers] pool_fraction, pool_days)"
+                    .to_string(),
+            ),
+            CapVerdict::OverPayerHistory { required, cap } => Some(format!(
+                "it would lock up to {} HEMI, over the {} HEMI its submitter's payments here in 90 \
+                 days allow one job ([prover.strangers] payer_collateral_multiple)",
+                fmt_hemi(required),
+                fmt_hemi(cap)
+            )),
+            CapVerdict::OverUnchecked { required, cap } => Some(format!(
+                "its full pre-claim check costs more than its band, and it would lock up to {} \
+                 HEMI, over the {} HEMI such a job may lock ([prover.sp1_preclaim] \
+                 unchecked_collateral_fraction)",
                 fmt_hemi(required),
                 fmt_hemi(cap)
             )),
@@ -488,12 +580,62 @@ fn refusals(
     lock_at: &HashMap<B256, u64>,
     reserved: u128,
 ) -> Vec<CapVerdict> {
+    refusals_with(
+        jid,
+        job,
+        caps,
+        held,
+        lock_at,
+        reserved,
+        &super::standing::standing,
+    )
+}
+
+/// [`refusals`], with each submitter's standing (`standing::standing`) given.
+fn refusals_with(
+    jid: B256,
+    job: &Exposure,
+    caps: Caps,
+    held: &HashMap<B256, Exposure>,
+    lock_at: &HashMap<B256, u64>,
+    reserved: u128,
+    standing: &dyn Fn(Address) -> super::standing::Standing,
+) -> Vec<CapVerdict> {
+    use super::standing::Standing;
+    let is_stranger = |a: Address| standing(a) == Standing::Stranger;
     let mut out = Vec::new();
     let required = job.collateral;
     let others = || held.iter().filter(|(j, _)| **j != jid).map(|(_, e)| e);
     let sum = |it: &mut dyn Iterator<Item = &Exposure>| {
         it.fold(0u128, |s, e| s.saturating_add(e.collateral))
     };
+    // A payer's job: within what their payments allow one job.
+    if let (Some(sc), Standing::Paying { paid_wei }) = (caps.stranger, standing(job.submitter)) {
+        let cap = sc.payer_job(paid_wei);
+        if required > cap {
+            return vec![CapVerdict::OverPayerHistory { required, cap }];
+        }
+    }
+    // Strangers first: their refusals for good come before any share's.
+    if let Some(sc) = caps.stranger.filter(|_| is_stranger(job.submitter)) {
+        if sc.pool_spent {
+            return vec![CapVerdict::StrangerPoolSpent];
+        }
+        if required > sc.job {
+            return vec![CapVerdict::OverStrangerJob {
+                required,
+                cap: sc.job,
+            }];
+        }
+        let strangers = sum(&mut others().filter(|e| is_stranger(e.submitter)));
+        if strangers.saturating_add(required) > sc.all {
+            out.push(CapVerdict::OverStrangers {
+                held: strangers,
+                required,
+                cap: sc.all,
+            });
+        }
+    }
     if let Some(cap) = caps.job {
         if required > cap {
             return vec![CapVerdict::OverJob { required, cap }];
@@ -794,6 +936,33 @@ static HELD: Mutex<Option<Registry>> = Mutex::new(None);
 fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
     let mut g = HELD.lock().unwrap_or_else(|p| p.into_inner());
     f(g.get_or_insert_with(Registry::default))
+}
+
+/// What the job `jid` held here locks, wei, if it is held.
+pub(crate) fn held_collateral(jid: B256) -> Option<u128> {
+    with_held(|h| h.get(&jid).map(|e| e.collateral))
+}
+
+/// What every lock held here would cost in release penalties, at the contract's least rate (the
+/// daily penalty budget counts it once a release has been counted).
+pub(crate) fn held_release_penalties() -> u128 {
+    with_held(|h| {
+        h.values().fold(0u128, |s, e| {
+            s.saturating_add(
+                e.collateral
+                    .saturating_mul(super::standing::RELEASE_PENALTY_BPS)
+                    / 10_000,
+            )
+        })
+    })
+}
+
+/// The penalty of one release at the deployment's per-job floor collateral (0 while unread).
+pub(crate) fn floor_release_penalty() -> u128 {
+    floor()
+        .unwrap_or(0)
+        .saturating_mul(super::standing::RELEASE_PENALTY_BPS)
+        / 10_000
 }
 
 fn with_held<T>(f: impl FnOnce(&mut HashMap<B256, Exposure>) -> T) -> T {
@@ -1212,6 +1381,7 @@ mod tests {
             job,
             stake: None,
             chain: None,
+            stranger: None,
         }
     }
 
@@ -1223,6 +1393,130 @@ mod tests {
             submitter: Address::repeat_byte(submitter),
             collateral,
         }
+    }
+
+    /// A stranger's job (submitter 0x5x) is held to the strangers' caps; a payer's (0x6x, paid
+    /// 1,000 HEMI) is not; the pool, once spent, refuses strangers for good and nobody else.
+    #[test]
+    fn strangers_are_held_to_their_own_caps() {
+        use super::super::standing::Standing;
+        let id = |b: u8| B256::repeat_byte(b);
+        let stranger = |a: Address| {
+            if a.0[0] & 0xf0 == 0x50 {
+                Standing::Stranger
+            } else {
+                Standing::Paying {
+                    paid_wei: 1_000 * HEMI,
+                }
+            }
+        };
+        let caps = Caps {
+            job: Some(500 * HEMI),
+            stake: Some(1_000 * HEMI),
+            chain: None,
+            stranger: Some(StrangerCaps {
+                job: 100 * HEMI,
+                all: 200 * HEMI,
+                pool_spent: false,
+                payer_multiple: 4.0,
+            }),
+        };
+        let none = HashMap::new();
+        let decide = |j: &Exposure, held: &HashMap<B256, Exposure>, caps: Caps| {
+            refusals_with(id(0x01), j, caps, held, &HashMap::new(), 0, &stranger)
+                .into_iter()
+                .next()
+                .unwrap_or(CapVerdict::Admit)
+        };
+        // Over a stranger's per-job cap: for good. A payer's job of the same size: admitted.
+        let v = decide(&job(1, 0x51, 150 * HEMI), &none, caps);
+        assert!(matches!(v, CapVerdict::OverStrangerJob { .. }) && v.is_final());
+        assert_eq!(
+            decide(&job(1, 0x61, 150 * HEMI), &none, caps),
+            CapVerdict::Admit
+        );
+        // Strangers' locks together: 2 x 100 held by two strangers, a third waits; a payer's
+        // held job does not count toward them.
+        let held = HashMap::from([
+            (id(0x10), job(2, 0x52, 100 * HEMI)),
+            (id(0x11), job(3, 0x53, 100 * HEMI)),
+            (id(0x12), job(4, 0x62, 300 * HEMI)),
+        ]);
+        let v = decide(&job(5, 0x54, 50 * HEMI), &held, caps);
+        assert!(
+            matches!(v, CapVerdict::OverStrangers { held, .. } if held == 200 * HEMI)
+                && !v.is_final()
+        );
+        assert_eq!(
+            decide(&job(5, 0x64, 50 * HEMI), &held, caps),
+            CapVerdict::Admit
+        );
+        // The pool spent: every stranger job is refused, nobody else's.
+        let spent = Caps {
+            stranger: Some(StrangerCaps {
+                pool_spent: true,
+                ..caps.stranger.unwrap()
+            }),
+            ..caps
+        };
+        let v = decide(&job(6, 0x55, HEMI), &none, spent);
+        assert!(v == CapVerdict::StrangerPoolSpent && v.is_final() && v.describe().is_some());
+        assert_eq!(decide(&job(6, 0x65, HEMI), &none, spent), CapVerdict::Admit);
+        // No stranger caps (stake unknown): the other caps only.
+        let off = Caps {
+            stranger: None,
+            ..caps
+        };
+        assert_eq!(
+            decide(&job(1, 0x51, 150 * HEMI), &none, off),
+            CapVerdict::Admit
+        );
+    }
+
+    /// A payer's job may lock what their payments allow, and at least a stranger job's cap.
+    #[test]
+    fn a_payers_job_is_held_to_its_payment_history() {
+        use super::super::standing::Standing;
+        let id = |b: u8| B256::repeat_byte(b);
+        let paid = |wei: u128| move |_: Address| Standing::Paying { paid_wei: wei };
+        let caps = Caps {
+            job: Some(500 * HEMI),
+            stake: Some(1_000 * HEMI),
+            chain: None,
+            stranger: Some(StrangerCaps {
+                job: 100 * HEMI,
+                all: 200 * HEMI,
+                pool_spent: false,
+                payer_multiple: 4.0,
+            }),
+        };
+        let decide = |j: &Exposure, s: &dyn Fn(Address) -> Standing| {
+            refusals_with(id(0x01), j, caps, &HashMap::new(), &HashMap::new(), 0, s)
+                .into_iter()
+                .next()
+                .unwrap_or(CapVerdict::Admit)
+        };
+        // Paid 50 HEMI: 4 x 50 = 200 HEMI for one job; a 300 HEMI lock is over it, for good.
+        let v = decide(&job(1, 0x61, 300 * HEMI), &paid(50 * HEMI));
+        assert!(
+            matches!(v, CapVerdict::OverPayerHistory { cap, .. } if cap == 200 * HEMI)
+                && v.is_final()
+                && v.describe().is_some()
+        );
+        assert_eq!(
+            decide(&job(1, 0x61, 200 * HEMI), &paid(50 * HEMI)),
+            CapVerdict::Admit
+        );
+        // Paid little: still a stranger job's cap.
+        assert_eq!(
+            decide(&job(1, 0x61, 100 * HEMI), &paid(1)),
+            CapVerdict::Admit
+        );
+        // A listed submitter is held to neither.
+        assert_eq!(
+            decide(&job(1, 0x61, 450 * HEMI), &|_| Standing::Listed),
+            CapVerdict::Admit
+        );
     }
 
     #[test]
@@ -1286,6 +1580,7 @@ mod tests {
                     job: policy(0.5).cap(stake),
                     stake: policy(0.5).cap(stake),
                     chain: None,
+                    stranger: None,
                 };
                 decide(B256::ZERO, &job(1, 1, lock), caps, &held)
             };
@@ -1526,6 +1821,7 @@ mod tests {
             job: policy(DEFAULT_FRACTION).cap(stake),
             stake: policy(DEFAULT_STAKE_FRACTION).cap(stake),
             chain: None,
+            stranger: None,
         };
         let id = |b: u8| B256::repeat_byte(b);
         let lure = |n: u8| job(0x10 + n, 0x20 + n, 490 * HEMI);
@@ -1584,6 +1880,7 @@ mod tests {
             job: caps.job,
             stake: policy(0.25).cap(stake),
             chain: None,
+            stranger: None,
         };
         let v = decide(id(0x70), &job(0x70, 0x70, 300 * HEMI), low, &HashMap::new());
         assert!(matches!(v, CapVerdict::OverStake { held: 0, .. }) && v.is_final());
@@ -1592,6 +1889,7 @@ mod tests {
             job: policy(DEFAULT_FRACTION).cap(150 * HEMI),
             stake: policy(DEFAULT_STAKE_FRACTION).cap(150 * HEMI),
             chain: None,
+            stranger: None,
         };
         assert_eq!(small.stake, Some(FLOOR));
         assert_eq!(
@@ -1611,6 +1909,7 @@ mod tests {
             job: Some(500 * HEMI),
             stake: Some(500 * HEMI),
             chain: None,
+            stranger: None,
         };
         let (a, b) = (B256::repeat_byte(0xb1), B256::repeat_byte(0xb2));
         let in_flight: HashMap<B256, u128> = HashMap::from([(a, 400 * HEMI)]);
@@ -1643,6 +1942,7 @@ mod tests {
             job: Some(500 * HEMI),
             stake: Some(500 * HEMI),
             chain: None,
+            stranger: None,
         };
         let (driven, released, new) = (
             B256::repeat_byte(0xc1),
@@ -1683,6 +1983,7 @@ mod tests {
             job: Some(500 * HEMI),
             stake: Some(500 * HEMI),
             chain,
+            stranger: None,
         }
     }
 
@@ -2285,6 +2586,7 @@ mod tests {
             job: Some(250 * HEMI),
             stake: Some(500 * HEMI),
             chain: None,
+            stranger: None,
         };
         let start = Instant::now();
         // Submitter 7's share waits: another submitter's claim does not count it, its own do.
@@ -2357,6 +2659,7 @@ mod tests {
             job: Some(300 * HEMI),
             stake: None,
             chain: None,
+            stranger: None,
         };
         // Program 1 is held by submitter 8, submitter 7 by its program 2 job.
         record(p1_lock, job(1, 8, 150 * HEMI));
@@ -2640,6 +2943,7 @@ mod tests {
                 locked: 150 * HEMI,
                 read_block: None,
             }),
+            stranger: None,
         };
         let other_submitter = job(2, 8, FLOOR);
         assert_eq!(check(inline, &other_submitter, caps), CapVerdict::Admit);
@@ -2665,6 +2969,7 @@ mod tests {
                 locked: 150 * HEMI,
                 read_block: Some(10),
             }),
+            stranger: None,
         };
         let other_submitter = job(2, 8, FLOOR);
         assert_eq!(check(inline, &other_submitter, caps), CapVerdict::Admit);

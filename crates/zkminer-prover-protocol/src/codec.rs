@@ -335,11 +335,14 @@ mod tests {
     /// max/usability's 17 (`Benchmark.po2`, `ProveStage`) are two different wires from 18. v23:
     /// a v22 worker speaks the same wire, and is refused for what it may read once confined (all
     /// of its own directory, where a v23 worker reads only what is shipped beside it). v24: a v23
-    /// worker cannot read `Devices`, and is refused at its handshake, before it is asked.
+    /// worker cannot read `Devices`, and is refused at its handshake, before it is asked. v25: a
+    /// v24 worker sends no `JobUnprovable` / `CardFault` and reads no `Execute::sp1_check`. v26: a
+    /// v25 worker runs the precompile check inside every measurement, past the memory the host now
+    /// charges one, and cannot read `Sp1DeepCheck`.
     #[test]
     fn a_worker_of_either_v13_is_refused() {
-        assert_eq!(PROTOCOL_VERSION, 24);
-        for version in [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
+        assert_eq!(PROTOCOL_VERSION, 26);
+        for version in [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] {
             let hello = bincode::serialize(&WorkerResponse::HelloAck {
                 protocol_version: version,
                 backend: "risc0".to_string(),
@@ -356,6 +359,55 @@ mod tests {
                 other => panic!("wrong variant: {other:?}"),
             }
         }
+    }
+
+    /// v26: the deep check travels whole, appended after `Devices` (every earlier variant keeps its
+    /// bincode index), and a measurement's summary carries its prediction.
+    #[test]
+    fn the_deep_check_frames_round_trip() {
+        use crate::sp1_check::{DeepPrediction, Sp1DeepCheckRequest};
+        let request = Sp1DeepCheckRequest {
+            precompile_check: true,
+            full_check_cpu_secs: 150,
+            full_check_records: 1,
+            ..Default::default()
+        };
+        let cmd = WorkerCommand::Sp1DeepCheck {
+            request_id: 7,
+            elf: vec![1, 2],
+            input_data: vec![3],
+            request: request.clone(),
+        };
+        let devices = bincode::serialize(&WorkerCommand::Devices).unwrap();
+        let deep = bincode::serialize(&cmd).unwrap();
+        let index = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+        assert_eq!(index(&deep), index(&devices) + 1);
+        let mut buf = Vec::new();
+        write_message(&mut buf, &cmd).unwrap();
+        match read_message::<_, WorkerCommand>(&mut Cursor::new(buf)).unwrap() {
+            WorkerCommand::Sp1DeepCheck {
+                request_id,
+                elf,
+                input_data,
+                request: got,
+            } => {
+                assert_eq!((request_id, elf, input_data), (7, vec![1, 2], vec![3]));
+                assert_eq!(got, request);
+            }
+            other => panic!("{other:?}"),
+        }
+        let prediction = DeepPrediction {
+            precompile_events: 10,
+            checked_precompile_events: 4,
+            full_check_tier: 402_653_184,
+            full_check_cpu_secs: 12.5,
+            full_check_record_bytes: 1 << 30,
+        };
+        let bytes = bincode::serialize(&Some(prediction)).unwrap();
+        assert_eq!(
+            bincode::deserialize::<Option<DeepPrediction>>(&bytes).unwrap(),
+            Some(prediction)
+        );
     }
 
     /// v24: `Devices` and its answer travel whole, the answer's "could not be asked" included, and
@@ -591,6 +643,7 @@ mod tests {
                 input_data: vec![],
                 program_id: None,
                 po2: None,
+                sp1_check: None,
             }),
             4
         );
@@ -617,6 +670,7 @@ mod tests {
                     host_entropy_reads: reads,
                     user_cycles: reads.map(|r| r ^ 1),
                     keccak_cycles: reads,
+                    sp1_check: None,
                 },
             )
             .unwrap();

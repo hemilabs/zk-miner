@@ -90,6 +90,7 @@ fn a_measure_only_pool_starts_measure_workers_and_no_prover() {
             Some(Duration::from_secs(30)),
             None,
             Some(20),
+            None,
         )
         .expect("the mock measures");
     assert_eq!(m.cycles, 1020, "1,000 plus the segment size asked for");
@@ -117,6 +118,7 @@ fn an_uncounted_host_entropy_read_stays_unknown() {
                 b"elf",
                 &[],
                 Some(Duration::from_secs(30)),
+                None,
                 None,
                 None,
             )
@@ -291,6 +293,7 @@ fn a_worker_found_dead_when_a_request_is_sent_is_typed_gone() {
             Some(Duration::from_secs(30)),
             None,
             Some(20),
+            None,
         )
         .expect_err("its worker is gone too");
     assert!(
@@ -399,6 +402,7 @@ fn a_worker_that_dies_during_a_request_is_not_gone() {
             Some(Duration::from_secs(30)),
             None,
             Some(20),
+            None,
         )
         .expect_err("it died");
     assert!(
@@ -494,6 +498,7 @@ fn the_risc0_worker_seeds_a_guest_by_the_public_rule_in_every_process() {
                 Some(Duration::from_secs(120)),
                 Some(echo_id),
                 Some(po2),
+                None,
             )
             .expect("execute");
         assert_eq!(
@@ -514,6 +519,7 @@ fn the_risc0_worker_seeds_a_guest_by_the_public_rule_in_every_process() {
             Some(Duration::from_secs(120)),
             Some(echo_id),
             Some(20),
+            None,
         )
         .expect("execute");
     assert_ne!(other.journal.as_deref(), Some(&want[..]));
@@ -545,6 +551,7 @@ fn the_risc0_worker_shows_which_guests_steer_on_the_segment_size() {
             Some(Duration::from_secs(300)),
             Some(id),
             Some(po2),
+            None,
         )
         .expect("execute")
     };
@@ -671,6 +678,7 @@ fn the_risc0_worker_derives_its_guests_image_id_and_measures_it() {
             Some(Duration::from_secs(120)),
             Some(fib_id),
             Some(20),
+            None,
         )
         .expect("execute");
     assert!(m.cycles.is_power_of_two(), "{} cycles", m.cycles);
@@ -711,6 +719,7 @@ fn the_sp1_worker_derives_its_guests_vkey_on_the_cpu() {
             &fib,
             &10u32.to_le_bytes(),
             Some(Duration::from_secs(600)),
+            None,
             None,
             None,
         )
@@ -765,7 +774,7 @@ fn a_request_sets_its_sp1_measure_worker_up_outside_its_own_bound() {
         return;
     }
     let bound = Some(Duration::from_secs(2));
-    let execute = || pool.execute_cycles("sp1", b"elf", &[], bound, None, None);
+    let execute = || pool.execute_cycles("sp1", b"elf", &[], bound, None, None, None);
 
     execute().expect("the setup is not inside the request's bound");
     assert_eq!(warmups(&log).len(), 1, "set up once");
@@ -845,6 +854,7 @@ fn a_setup_past_its_bound_fails_the_request_as_a_typed_transient() {
             Some(Duration::from_secs(60)),
             None,
             None,
+            None,
         )
         .expect_err("the setup never finishes");
     assert!(
@@ -898,6 +908,7 @@ fn a_setup_preempted_by_a_claimed_proof_is_a_preemption() {
                 b"elf",
                 &[],
                 Some(Duration::from_secs(60)),
+                None,
                 None,
                 None,
             )

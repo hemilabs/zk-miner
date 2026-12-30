@@ -137,6 +137,10 @@ pub fn event_id(code: &str) -> u32 {
         "PENALTY-BUDGET" => 144,
         "RELEASE-PENALTY" => 145,
         "SECOND-SENDER" => 146,
+        // An SP1 job that got past the pre-claim checks, and one whose proof fails on its GPU
+        // backend alone.
+        "PRECLAIM-MISS" => 147,
+        "BACKEND-DIVERGENCE" => 148,
         // No new job is claimed (of a proof system, or at all) until the cause is gone.
         "DEPLOYMENT-UNVERIFIED" => 170,
         "RISC0-UNVERIFIED" => 171,

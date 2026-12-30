@@ -28,8 +28,10 @@
 //! a prover this mode never uses) and nothing read from `~/.sp1`. The options SP1 reads from the
 //! environment are taken from an empty one: the launcher passes none, and this clears whatever was
 //! inherited before reading them. The runtime is current-thread with at most four blocking threads
-//! (the executor runs on one; the gas pass runs on the main thread), and rayon gets one thread, so
-//! the process stays within its cgroup's `pids.max`.
+//! (the executor runs on one; the gas pass runs on the main thread). The pre-claim provability
+//! check rides the execution, on a bounded pool of its own (rayon's, at most
+//! `WITNESS_SP1_CHECK_THREADS_MAX` threads) and below the proofs' priority, so the process stays
+//! within its cgroup's `pids.max` (and its job's thread bound on Windows).
 //!
 //! [`Sp1WitnessExecuteRequest`]: zkminer_prover_protocol::Sp1WitnessExecuteRequest
 //! [`Sp1WitnessExecuteResponse`]: zkminer_prover_protocol::Sp1WitnessExecuteResponse
@@ -111,6 +113,21 @@ mod execute {
     /// The blocking threads the runtime may start: the executor needs one, deferred-proof checks
     /// another; the rest is slack within the cgroup's `pids.max`.
     const MAX_BLOCKING_THREADS: usize = 4;
+
+    /// The pre-claim check's threads in this mode: every logical CPU up to
+    /// [`zkminer_prover_protocol::WITNESS_SP1_CHECK_THREADS_MAX`], which the sandbox's thread bound
+    /// leaves room for.
+    fn check_threads() -> usize {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, zkminer_prover_protocol::WITNESS_SP1_CHECK_THREADS_MAX)
+    }
+
+    /// CPU-seconds and memory the check's precompile layer may spend in this mode: inside the
+    /// sandbox's memory cap, beside the guest. Past its event cap the layer stops, and the job is
+    /// not refused for it (the executor's notes still cover every event).
+    const PRECOMPILE_CHECK_CPU_SECS: u32 = 300;
+    const PRECOMPILE_CHECK_BYTES: u64 = 4 << 30;
 
     /// The variables SP1 reads its execution options from (`SP1CoreOpts::default`,
     /// `SP1ExecutorConfig::default`, the portable executor's tracing) at the pinned commit. Cleared
@@ -343,8 +360,12 @@ mod execute {
         for var in SP1_OPTION_VARS {
             std::env::remove_var(var);
         }
-        // The ELF decoder's parallel iterators: one rayon thread, not one per core.
-        std::env::set_var("RAYON_NUM_THREADS", "1");
+        // Below the proofs' priority, while this is still the only thread: every thread it starts
+        // inherits it (`provability::lower_priority`).
+        crate::provability::lower_priority_single_threaded();
+        // The pre-claim check's pool (and the ELF decoder's parallel iterators): a bounded number
+        // of rayon threads, within the sandbox's thread bound (`ExecFlavour::pids_max`), not one.
+        std::env::set_var("RAYON_NUM_THREADS", check_threads().to_string());
         let input = read_w(&req, open_w())?;
         let resp = execute(&req, input)?;
         let mut out = BufWriter::new(response);
@@ -592,6 +613,26 @@ mod execute {
         if let Some(cap) = req.max_cycles {
             context.max_cycles(instruction_cap(cap));
         }
+        // The pre-claim provability check, as on the measure path (`run_execute_sp1`), at the tiers
+        // this process was started with (every tier, when the launcher passed none): the notes,
+        // completeness, the shape pass, the final-state memory check, and the precompile check
+        // (on the measure path a deep check's) in this same execution, up to a cap this sandbox
+        // holds. No full check: its records do not fit beside a guest in this sandbox.
+        let check = crate::provability::CheckOpts::with_layers(
+            zkminer_prover_protocol::sp1_check::Sp1DeepCheckRequest {
+                precompile_check: true,
+                precompile_event_cap: zkminer_prover_protocol::sp1_check::precompile_event_cap(
+                    PRECOMPILE_CHECK_CPU_SECS,
+                    PRECOMPILE_CHECK_BYTES,
+                    zkminer_prover_protocol::sp1_check::SP1_CHECK_EVENT_CAP,
+                ),
+                threads: check_threads() as u32,
+                full_check_cpu_secs: 0,
+                ..Default::default()
+            },
+        );
+        crate::provability::request_check(&mut context, &check);
+        let started = std::time::Instant::now();
         let context = context.build();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(MAX_BLOCKING_THREADS)
@@ -649,16 +690,28 @@ mod execute {
         // AIR rejects: a commit past the digest or repeated, an address below 2^16, a jump between
         // instructions, a hint over memory in use, a precompile input out of its field, ...). The
         // portable executor (the only one this mode runs) notes the first such thing it saw.
-        match &report.provability {
-            sp1_sdk::Provability::Provable => {}
-            sp1_sdk::Provability::Unprovable(reason) => {
+        // The check's layers say the same of the rest, and fail closed: a layer asked for that did
+        // not run refuses too (`provability::read_report`).
+        if matches!(report.provability, sp1_sdk::Provability::NotTracked) {
+            tracing::error!("this executor does not report whether a run can be proven");
+            return Err(Failure::Internal);
+        }
+        crate::provability::log_report(report.provability_report.as_ref());
+        match crate::provability::read_report(
+            report.provability_report.as_ref(),
+            &check,
+            started.elapsed().as_secs_f64(),
+        ) {
+            Err(reason) => {
                 tracing::error!("no proof of this run can be made: {reason}");
                 return Err(Failure::Unprovable);
             }
-            sp1_sdk::Provability::NotTracked => {
-                tracing::error!("this executor does not report whether a run can be proven");
-                return Err(Failure::Internal);
-            }
+            Ok(summary) if summary.precompile_capped => tracing::warn!(
+                "{} precompile events: past the check's cap, the rest were not checked (the \
+                 executor's notes were)",
+                summary.precompile_events
+            ),
+            Ok(_) => {}
         }
         // Hashed where they are, and copied only when small enough to be a journal: the guest
         // writes as many as it likes (untouched memory reads as zeros, a few gigabytes in seconds).

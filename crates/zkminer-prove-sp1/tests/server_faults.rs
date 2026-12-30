@@ -879,6 +879,7 @@ fn gpu_evictions() -> Result<(), String> {
             input_data: n.to_le_bytes().to_vec(),
             program_id: None,
             po2: None,
+            sp1_check: None,
         });
         let Some(WorkerResponse::ExecuteResult {
             journal: Some(want),

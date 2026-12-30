@@ -230,8 +230,14 @@ const DEVICE_VISIBILITY_ENV: &[&str] = &[
 /// `RISC0_PPROF_OUT`: the executor writes a profile to that path; `RISC0_DUMP_PATH` and
 /// `RISC0_WORK_DIR`: the prover writes its intermediate files (the guest's memory among them) there.
 /// `CUDA_INJECTION64_PATH` (and the 32-bit one): the CUDA driver loads the DLL it names into the
-/// worker at `cuInit`, as a profiler's.
+/// worker at `cuInit`, as a profiler's. `SP1_WORKER_MAX_COMPOSE_ARITY`,
+/// `SP1_WORKER_MAX_REDUCE_ARITY`, `SP1_WORKER_VERIFY_INTERMEDIATES`: they change how a proof's
+/// compress tree is cut or its intermediate proofs checked, which the pre-claim provability check
+/// takes at SP1's defaults (`sp1_check::SETTINGS_THE_CHECK_ASSUMES_DEFAULT`).
 const NOT_FOR_WORKERS_ENV: &[&str] = &[
+    "SP1_WORKER_MAX_COMPOSE_ARITY",
+    "SP1_WORKER_MAX_REDUCE_ARITY",
+    "SP1_WORKER_VERIFY_INTERMEDIATES",
     "SP1_WRAP_VERIFY_FAIL_INJECT",
     "RISC0_EVAL_CHECK_SKIP_SYNC",
     "RISC0_PPROF_OUT",
@@ -927,6 +933,21 @@ pub(crate) fn device_mismatch(expected: &str, seen: &[String]) -> Option<String>
             "its GPU runtime shows it {} instead of the card at {expected}",
             named(list)
         )),
+    }
+}
+
+#[cfg(test)]
+mod sp1_check_env_tests {
+    use super::NOT_FOR_WORKERS_ENV;
+
+    /// The settings the SP1 pre-claim check assumes at SP1's defaults never reach a worker (and
+    /// so its server): a proof run with another compress arity, or without verifying its
+    /// intermediate proofs, would not be the one the check covered.
+    #[test]
+    fn the_settings_the_sp1_check_assumes_do_not_reach_workers() {
+        for name in zkminer_prover_protocol::sp1_check::SETTINGS_THE_CHECK_ASSUMES_DEFAULT {
+            assert!(NOT_FOR_WORKERS_ENV.contains(&name), "{name}");
+        }
     }
 }
 
@@ -2842,6 +2863,7 @@ impl WorkerHandle {
             cmd,
             WorkerCommand::Prove { .. }
                 | WorkerCommand::Execute { .. }
+                | WorkerCommand::Sp1DeepCheck { .. }
                 | WorkerCommand::ProgramId { .. }
                 | WorkerCommand::Rewrap { .. }
         ) {
@@ -3127,6 +3149,17 @@ impl WorkerHandle {
         {
             None
         }
+    }
+
+    /// Windows: raises the commit limit on this worker's job ([`JOB_COMMIT_LIMIT`]) by `by` bytes,
+    /// for one request reserved that much more than a measurement (SP1's deep check); the worker
+    /// answers it and is ended, so the limit is never lowered again. The new limit, or `None` for a
+    /// worker without one; an error when Windows refuses, and then the limit is as it was.
+    #[cfg(windows)]
+    pub fn raise_job_commit_limit(&self, by: u64) -> Result<Option<u64>> {
+        self.child
+            .raise_memory_limit(by)
+            .map_err(|e| anyhow::anyhow!("its job's commit limit could not be raised: {e}"))
     }
 
     /// Windows: the worker's exit code, waiting up to `budget` for it to exit; `None` if it has

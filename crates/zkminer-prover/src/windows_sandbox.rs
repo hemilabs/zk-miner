@@ -3792,6 +3792,16 @@ impl WorkerChild {
             .map(|limit| limit.bytes())
     }
 
+    /// Raises the commit limit on its job by `by` bytes (`windows_job::JobMemoryLimit::raise`), for
+    /// one request reserved that much more: the new limit, or `None` for a worker started without
+    /// one (nothing to raise). An error when Windows refuses.
+    pub(crate) fn raise_memory_limit(&self, by: u64) -> io::Result<Option<u64>> {
+        match &self.memory_limit {
+            Some(limit) => limit.raise(&self.job, by).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Whether it runs at Low integrity.
     pub fn is_low_integrity(&self) -> bool {
         self.low

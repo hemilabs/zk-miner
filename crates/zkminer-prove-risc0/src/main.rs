@@ -625,6 +625,16 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 write_message(&mut stdout, &resp)?;
             }
 
+            // SP1's deep check (protocol 26): not this backend's.
+            WorkerCommand::Sp1DeepCheck { request_id, .. } => {
+                let resp = WorkerResponse::Error {
+                    request_id,
+                    kind: ErrorKind::Internal,
+                    message: "the SP1 deep check is not supported by this worker".to_string(),
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
             WorkerCommand::Capabilities => {
                 let (gpu_available, gpu_name) = detect_gpu();
                 let resp = WorkerResponse::CapabilitiesReport {
@@ -866,6 +876,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 input_data,
                 program_id,
                 po2,
+                sp1_check: _,
             } => {
                 if let Err(refused) = guest_may_run(request_id) {
                     write_message(&mut stdout, &refused)?;
@@ -917,6 +928,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             host_entropy_reads,
                             user_cycles: Some(user_cycles),
                             keccak_cycles: Some(keccak_cycles),
+                            sp1_check: None,
                         };
                         write_message(&mut stdout, &resp)?;
                     }

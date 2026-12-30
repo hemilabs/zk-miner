@@ -195,7 +195,8 @@ fn sp1_measure_charge_for(cap: u64, mac: bool, set_up: bool) -> u64 {
 /// macOS: the footprint ceiling of an SP1 measure worker (`ZKMINER_WORKER_MAX_FOOTPRINT_BYTES`,
 /// which its group guard enforces), for a host with `total` bytes of RAM: what a measurement can
 /// legitimately hold (the worker, its CPU prover, the guest's pages up to the enforced cap:
-/// [`sp1_measure_charge_bytes`] of a cold worker) plus [`SP1_MEASURE_CEILING_SLACK_BYTES`], and never
+/// [`sp1_measure_charge_bytes`] of a cold worker, the measurement's layers of the pre-claim check:
+/// [`SP1_MEASURE_CHECK_BYTES`]) plus [`SP1_MEASURE_CEILING_SLACK_BYTES`], and never
 /// above the generic per-worker ceiling.
 ///
 /// The executor's in-band cap counts only the guest's page table: a guest `write` to the public
@@ -206,6 +207,7 @@ fn sp1_measure_charge_for(cap: u64, mac: bool, set_up: bool) -> u64 {
 pub fn sp1_metal_measure_ceiling_bytes(total: u64) -> u64 {
     let need = crate::sp1_metal_sizing::WORKER_BYTES
         .saturating_add(sp1_measure_charge_bytes(total, false))
+        .saturating_add(SP1_MEASURE_CHECK_BYTES)
         .saturating_add(SP1_MEASURE_CEILING_SLACK_BYTES);
     match total.checked_sub(DEFAULT_HOST_RESERVE_BYTES) {
         Some(generic) if generic > 0 => need.min(generic),
@@ -240,7 +242,10 @@ pub const WINDOWS_MEASURE_COMMIT_SLACK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 ///
 /// SP1: the worker, the CPU prover it keeps (the Mac's measured figures:
 /// `sp1_metal_sizing::WORKER_BYTES`, `CPU_PROVER_BYTES`), the guest's pages up to the cap
-/// ([`sp1_measure_cap_bytes`]) and [`WINDOWS_MEASURE_COMMIT_SLACK_BYTES`]. risc0 (and any other
+/// ([`sp1_measure_cap_bytes`]), the measurement's layers of the pre-claim check
+/// ([`SP1_MEASURE_CHECK_BYTES`]) and [`WINDOWS_MEASURE_COMMIT_SLACK_BYTES`]. A deep check raises its
+/// worker's limit by what it was reserved, just before it is sent (`WorkerHandle::raise_job_commit_limit`):
+/// the worker answers that one request and is ended. risc0 (and any other
 /// backend measured on a pool): its measure charge, which its worker's own guard holds the guest
 /// to, plus the same slack. Never on a worker that proves: under WDDM a process's VRAM is charged to
 /// its commit (see `commit_figures`). Pagefile-backed sections (SP1's trace chunks are such, see
@@ -250,10 +255,32 @@ pub fn measure_job_commit_limit(backend: &str, total: u64) -> u64 {
         crate::sp1_metal_sizing::WORKER_BYTES
             .saturating_add(crate::sp1_metal_sizing::CPU_PROVER_BYTES)
             .saturating_add(sp1_measure_cap_bytes(total))
+            .saturating_add(SP1_MEASURE_CHECK_BYTES)
     } else {
         RISC0_EXECUTE_PEAK_BYTES.min(max_admissible_budget(total))
     };
     guest.saturating_add(WINDOWS_MEASURE_COMMIT_SLACK_BYTES)
+}
+
+/// What the measurement's layers of SP1's pre-claim provability check (the shape pass at five
+/// tiers, completeness, the final-state memory check: `sp1_check::Sp1CheckRequest`) hold beside the
+/// guest, which every SP1 measurement is charged with it, and its Windows job limit leaves room
+/// for. Measured on the release build, as the rise of the worker's private commit over a plain
+/// execution of the same job: 0.07-0.21 GiB on fibonacci, SHA-256 and Keccak at 10^7 and 10^8
+/// cycles, an ECDSA guest, a precompile mix and three Ethereum blocks (98-241M cycles), the most on
+/// 10^8 SHA-256 cycles; rounded up to 1 GiB, about five times that. The deeper layers do not run in
+/// a measurement: a deep check is charged what its own prediction says ([`sp1_deep_check_bytes`]).
+pub const SP1_MEASURE_CHECK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// What a deep check (`WorkerCommand::Sp1DeepCheck`) is charged beyond a measurement: the
+/// deeper layers' bytes its request asks for, as the measurement predicted them
+/// (`Sp1DeepCheckRequest::peak_bytes`), and half a GiB for the runtime around them. The prediction
+/// is a bound of its own: measured on the release build at 402M, the full check rose the worker's
+/// commit by 3.7-5.3 GiB with one record in flight and 5.0-8.4 GiB with two (fibonacci, SHA-256 and
+/// Keccak, two Ethereum blocks), against 6.0 and 10.5 GiB predicted; the precompile layer by 2.7
+/// and 5.0 GiB on those blocks, against 4.9 and 9.2 GiB predicted.
+pub fn sp1_deep_check_bytes(predicted: u64) -> u64 {
+    predicted.saturating_add(512 * 1024 * 1024)
 }
 
 /// The SP1 execute peak the claim gate weighs (`WorkerPool::sp1_execute_provable_beside_server`)
@@ -3814,8 +3841,34 @@ mod tests {
         }
     }
 
+    /// An SP1 measurement is charged its guest and the measurement's layers of the check, no longer
+    /// room for the deeper ones (which a deep check is charged for itself): with nothing else on the
+    /// ledger, two fit a 64 GiB host (one did with 12 GiB of check room on each), three a 96 GiB
+    /// one (two), and one a 32 GiB one either way (its charge is the host's admissible budget).
+    #[test]
+    fn sp1_measurements_fit_the_ledger_by_their_cheap_layers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for (t, now, before) in [(32u64, 1u64, 1u64), (64, 2, 1), (96, 3, 2)] {
+            let total = t * GIB;
+            let guest =
+                sp1_measure_charge_for(sp1_measure_cap_for(total, false, None), false, true);
+            let charge = |check: u64| {
+                guest
+                    .saturating_add(check)
+                    .min(max_admissible_budget(total).max(guest))
+            };
+            let fit = |c: u64| (total - DEFAULT_HOST_RESERVE_BYTES) / c;
+            assert_eq!(fit(charge(SP1_MEASURE_CHECK_BYTES)), now, "at {t} GiB");
+            assert_eq!(fit(charge(12 * GIB)), before, "at {t} GiB, before");
+        }
+        // A deep check is charged its prediction and half a GiB.
+        assert_eq!(sp1_deep_check_bytes(GIB), GIB + GIB / 2);
+        assert_eq!(sp1_deep_check_bytes(8 * GIB), 8 * GIB + GIB / 2);
+    }
+
     /// Windows: a measure worker's job may commit what an honest measurement holds (for SP1 the
-    /// worker, its CPU prover and the guest's pages up to the cap the executor enforces; for risc0
+    /// worker, its CPU prover, the guest's pages up to the cap the executor enforces and the
+    /// measurement's layers of the pre-claim check, `SP1_MEASURE_CHECK_BYTES`; for risc0
     /// its measure charge, which its own guard enforces) and the slack, and no more: a bound far under
     /// the host's commit, and never below what the executor itself lets a guest have.
     #[test]
@@ -3826,7 +3879,8 @@ mod tests {
             let sp1 = measure_job_commit_limit(zkminer_prover_protocol::BACKEND_SP1, total);
             let honest = crate::sp1_metal_sizing::WORKER_BYTES
                 + crate::sp1_metal_sizing::CPU_PROVER_BYTES
-                + sp1_measure_cap_bytes(total);
+                + sp1_measure_cap_bytes(total)
+                + SP1_MEASURE_CHECK_BYTES;
             assert_eq!(
                 sp1,
                 honest + WINDOWS_MEASURE_COMMIT_SLACK_BYTES,
@@ -3841,10 +3895,11 @@ mod tests {
                 "at {t} GiB"
             );
         }
-        // The SP1 limit on a 64 GiB host: 39.5 GiB, a fixed figure, not the host's commit.
+        // The SP1 limit on a 64 GiB host: 40.5 GiB, a fixed figure, not the host's commit (51.5 GiB
+        // while every measurement held room for the deeper layers of the check).
         assert_eq!(
             measure_job_commit_limit(zkminer_prover_protocol::BACKEND_SP1, 64 * GIB),
-            sp1_measure_cap_bytes(64 * GIB) + 31 * GIB / 2
+            sp1_measure_cap_bytes(64 * GIB) + 31 * GIB / 2 + GIB
         );
     }
 
@@ -3871,7 +3926,9 @@ mod tests {
         const GIB: u64 = 1024 * 1024 * 1024;
         let total = 36 * GIB;
         let ceiling = sp1_metal_measure_ceiling_bytes(total);
-        let need = crate::sp1_metal_sizing::WORKER_BYTES + sp1_measure_charge_bytes(total, false);
+        let need = crate::sp1_metal_sizing::WORKER_BYTES
+            + sp1_measure_charge_bytes(total, false)
+            + SP1_MEASURE_CHECK_BYTES;
         assert_eq!(ceiling, need + SP1_MEASURE_CEILING_SLACK_BYTES);
         assert!(ceiling < total - DEFAULT_HOST_RESERVE_BYTES, "{ceiling}");
         // A host too small for the charge keeps the generic ceiling.
