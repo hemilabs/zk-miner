@@ -335,11 +335,12 @@ mod tests {
     /// max/usability's 17 (`Benchmark.po2`, `ProveStage`) are two different wires from 18. v23:
     /// a v22 worker speaks the same wire, and is refused for what it may read once confined (all
     /// of its own directory, where a v23 worker reads only what is shipped beside it). v24: a v23
-    /// worker cannot read `Devices`, and is refused at its handshake, before it is asked.
+    /// worker cannot read `Devices`, and is refused at its handshake, before it is asked. v25: a
+    /// v24 worker sends no `JobUnprovable` / `CardFault` and reads no `Execute::sp1_check`.
     #[test]
     fn a_worker_of_either_v13_is_refused() {
-        assert_eq!(PROTOCOL_VERSION, 24);
-        for version in [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
+        assert_eq!(PROTOCOL_VERSION, 25);
+        for version in [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] {
             let hello = bincode::serialize(&WorkerResponse::HelloAck {
                 protocol_version: version,
                 backend: "risc0".to_string(),
@@ -591,6 +592,7 @@ mod tests {
                 input_data: vec![],
                 program_id: None,
                 po2: None,
+                sp1_check: None,
             }),
             4
         );
@@ -617,6 +619,7 @@ mod tests {
                     host_entropy_reads: reads,
                     user_cycles: reads.map(|r| r ^ 1),
                     keccak_cycles: reads,
+                    sp1_check: None,
                 },
             )
             .unwrap();

@@ -126,7 +126,14 @@ use serde::{Deserialize, Serialize};
 /// shows it, and refuses one that does not see its slot's card alone ([`GPU_PCI_BUS_ID_ENV`]).
 /// `HelloAck` is unchanged, so a v23 worker is still refused by version at its handshake, before it
 /// could be asked a command it cannot read.
-pub const PROTOCOL_VERSION: u32 = 24;
+/// 25: SP1's pre-claim provability check and typed proof failures. `WorkerCommand::Execute` gains
+/// `sp1_check` (the check's depth, which the host's gating policy chose) and
+/// `WorkerResponse::ExecuteResult` gains `sp1_check` (what it found); [`ErrorKind`] gains
+/// `JobUnprovable` and `CardFault`, appended last: an SP1 worker whose server names a failure's
+/// cause ([`crate::sp1_check::FAILURE_CAUSE_CAPABILITY`]) reports a guest-deterministic one as
+/// `JobUnprovable` and one its server puts on the device as `CardFault`. A v24 host can read none of
+/// these, so the handshake refuses it.
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// What a risc0 job proof must end in (`WorkerCommand::Prove::output`, protocol 20).
 ///
@@ -395,6 +402,10 @@ pub enum WorkerCommand {
         /// the proof will run at. `None` = [`RISC0_DEFAULT_JOB_PO2`].
         #[serde(default)]
         po2: Option<u8>,
+        /// SP1 (v25; other backends ignore it): the depth of the pre-claim provability check the
+        /// host's gating policy chose for this job. `None`: the standard depth.
+        #[serde(default)]
+        sp1_check: Option<crate::sp1_check::Sp1CheckRequest>,
     },
     /// Cancel an in-flight proof. Worker should abort and send Cancelled or Error.
     Cancel { request_id: u64 },
@@ -671,6 +682,11 @@ pub enum WorkerResponse {
         /// The part of `cycles` that is keccak proof charges. `None` as for `user_cycles`.
         #[serde(default)]
         keccak_cycles: Option<u64>,
+        /// SP1 (v25): what the measurement's provability check found beside its verdict: whether
+        /// the full check ran, the shape plan at each checked tier, its cost. `None` from another
+        /// backend's worker.
+        #[serde(default)]
+        sp1_check: Option<crate::sp1_check::Sp1CheckSummary>,
     },
     /// Progress update during proving.
     Progress {
@@ -972,6 +988,11 @@ pub const WITNESS_EXECUTE_ARG: &str = "--witness-execute";
 
 /// The fd a witness execute reads `W` from: a read-only regular file or a write-sealed memfd.
 pub const WITNESS_EXECUTE_W_FD: i32 = 3;
+
+/// The most threads the pre-claim provability check of an SP1 witness execute runs on (its replays
+/// and its rayon pool each): the sandbox's thread bound leaves room for twice this beside the
+/// execution's own (`ExecFlavour::pids_max`, the Windows execute role's `max_threads`).
+pub const WITNESS_SP1_CHECK_THREADS_MAX: usize = 8;
 
 /// After [`WITNESS_EXECUTE_ARG`]: answer one [`WitnessExecuteBuild`] frame on fd 1 and exit 0, under
 /// the same self-restriction, reading no request, no `W` and running no guest. The miner asks before
@@ -1292,6 +1313,19 @@ pub enum ErrorKind {
     /// input the worker could not open or read is `Internal` instead (the store may be unavailable).
     /// Appended last (v14).
     InputMismatch,
+    /// SP1 (v25): the server's typed cause says the proof failed for a reason that is a function of
+    /// (program, input) alone (`job/*`: the completeness, memory-boundary or splice check over the
+    /// executor's own data, or a shard self-check over CPU-generated traces), so every card fails
+    /// it alike. The host releases after this one attempt, marks the submitter, blocks the tuple,
+    /// and holds nothing against the card. Only the worker's typed mapping makes it
+    /// (`sp1_check::error_kind_for`), never text.
+    JobUnprovable,
+    /// SP1 (v25): the server's typed cause puts the failure on the device (`hardware/*`). Not yet a
+    /// verdict on the card: a guest can reach a fault that only one vendor's device code has, which
+    /// fails the same way every time. The host proves the job again on the same card; only a
+    /// failure that does not repeat, or a known-good proof that then fails there, counts against
+    /// the card. Only the worker's typed mapping makes it, never text.
+    CardFault,
 }
 /// The exit code of a worker whose proving server is gone, or whose connection to it is unusable.
 ///
@@ -3050,6 +3084,17 @@ impl WorkerProofError {
     pub fn is_input_mismatch(&self) -> bool {
         matches!(self.kind, ErrorKind::InputMismatch)
     }
+
+    /// Did the worker's typed cause say the job itself cannot be proven, by any card (v25)? Then one
+    /// attempt is all it gets: see [`ErrorKind::JobUnprovable`].
+    pub fn is_job_unprovable(&self) -> bool {
+        matches!(self.kind, ErrorKind::JobUnprovable)
+    }
+
+    /// Did the worker's typed cause put the failure on the device (v25)? See [`ErrorKind::CardFault`].
+    pub fn is_card_fault(&self) -> bool {
+        matches!(self.kind, ErrorKind::CardFault)
+    }
 }
 
 impl std::fmt::Display for WorkerProofError {
@@ -4651,6 +4696,7 @@ mod tests {
                 input_data: vec![2],
                 program_id: Some([3u8; 32]),
                 po2,
+                sp1_check: None,
             };
             let bytes = bincode::serialize(&cmd).unwrap();
             match bincode::deserialize::<WorkerCommand>(&bytes).unwrap() {

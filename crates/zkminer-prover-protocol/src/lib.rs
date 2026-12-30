@@ -10,6 +10,7 @@ pub mod liveness;
 pub mod logon;
 pub mod proc;
 pub mod setup_failure;
+pub mod sp1_check;
 pub mod sp1_circuit;
 pub mod sp1_shm;
 pub mod suite;
